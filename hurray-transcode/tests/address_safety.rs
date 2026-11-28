@@ -446,6 +446,10 @@ fn every_accepted_plan_writes_each_output_byte_exactly_once() {
         // Interleaved rather than nested, and admitted since the exact two-axis test.
         (&[3, 2], &[2, 3]),
         (&[8, 12], &[8, 13]),
+        (&[8, 12], &[-8, 13]),
+        // A common factor in the magnitudes, so the gcd decides it rather than the
+        // magnitudes alone.
+        (&[3, 3], &[4, 6]),
     ];
     for (dims, dst_strides) in cases {
         let mut writes: HashMap<i128, usize> = HashMap::new();
@@ -545,6 +549,7 @@ fn each_execution_path_matches_the_oracle_on_both_destinations() {
         ("per element, to column-major", &[12, 1], &[1, 8]),
         ("per element, strided last axis", &[12, 1], &[48, 4]),
         ("per element, interleaved axes", &[12, 1], &[8, 13]),
+        ("per element, interleaved and reversed", &[12, 1], &[-8, 13]),
     ];
     let dims = [8u64, 12];
     let count = 96usize;
@@ -604,6 +609,23 @@ fn an_interleaved_two_axis_target_is_planned_and_converted() {
         !actually_aliases(&dims, &dst_strides),
         "premise: this target does not alias"
     );
+    // Element width enters the address arithmetic, so the interleaved target is swept over
+    // it rather than checked at one byte per element.
+    for (ty, eb) in [
+        (ElementType::Uint8, 1usize),
+        (ElementType::Float32, 4),
+        (ElementType::Complex128, 16),
+    ] {
+        let bytes = 6 * eb as u64;
+        let data: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+        let source = descriptor(ty, dims.to_vec(), LayoutDescriptor::RowMajor, bytes, 0);
+        let r = ready(&source, &Target::layout(strided(dst_strides.to_vec())));
+        let (expected, base) = reference_convert(&dims, &src_strides, &dst_strides, eb, 0, &data);
+        assert_eq!(r.outputs()[0].byte_offset, base, "{ty}");
+        assert_eq!(convert(&r, &data), expected, "{ty}");
+    }
+    // And spelled out at one byte per element, so the gaps are visible: element [1,0] lands
+    // at offset 2, not 1, and offsets 1 and 6 are never written.
     let data: Vec<u8> = vec![10, 20, 30, 40, 50, 60];
     let source = descriptor(
         ElementType::Uint8,
@@ -613,11 +635,50 @@ fn an_interleaved_two_axis_target_is_planned_and_converted() {
         0,
     );
     let r = ready(&source, &Target::layout(strided(dst_strides.to_vec())));
-    let (expected, base) = reference_convert(&dims, &src_strides, &dst_strides, 1, 0, &data);
-    assert_eq!(r.outputs()[0].byte_offset, base);
-    assert_eq!(convert(&r, &data), expected);
-    // Spelled out, so the gaps are visible: element [1,0] lands at offset 2, not 1.
     assert_eq!(convert(&r, &data), vec![10, 0, 30, 20, 50, 40, 0, 60]);
+}
+
+/// An interleaved destination across **multiple work items**: the write-once invariant has
+/// to hold between concurrent writers and not merely inside one. The target here is one the
+/// nesting condition cannot prove, so the parallel path's disjointness argument is running
+/// on strides it reaches only through the exact two-axis test.
+#[test]
+#[cfg(feature = "rayon")]
+// 131,072 elements through the interpreter is a wait, not an audit; the small interleaved
+// cases above are what Miri checks.
+#[cfg_attr(miri, ignore)]
+fn an_interleaved_target_agrees_across_work_items() {
+    let dims = [256u64, 512];
+    let src_strides = [512i64, 1];
+    // gcd(2, 509) = 1 and 509 > 255, so no (x, y) in the box solves 2x = 509y: injective,
+    // and not nested, since 509 < 2 × 255.
+    let dst_strides = [2i64, 509];
+    let eb = 8usize;
+    let count = 256 * 512 * eb;
+    let data: Vec<u8> = (0..count).map(|i| (i % 251) as u8).collect();
+    let source = descriptor(
+        ElementType::Float64,
+        dims.to_vec(),
+        LayoutDescriptor::RowMajor,
+        count as u64,
+        0,
+    );
+    let r = ready(&source, &Target::layout(strided(dst_strides.to_vec())));
+    assert!(
+        r.work_item_count() > 1,
+        "premise: more than one work item, got {}",
+        r.work_item_count()
+    );
+
+    let serial = convert(&r, &data);
+    let (expected, base) = reference_convert(&dims, &src_strides, &dst_strides, eb, 0, &data);
+    assert_eq!(r.outputs()[0].byte_offset, base);
+    assert_eq!(serial, expected);
+
+    let mut par = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+    r.run_parallel(&[&[&data]], &mut [&mut [par.as_mut_slice()]])
+        .unwrap();
+    assert_eq!(par.as_slice(), &serial[..], "parallel");
 }
 
 // ── 3. Address arithmetic ─────────────────────────────────────────────────────

@@ -92,7 +92,8 @@ workspace share one version and are released together.
 
   Only the strictly-nested condition accumulates a span, so `AddressOverflow` is unreachable
   with fewer than three movable axes: a stride vector that aliases answers `Aliases`, and one
-  proved injective on two axes answers `Distinct`, even where the span overflows `uint64`.
+  proved injective on two axes or on one answers `Distinct`, even where the span overflows
+  `uint64`.
   Both answers are true whether or not the span is representable, and a caller that must also
   address the tensor does its own checked arithmetic.
 

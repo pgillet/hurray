@@ -54,8 +54,9 @@ impl Target {
     /// the repeats.
     ///
     /// The check cannot move here, to construction, and the reason is not convenience:
-    /// distinctness is a property of the strides **and** the shape — `[1, 1]` aliases at
-    /// shape `[2, 2]` and is merely unproved at `[3, 3]` — and a `Target` carries no shape.
+    /// distinctness is a property of the strides **and** the shape — `[2, 3]` addresses
+    /// every element distinctly at shape `[3, 2]`, and aliases at shape `[4, 3]`, where
+    /// `[3, 0]` and `[0, 2]` both land on element 6 — and a `Target` carries no shape.
     /// So the earliest point at which the question is even well-posed is `plan()`.
     ///
     /// # Examples
