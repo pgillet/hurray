@@ -37,9 +37,11 @@ prior-art row below describe the predicate as it stood at the decision. Nothing
 architectural moved: no variant and no error was added, `NotProven` narrowed to three or
 more movable axes exactly as the closure commitment licenses, and `hurray-transcode`
 widened the set of targets it accepts with no change of its own. One consequence worth
-naming — the exact test computes no span, so a two-axis vector whose span overflows
-`uint64` now answers `Distinct` where it raised `AddressOverflow`, which is the same trade
-§ 2 already made for the two arithmetic-free aliasing proofs.
+naming — the exact test computes no span, so a vector with at most two movable axes whose
+span overflows `uint64` now answers `Distinct` where it raised `AddressOverflow`, which is
+the same trade § 2 already made for the two arithmetic-free aliasing proofs. (A *single*
+movable axis was raising it too, which is the review finding that closed the gap between the
+documented guarantee and the code.)
 
 **Revision 4 (2026-11-23).** A § *Prior Art* section was added, surveying nine libraries,
 each read at source. It changed no decision. It supplies three things the ADR was missing:

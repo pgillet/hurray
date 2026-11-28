@@ -1067,12 +1067,14 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 ///   differing only on that axis collide. [`Distinctness::Aliases`].
 /// - **Two axes of equal magnitude** — `i_a = 1, i_b = 0` and `i_a = 0, i_b = 1` collide, at
 ///   any extents. [`Distinctness::Aliases`].
-/// - **Exactly two movable axes** — decided exactly, and with no span arithmetic. A
-///   collision is a solution of `|s_a| · x = |s_b| · y` inside the index box, and with
-///   `g = gcd(|s_a|, |s_b|)` the minimal non-trivial solution is `x = |s_b| / g`,
-///   `y = |s_a| / g` — every other solution is a multiple of it. So a collision exists
-///   exactly when that witness fits inside the box, which makes this exit
-///   [`Distinctness::Aliases`] or [`Distinctness::Distinct`] and never `NotProven`.
+/// - **At most two movable axes** — decided exactly, and with no span arithmetic. With one
+///   movable axis, or none, the map is `i ↦ i · |s_a|` with `|s_a|` non-zero by the exit
+///   above, which is injective. With two, a collision is a solution of
+///   `|s_a| · x = |s_b| · y` inside the index box, and with `g = gcd(|s_a|, |s_b|)` the
+///   minimal non-trivial solution is `x = |s_b| / g`, `y = |s_a| / g` — every other
+///   solution is a multiple of it. So a collision exists exactly when that witness fits
+///   inside the box, which makes this exit [`Distinctness::Aliases`] or
+///   [`Distinctness::Distinct`] and never `NotProven`.
 /// - **Three or more movable axes — the magnitudes must be strictly nested**: each axis's
 ///   stride must exceed `reach`, the total span `Σ |s_j| · (d_j - 1)` of the axes of smaller magnitude. Above
 ///   it, the axis is out of their combined range. *Equal* to it is a collision rather than
@@ -1093,8 +1095,9 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 /// - [`Error::IndexRankMismatch`] — `strides.len() != dims.len()`.
 /// - [`Error::AddressOverflow`] — the span arithmetic overflows `uint64`. Only the nesting
 ///   exit accumulates a span, so this is unreachable with fewer than three movable axes:
-///   the two arithmetic-free proofs and the exact two-axis test all answer before any span
-///   is needed, and what they answer is true whether or not the span is representable. A
+///   the two arithmetic-free proofs and the exact test for at most two movable axes all
+///   answer before any span is needed, and what they answer is true whether or not the span
+///   is representable. A
 ///   stride vector that aliases is therefore reported as [`Distinctness::Aliases`], and one
 ///   proved injective on two axes as [`Distinctness::Distinct`], even where the span is not
 ///   representable; overflow is raised on the one path that genuinely needs it.
@@ -1125,6 +1128,10 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 ///
 /// // An empty tensor has no two indices to collide.
 /// assert_eq!(distinct(&[1, 1], &[0, 4]), Distinctness::Distinct);
+///
+/// // One movable axis is injective whatever its magnitude, and answering that needs no
+/// // span — so an extreme stride is not an `AddressOverflow` here.
+/// assert_eq!(distinct(&[i64::MAX], &[4]), Distinctness::Distinct);
 ///
 /// // Two movable axes are decided exactly, interleaved or not. These two calls differ
 /// // only in the extents the same stride vector is checked against.
@@ -1176,6 +1183,15 @@ pub fn strides_provably_distinct(strides: &[i64], dims: &[u64]) -> crate::Result
         // the sign-normalized space, so a negative stride's witness is that pair's image
         // under the reduction rather than the pair itself.
         return Ok(Distinctness::Aliases);
+    }
+
+    // Fewer than two movable axes: a zero magnitude was ruled out just above, so the map
+    // is i ↦ i·|s| and injective. Answered here rather than inside the loop below because
+    // it needs no span — the loop would raise `AddressOverflow` on |s| × (d - 1) for a
+    // stride this function can prove injective without multiplying anything. (`axes` is
+    // empty for a rank-0 tensor and for one whose every axis is a singleton.)
+    if axes.len() <= 1 {
+        return Ok(Distinctness::Distinct);
     }
 
     // Two movable axes are decided exactly, and without touching a span. A collision is a
@@ -1854,6 +1870,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A single movable axis is injective by construction — `i ↦ i · |s|` with `|s|`
+    /// non-zero — and establishing that needs no span, so an extreme magnitude must not come
+    /// back as `AddressOverflow`. Every case here did before the exit was added.
+    #[test]
+    fn one_movable_axis_is_distinct_at_any_magnitude() {
+        for (strides, dims) in [
+            (vec![i64::MAX], vec![4u64]),
+            (vec![i64::MIN], vec![4]),
+            (vec![i64::MIN], vec![u64::MAX]),
+            // The same, with singleton axes around it: the filter leaves one movable axis,
+            // so this is a statement about movable axes and not about rank.
+            (vec![i64::MIN, 7], vec![4, 1]),
+            (vec![7, i64::MAX, 7], vec![1, 4, 1]),
+        ] {
+            assert_eq!(
+                strides_provably_distinct(&strides, &dims).unwrap(),
+                Distinctness::Distinct,
+                "strides {strides:?} dims {dims:?}"
+            );
+        }
+        // The exit sits *after* the zero-magnitude proof, and must: a lone broadcast axis
+        // aliases, and "fewer than two axes" is no licence to call it injective.
+        assert_eq!(
+            strides_provably_distinct(&[0], &[4]).unwrap(),
+            Distinctness::Aliases
+        );
+        assert_eq!(
+            strides_provably_distinct(&[0, 7], &[4, 1]).unwrap(),
+            Distinctness::Aliases
+        );
+    }
+
+    /// The `gcd` does real work: with a common factor the minimal witness is smaller than
+    /// either magnitude, so the verdict turns on `g` and not on the magnitudes alone. Every
+    /// case here is `NotProven` under the nesting condition.
+    #[test]
+    fn the_two_axis_exit_turns_on_the_gcd_not_the_magnitudes() {
+        // g = 2, so the minimal witness is (3, 2): it fits in the box at [4, 3] and not at
+        // [3, 3], where axis 0 cannot reach index 3.
+        for (dims, expected) in [
+            ([3u64, 3], Distinctness::Distinct),
+            ([4, 3], Distinctness::Aliases),
+        ] {
+            assert_eq!(
+                strides_provably_distinct(&[4, 6], &dims).unwrap(),
+                expected,
+                "[4, 6] over {dims:?}"
+            );
+            assert_eq!(
+                actually_distinct(&[4, 6], &dims),
+                expected == Distinctness::Distinct,
+                "oracle disagrees on [4, 6] over {dims:?}"
+            );
+        }
+        // g = 3, same witness, so the same two answers.
+        assert_eq!(
+            strides_provably_distinct(&[6, 9], &[3, 3]).unwrap(),
+            Distinctness::Distinct
+        );
+        assert_eq!(
+            strides_provably_distinct(&[6, 9], &[4, 3]).unwrap(),
+            Distinctness::Aliases
+        );
     }
 
     /// "Two movable axes" is not "rank 2": extent-1 axes are dropped before any proof
