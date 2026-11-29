@@ -2515,7 +2515,8 @@ mod tests {
                     .sum();
                 let direct = layout.element_offset(&index, &shape).unwrap() as i64;
                 assert_eq!(
-                    summed, direct,
+                    summed,
+                    direct,
                     "layout 0x{:02X} over {dims:?} at {index:?}",
                     layout.tag()
                 );

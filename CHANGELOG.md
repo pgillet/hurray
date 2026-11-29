@@ -63,10 +63,58 @@ workspace share one version and are released together.
   because its axis is excluded from the cover and the survey establishes that the discarded
   indices carried the same value.
 
-  Everything else in the crate's scope — tiled, Morton and Hilbert layouts, sparse, sub-byte
-  packing, element casts, quantization, sharding, composites, byte order, device staging — is
-  refused by name rather than mishandled, and [`docs/impl/transcode-matrix.md`](docs/impl/transcode-matrix.md)
+  Everything else in the crate's scope — sparse, sub-byte packing, element casts,
+  quantization, sharding, composites, byte order, device staging — is refused by name rather
+  than mishandled, and [`docs/impl/transcode-matrix.md`](docs/impl/transcode-matrix.md)
   says which is which, with the reason for every permanent refusal.
+
+- **`hurray-transcode` converts the dense layouts with no stride vector**: tiled, Morton
+  and Hilbert, at either end of a conversion ([#272](https://github.com/pgillet/hurray/issues/272)).
+  A GEMM kernel wanting 32×32 tiles, a convolution wanting `NCHWc16`, and a volumetric
+  sampler wanting a locality curve were the three requests the crate could not serve.
+
+  It is one engine, not three, because tiled and Morton are **separable**: each axis still
+  contributes to an element's offset independently, just not linearly — `tiled.md`'s own
+  address formula derives the tile index and the intra-tile index from one coordinate each,
+  and Morton gives every dimension a disjoint set of code bits. So a sum of per-axis
+  contributions addresses five of the six dense layouts, and Hilbert is the exception that
+  proves the rule: Skilling's transform XORs the coordinates against each other, so it gets
+  a coder and no table. The run loop has no per-layout code.
+
+  The padded layouts bring a property the affine family does not have. A tiled buffer holds
+  whole tiles and a Morton buffer a whole power-of-two cube, so a **destination is larger
+  than the tensor** — shape `[5, 5]` in 2×2 tiles needs 36 elements for 25 — which is why a
+  caller cannot size one from the element count, and why the plan publishes the padded size
+  before a byte moves. The run leaves those padding bytes exactly as the caller allocated
+  them: the specification leaves their values undefined and forbids a reader from addressing
+  them, so writing them would be wasted work. A caller that wants them zeroed allocates a
+  zeroed buffer.
+
+  Four variants are **refused rather than guessed at**, each because the specification does
+  not determine the buffer's size, and each is now an issue rather than a silent gap: a
+  strided tile grid and strided intra-tile strides, where `§ Boundary Padding`'s
+  `total_tiles × tile_elements` no longer describes the layout
+  ([#289](https://github.com/pgillet/hurray/issues/289)); a recursive tiling whose tile
+  shape does not divide its parent's, where the nested padding makes consecutive tiles
+  overlap ([#290](https://github.com/pgillet/hurray/issues/290)); and a Morton layout with
+  unequal `morton_bits`, where `morton.md § Buffer Size` and § Morton Index Computation
+  contradict each other — the index formula leaves holes in the code, so bits `[2, 3]` send
+  index `[3, 6]` to 45 where § Buffer Size allows 32 elements
+  ([#291](https://github.com/pgillet/hurray/issues/291)). The Morton case is the sharpest:
+  the two readings disagree about an element's *address*, so picking one would silently
+  mis-order data for a peer that picked the other.
+
+- **`LayoutDescriptor::separable_axis_offsets` and `LayoutDescriptor::buffer_element_count`**
+  in `hurray-core`, with **`HilbertCoder`**. The first reports the per-axis offset tables of
+  any separable layout and `None` for Hilbert, which has no per-axis form at all; it is
+  tested by summing the tables against `element_offset` over every index of every case,
+  since two implementations of one spec section agreeing is the only real check on a table.
+  The second reports the layout's **own** buffer size — the padded one, which exceeds what
+  the tensor's indices reach — and returns `None` where the specification does not determine
+  it, which is how the four refusals above reach a caller as a fact rather than as a policy.
+  `HilbertCoder` is Skilling's algorithm without the per-call `Vec` that
+  `ElementAddress::element_offset` allocated, which a per-element caller cannot afford; the
+  trait implementation now delegates to it.
 
 - **`strides_provably_distinct`** and **`Distinctness`** in `hurray-core`: whether a stride
   vector provably maps every index of a shape to a distinct element. Aliasing strides are

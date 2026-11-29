@@ -36,17 +36,30 @@
 //!
 //! ## What this version converts
 //!
-//! Between the layouts with an affine stride form — row-major, column-major and strided —
-//! for whole-byte element types, including the two degenerate strides that
-//! `docs/spec/layouts/strided.md` mandates support for: a **negative** stride (a reversed
-//! axis) and a **zero** stride (a broadcast). Materialising a broadcast is a plain
-//! conversion; collapsing a repeated axis back into one is admissible only if the data
-//! repeats, so it is reached through a survey that can refuse.
+//! Between any two **dense** layouts, for whole-byte element types: row-major,
+//! column-major and strided, whose addressing is affine; tiled and Morton, whose
+//! addressing is separable but not linear; and Hilbert, which is neither. The two
+//! degenerate strides `docs/spec/layouts/strided.md` mandates support for are included —
+//! a **negative** stride (a reversed axis) and a **zero** stride (a broadcast).
+//! Materialising a broadcast is a plain conversion; collapsing a repeated axis back into
+//! one is admissible only if the data repeats, so it is reached through a survey that can
+//! refuse.
 //!
-//! Everything else — tiled, Morton and Hilbert layouts, the sparse families, element
-//! casting, quantization, sharding, composites, byte order and device staging — is in the
-//! crate's scope and not implemented yet. Each is refused by name rather than silently
-//! mishandled.
+//! The padded layouts bring one property the affine family does not have: a tiled buffer
+//! holds whole tiles and a Morton buffer a whole power-of-two cube, so a destination is
+//! **larger than the tensor**. The plan publishes that size, and the run leaves the
+//! padding exactly as the caller allocated it — the specification leaves those values
+//! undefined and forbids a reader from addressing them.
+//!
+//! Four layout variants are refused because the specification does not determine their
+//! buffer size: a tiled layout with strided outer or inner strides, a recursive tiling
+//! whose tile shape does not divide its parent's, and a Morton layout with unequal
+//! `morton_bits`, where `morton.md`'s index formula and its buffer-size formula
+//! contradict each other.
+//!
+//! Everything else — the sparse families, element casting, quantization, sharding,
+//! composites, byte order and device staging — is in the crate's scope and not
+//! implemented yet. Each is refused by name rather than silently mishandled.
 //!
 //! ## Example
 //!
@@ -73,7 +86,7 @@
 //! let Planned::Ready(ready) = plan(&source, &Target::layout(LayoutDescriptor::ColMajor))?
 //! else { panic!("a layout permutation needs no survey") };
 //!
-// The plan says how much memory to allocate, and at what alignment, before
+//! // The plan says how much memory to allocate, and at what alignment, before
 //! // anything is converted.
 //! let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
 //! let report = ready.run(&[&[&data]], &mut [&mut [out.as_mut_slice()]])?;

@@ -573,23 +573,47 @@ fn a_reversed_source_converts_into_a_tiled_destination() {
 /// The acceptance test ADR-044 § 6 names, for the padded destinations: the thread pool's
 /// output is byte-identical to the serial run's, padding included — so a work item cannot
 /// write a byte another item owns, and no item writes padding.
+///
+/// Miri interprets every element copy, so it gets a tensor sized to audit the raw-pointer
+/// write path with these addressing forms rather than to span work items; the multi-item
+/// case runs natively, where the assertion below holds.
+#[cfg(feature = "rayon")]
+const ROWS: u64 = if cfg!(miri) { 8 } else { 512 };
+#[cfg(feature = "rayon")]
+const COLS: u64 = if cfg!(miri) { 16 } else { 1024 };
+/// Equal bit counts covering `COLS`, which is the larger axis.
+#[cfg(feature = "rayon")]
+const MORTON_BITS: u32 = if cfg!(miri) { 4 } else { 10 };
+
 #[cfg(feature = "rayon")]
 #[test]
 fn serial_and_parallel_agree_on_a_padded_destination() {
     const FILL: u8 = 0x33;
-    // Large enough to span several work items at 256 KiB each.
-    let dims = [512u64, 1024];
-    let total = (dims[0] * dims[1]) as usize;
-    let source: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
-    for target in [tiled(vec![16, 16], 0x01, 0x01), morton(vec![10, 10])] {
+    // Hilbert needs a cube of a power of two, so it gets its own shape; the other two take
+    // the rectangle, which is what spans work items natively.
+    let side = 1u64 << MORTON_BITS;
+    let cases: &[(Vec<u64>, LayoutDescriptor)] = &[
+        (vec![ROWS, COLS], tiled(vec![16, 16], 0x01, 0x01)),
+        (vec![ROWS, COLS], morton(vec![MORTON_BITS, MORTON_BITS])),
+        (vec![side, side], hilbert(MORTON_BITS, 2)),
+    ];
+    for (dims, target) in cases {
+        let total = dims.iter().product::<u64>() as usize;
+        let source: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
         let descriptor = descriptor(
-            &dims,
+            dims,
             LayoutDescriptor::RowMajor,
             total as u64,
             ElementType::Uint8,
         );
         let plan = ready(&descriptor, &Target::layout(target.clone()));
-        assert!(plan.work_item_count() > 1, "{:?}", target.tag());
+        if !cfg!(miri) {
+            assert!(
+                plan.work_item_count() > 1,
+                "layout 0x{:02X} over {dims:?} should span work items natively",
+                target.tag()
+            );
+        }
 
         let serial = convert_with_fill(&plan, &source, FILL);
         let mut parallel = AlignedDestination::for_destination(plan.destinations(0)[0]).unwrap();
@@ -599,7 +623,7 @@ fn serial_and_parallel_agree_on_a_padded_destination() {
         assert_eq!(
             serial,
             parallel.as_slice(),
-            "layout 0x{:02X}: serial and parallel disagree",
+            "layout 0x{:02X} over {dims:?}: serial and parallel disagree",
             target.tag()
         );
     }

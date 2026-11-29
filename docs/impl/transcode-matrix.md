@@ -18,11 +18,12 @@ what works today should not have to infer it from an ADR's audit. Hence this tab
 > implementations actually provide is in [Implementation Status](implementation-status.md).
 > This page covers one crate's conversion surface, which is neither.
 
-**Status as of this writing:** `hurray-transcode` converts between the layouts with an
-affine stride form — row-major, column-major and strided, reversed axes and broadcasts
-included — for whole-byte element types. Every other implementable row below reads
-`deferred`. The rows that read `refused` are decided and permanent, and the reason is
-recorded with each.
+**Status as of this writing:** `hurray-transcode` converts between any two **dense**
+layouts for whole-byte element types — row-major, column-major and strided (reversed axes
+and broadcasts included), tiled, Morton and Hilbert. Four dense variants are `deferred` on
+a specification question rather than on implementation work, each with its issue below.
+Every other implementable row reads `deferred`. The rows that read `refused` are decided
+and permanent, and the reason is recorded with each.
 
 Unlike [Implementation Status](implementation-status.md), this page is **hand-maintained**.
 It is updated in the same pass that adds, gates or refuses a conversion — a matrix maintained
@@ -66,11 +67,19 @@ it yet.
 | Conversion | Status | Since | Governed by |
 |---|---|---|---|
 | row-major ↔ column-major ↔ strided, any direction, whole-byte element types | `supported` | 0.3.0 | § 14, `memory-layout.md`, `strided.md` |
-| tiled, Morton or Hilbert at either end | `deferred` | — | § 14, `memory-layout.md` |
+| tiled at either end, dense tile grid and dense intra-tile order (`outer_layout` and `inner_layout` in {`0x01`, `0x02`}) | `supported` | 0.3.0 | § 14, `tiled.md` |
+| tiled with a recursive inner tiling (`inner_layout = 0x04`) whose tile shape **divides** its parent's | `supported` | 0.3.0 | § 14, `tiled.md § Recursive Tiling` |
+| tiled with a strided tile grid (`outer_layout = 0x03`) or strided intra-tile strides (`inner_layout = 0x03`) | `deferred` | — | [#289](https://github.com/pgillet/hurray/issues/289) — `tiled.md § Boundary Padding`'s `total_tiles × tile_elements` does not describe a tile grid placed by arbitrary strides: the tiles may be spaced apart, reversed or overlapping, and the section states no size for any of those. Refused as `UnsupportedConversion` until the specification states one; the addressing itself is unambiguous, so admitting it later is additive. |
+| tiled with a recursive inner tiling whose tile shape does **not** divide its parent's | `deferred` | — | [#290](https://github.com/pgillet/hurray/issues/290) — the nested tiling pads inside the tile, so the tile needs more than `product(tile_shape)` elements while § Element Address lays tiles down in slots of exactly that size: consecutive tiles overlap and two logical indices address one element. |
+| Morton at either end, with **equal** `morton_bits` | `supported` | 0.3.0 | § 14, `morton.md` |
+| Morton with unequal `morton_bits` | `deferred` | — | [#291](https://github.com/pgillet/hurray/issues/291) — `morton.md § Buffer Size` and § Morton Index Computation contradict each other: the index formula leaves holes in the code (bits `[2, 3]` send index `[3, 6]` to 45 where § Buffer Size allows 32 elements), so the two readings disagree about an element's *address*, not just the buffer's size. Choosing one would silently mis-order data for a peer that chose the other. |
+| Hilbert at either end | `supported` | 0.3.0 | § 14, `hilbert.md` |
+| a padded destination's padding bytes (boundary tiles, unused curve cells) | not written | 0.3.0 | `tiled.md § Boundary Padding`, `morton.md § Buffer Size` — their values are undefined and a reader MUST NOT address them, so the run leaves them as the caller allocated them. The plan publishes the padded size, so a caller that wants them zeroed allocates a zeroed buffer. |
 | negative stride → positive stride (axis reversal normalised), and the reverse | `supported` | 0.3.0 | § 14b |
 | zero stride materialised (broadcast expanded) | `supported` | 0.3.0 | § 14b |
 | repeated axis collapsed back to a zero stride | `survey-gated` | 0.3.0 | § 14b — the survey refuses data that does not repeat along the collapsed axis. |
 | a layout conversion of a sub-byte-typed tensor (`int4`, `bool`, the `float6` pair) | `deferred` | — | § 14 — moving one element is a bit-field edit, not a copy; it belongs with the packing row below. |
+| a layout conversion of a rank-0 (scalar) tensor | `supported` | 0.3.0 | `data-model.md § Scalar Tensors` — one element, and only the affine layouts are valid for it. |
 | a layout conversion of an extension-typed (private) tensor | `deferred` | — | § 14g — movement and repacking are permitted; only casting is refused. |
 | a **target** whose strides map two indices to one element (`[1, 1]` over shape `[2, 2]`) | `refused` | — | `Error::AliasingTarget`. Two logical indices would share one stored element, so the destination can represent faithfully only those tensors whose values already agree there — and a plan sees descriptors, never values, so the refusal is unconditional: the conversion would lose a value serially, and two work items could write one byte in parallel (§ 1, § 6). `strided.md` § Aliasing permits such a *descriptor* and places no obligation on a writer to materialise arbitrary values into one, which is the refusal this is. A zero stride is the one exception — that is the broadcast collapse above, where the axis is excluded from the output cover and the survey establishes that the discarded indices carried the same value. |
 | a target whose strides are injective but not *provably* so, with **three or more movable axes** (`[2, 3, 4]` over shape `[2, 2, 2]`) | `deferred` | — | `Error::TargetNotProvablyDistinct`. With at most two axes of extent above 1 there is no gap left: that case is decided exactly by a `gcd`, so an interleaved two-axis target such as `[2, 3]` over shape `[3, 2]` is **supported**, and `[2, 3]` over shape `[4, 3]` is refused as aliasing rather than deferred. Beyond two movable axes the planning check is a sufficient condition — strides strictly nested by magnitude — which admits every dense layout, every permutation of one, and every padded variant; deciding injectivity there is the bounded subset-sum problem, and recognising more interleavings is a later pass, not a correctness gap. `deferred` here is not a scheduled promise: such a target is **unreachable through negotiation** — a layout preference is one tag byte, so no peer can request a stride vector — and no consumer has asked for one, so this waits for a caller rather than for a release. |
