@@ -1097,10 +1097,10 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 ///   exit accumulates a span, so this is unreachable with fewer than three movable axes:
 ///   the two arithmetic-free proofs and the exact test for at most two movable axes all
 ///   answer before any span is needed, and what they answer is true whether or not the span
-///   is representable. A
-///   stride vector that aliases is therefore reported as [`Distinctness::Aliases`], and one
-///   proved injective on two axes as [`Distinctness::Distinct`], even where the span is not
-///   representable; overflow is raised on the one path that genuinely needs it.
+///   is representable. A stride vector that aliases is therefore reported as
+///   [`Distinctness::Aliases`], and one proved injective on at most two movable axes as
+///   [`Distinctness::Distinct`], even where the span is not representable; overflow is
+///   raised on the one path that genuinely needs it.
 ///
 /// # Examples
 ///
