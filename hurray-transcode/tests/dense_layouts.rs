@@ -6,7 +6,7 @@
 //! `supported` or `survey-gated` for this version, and every refusal it names.
 
 use hurray_core::descriptor::{Statistics, StatisticsMask, TensorDescriptor};
-use hurray_core::layout::{MortonLayout, StridedLayout, TiledLayout};
+use hurray_core::layout::{CooLayout, InnerStrides, OuterStrides, StridedLayout, TiledLayout};
 use hurray_core::{
     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode, MIN_BUFFER_ALIGNMENT,
 };
@@ -548,20 +548,64 @@ fn sub_byte_element_types_are_refused_by_name() {
 }
 
 #[test]
-fn layouts_without_an_affine_stride_form_are_refused() {
+fn layouts_this_version_cannot_size_are_refused() {
+    // Every refusal here is a layout whose buffer size the specification does not
+    // determine, which is what stops it being a destination *or* a bounds-checkable
+    // source. The dense layouts that do state their size — tiled with a dense outer and
+    // inner order, Morton, Hilbert — are converted; see `non_affine_layouts.rs`.
     let (source, _) = rm_3x4();
     let targets = [
+        // Sparse: the stored-entry count is in no descriptor field.
+        LayoutDescriptor::Coo(CooLayout::new(0, false)),
+        // A strided outer layout spaces the tiles by an arbitrary stride in tile units,
+        // so § Boundary Padding's `total_tiles × tile_elements` no longer describes it.
         LayoutDescriptor::Tiled(Box::new(
-            TiledLayout::new(vec![3, 2], 0x01, 0x01, None, None, None).unwrap(),
+            TiledLayout::new(
+                vec![3, 2],
+                0x03,
+                0x01,
+                Some(OuterStrides::new(vec![2, 1])),
+                None,
+                None,
+            )
+            .unwrap(),
         )),
-        LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+        // A strided inner layout can reach past the tile's own slot.
+        LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![3, 2],
+                0x01,
+                0x03,
+                None,
+                Some(InnerStrides::new(vec![2, 1])),
+                None,
+            )
+            .unwrap(),
+        )),
+        // A recursive tiling whose tile shape does not divide its parent's pads *inside*
+        // the tile, so consecutive tiles would overlap.
+        LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![3, 4],
+                0x01,
+                0x04,
+                None,
+                None,
+                Some(Box::new(
+                    TiledLayout::new(vec![2, 3], 0x01, 0x01, None, None, None).unwrap(),
+                )),
+            )
+            .unwrap(),
+        )),
     ];
     for target in targets {
         let err = plan(&source, &Target::layout(target.clone())).unwrap_err();
-        assert!(
-            matches!(err, Error::UnsupportedConversion { .. }),
-            "{target:?} gave {err}"
-        );
+        match err {
+            Error::UnsupportedConversion { reason, .. } => {
+                assert!(reason.contains("buffer size"), "{target:?}: {reason}");
+            }
+            other => panic!("{target:?} gave {other}"),
+        }
     }
 }
 

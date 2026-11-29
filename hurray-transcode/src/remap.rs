@@ -1,20 +1,22 @@
-//! The dense remap engine: one element mover for every layout pair with an affine
-//! stride form.
+//! The dense remap engine: one element mover for every pair of dense layouts.
 //!
-//! Row-major, column-major and strided all address their buffer as
-//! `offset = Σ index[k] × stride[k]` (`docs/spec/layouts/strided.md § Element Address`),
-//! and `hurray_core::layout::LayoutDescriptor::dense_element_strides` is what reports the
-//! stride vector for each. So a conversion between any two of them is one loop over the
-//! output index space, reading at the source's strides and writing at the target's —
-//! there is no per-layout code here, and none should be added.
+//! A conversion is one loop over the output index space, reading at the source's
+//! addressing and writing at the target's. What differs between layouts is only how an
+//! index becomes an offset, and that is [`Addressing`]'s three forms — a stride vector for
+//! the affine family, a per-axis offset table for tiled and Morton, Skilling's transform
+//! for Hilbert. There is no per-layout code in the loop, and none should be added: a new
+//! dense layout is a new way to fill an `Addressing`, which
+//! `hurray_core::layout::LayoutDescriptor::separable_axis_offsets` already answers for
+//! every separable one.
 //!
 //! # The arithmetic contract
 //!
 //! Every address this module computes is **proved representable at planning time**, so the
 //! run loop can use plain `int64` arithmetic without a per-element check. [`Geometry`] is
-//! where that proof is established: it computes the byte strides and the lowest and
-//! highest byte a layout addresses in checked `int128`, and refuses the conversion unless
-//! all of them fit in `int64` *and* inside the largest slice this host can address. The
+//! where that proof is established: it computes the per-axis byte contributions and the
+//! lowest and highest byte a layout addresses in checked `int128`, and refuses the
+//! conversion unless all of them fit in `int64` *and* inside the largest slice this host
+//! can address. The
 //! argument the loop then relies on is recorded on [`Remap::byte_address`].
 //!
 //! # Maintenance: the proof is a standing obligation, not a one-time check
@@ -30,20 +32,24 @@
 //!    arithmetic, and a copy of the arithmetic elsewhere is not covered by it.
 //! 2. **Every bulk copy stays inside one run of the cover.** A copy of `n` elements is in
 //!    bounds because those `n` elements are consecutive cover indices along the last axis
-//!    *and* both layouts stride that axis by one — which is what `contiguous_last` means. A
-//!    path that copies across an axis boundary, or at a stride other than 1, needs its own
-//!    bound before it can be trusted.
-//! 3. **Every path is named in a test.** `path_selection_is_explicit` pins which stride
+//!    *and* both layouts advance that axis by exactly one element across the whole run —
+//!    which is what [`Remap::run_len`] establishes, by a stride comparison for an affine
+//!    layout and by walking the axis table for a tiled or Morton one (a tiled axis is
+//!    contiguous inside a tile and jumps at its boundary). A path that copies across an
+//!    axis boundary, or at a stride other than 1, needs its own bound before it can be
+//!    trusted.
+//! 3. **Every path is named in a test.** `path_selection_is_explicit` pins which layout
 //!    pairs choose which path, so deleting or bypassing one is a test failure rather than a
 //!    silent loss of coverage, and `address_safety.rs` runs each path against an independent
 //!    oracle on both destination implementations.
 //!
-//! There are two paths today — per element, and one copy per contiguous run — and two
-//! destinations, the safe slice and the shared raw pointer. A third of either is where to
-//! re-read this list.
+//! There are two paths today — per element, and one copy per contiguous run — three
+//! addressing forms, and two destinations, the safe slice and the shared raw pointer. A
+//! third of any of them is where to re-read this list.
 
 use std::ops::Range;
 
+use hurray_core::layout::addressing::HilbertCoder;
 use hurray_core::{strides_provably_distinct, Distinctness, ElementType, Shape};
 
 use crate::dest::DestinationBytes;
@@ -66,6 +72,222 @@ const TARGET_ITEM_BYTES: u64 = 256 * 1024;
 /// [`Geometry`] convertible to `usize` without a narrowing check in the loop.
 const ADDRESSABLE_LIMIT: i128 = isize::MAX as i128;
 
+/// How a layout turns a logical index into a byte offset from its base.
+///
+/// Three forms cover every dense layout the format defines, and the split is by what the
+/// address *needs*, not by layout tag:
+///
+/// | Form | Address | Layouts |
+/// |---|---|---|
+/// | [`Addressing::Affine`] | `Σ idx[k] × byte_stride[k]` | row-major, column-major, strided |
+/// | [`Addressing::Separable`] | `Σ byte_table[k][idx[k]]` | tiled, Morton |
+/// | [`Addressing::Hilbert`] | one transform over the whole index | Hilbert |
+///
+/// `Affine` is a special case of `Separable` and is kept apart anyway: a stride costs no
+/// memory per index, and an axis can be millions of elements long.
+#[derive(Debug, Clone)]
+pub(crate) enum Addressing {
+    /// Per-axis strides in **bytes**: `stride[k] × elem_bytes`.
+    Affine { byte_strides: Vec<i64> },
+    /// Per-axis contributions in **bytes**, one entry per logical index on that axis, from
+    /// `hurray_core::layout::LayoutDescriptor::separable_axis_offsets`.
+    Separable { byte_tables: Vec<Vec<i64>> },
+    /// Skilling's transform, which mixes the coordinates and so has no per-axis form.
+    Hilbert {
+        coder: HilbertCoder,
+        elem_bytes: i64,
+    },
+}
+
+impl Addressing {
+    /// The affine form, from a layout's element strides.
+    pub(crate) fn affine(strides: &[i64], elem_bytes: u64) -> Result<Self> {
+        let eb = i128::from(elem_bytes);
+        let byte_strides = strides
+            .iter()
+            .map(|&stride| {
+                fits_i64(
+                    i128::from(stride)
+                        .checked_mul(eb)
+                        .ok_or(hurray_core::Error::AddressOverflow)?,
+                )
+            })
+            .collect::<Result<Vec<i64>>>()?;
+        Ok(Self::Affine { byte_strides })
+    }
+
+    /// The separable form, from a layout's per-axis element-offset tables.
+    pub(crate) fn separable(tables: Vec<Vec<i64>>, elem_bytes: u64) -> Result<Self> {
+        let eb = i128::from(elem_bytes);
+        let byte_tables = tables
+            .into_iter()
+            .map(|table| {
+                table
+                    .into_iter()
+                    .map(|offset| {
+                        fits_i64(
+                            i128::from(offset)
+                                .checked_mul(eb)
+                                .ok_or(hurray_core::Error::AddressOverflow)?,
+                        )
+                    })
+                    .collect::<Result<Vec<i64>>>()
+            })
+            .collect::<Result<Vec<Vec<i64>>>>()?;
+        Ok(Self::Separable { byte_tables })
+    }
+
+    /// The Hilbert form, which computes an offset from the whole index at once.
+    pub(crate) fn hilbert(coder: HilbertCoder, elem_bytes: u64) -> Result<Self> {
+        Ok(Self::Hilbert {
+            coder,
+            elem_bytes: fits_i64(i128::from(elem_bytes))?,
+        })
+    }
+
+    /// The byte offset of `idx` from the layout's base.
+    ///
+    /// Overflow is impossible for an index of the shape this addressing was built for:
+    /// see [`Remap::byte_address`], which states the proof and is the only caller.
+    #[inline]
+    fn offset(&self, idx: &[u64]) -> i64 {
+        match self {
+            Self::Affine { byte_strides } => idx
+                .iter()
+                .zip(byte_strides.iter())
+                .fold(0i64, |acc, (&i, &byte_stride)| acc + i as i64 * byte_stride),
+            Self::Separable { byte_tables } => {
+                idx.iter()
+                    .zip(byte_tables.iter())
+                    .fold(0i64, |acc, (&i, table)| {
+                        debug_assert!(
+                            (i as usize) < table.len(),
+                            "index {i} outside the axis table built for this shape"
+                        );
+                        acc + table[i as usize]
+                    })
+            }
+            // The cast is lossless because `extremes` reported this layout's highest
+            // address and `geometry` refused the conversion unless it fit `isize::MAX`.
+            Self::Hilbert { coder, elem_bytes } => coder.element_offset(idx) as i64 * elem_bytes,
+        }
+    }
+
+    /// The extreme low and high byte offsets this addressing reaches over `dims`, each
+    /// clamped past zero, in checked `int128`.
+    ///
+    /// Clamping is what makes the pair bound every **partial** sum and not just the total:
+    /// `low` only ever accumulates terms at most 0 and `high` terms at least 0, so
+    /// dropping any subset of axes from a sum keeps it inside `[low, high]`. That is the
+    /// property [`Remap::byte_address`]'s proof rests on.
+    fn extremes(&self, dims: &[u64], elem_bytes: u64) -> Result<(i128, i128)> {
+        let mut low: i128 = 0;
+        let mut high: i128 = 0;
+        let mut add = |term: i128| -> Result<()> {
+            let slot = if term < 0 { &mut low } else { &mut high };
+            *slot = slot
+                .checked_add(term)
+                .ok_or(hurray_core::Error::AddressOverflow)?;
+            Ok(())
+        };
+        match self {
+            Self::Affine { byte_strides } => {
+                for (&byte_stride, &dim) in byte_strides.iter().zip(dims.iter()) {
+                    // The extreme index on an axis is the only one that can be extreme in
+                    // the offset, because the contribution is linear in the index.
+                    let extent = i128::from(dim - 1);
+                    add(i128::from(byte_stride)
+                        .checked_mul(extent)
+                        .ok_or(hurray_core::Error::AddressOverflow)?)?;
+                }
+            }
+            Self::Separable { byte_tables } => {
+                for table in byte_tables {
+                    // A table's contribution is not monotone in the index — a tiled axis
+                    // steps back to the tile's start at every boundary — so both ends come
+                    // from a scan rather than from the last index.
+                    add(i128::from(table.iter().copied().min().unwrap_or(0)))?;
+                    add(i128::from(table.iter().copied().max().unwrap_or(0)))?;
+                }
+            }
+            Self::Hilbert {
+                coder,
+                elem_bytes: _,
+            } => {
+                // The curve is a bijection onto its padded cube and every dimension fills
+                // it (`hilbert.md § Validity Constraints`), so the offsets are exactly
+                // `0 ..= 2^(rank × order) - 1` and no scan is needed.
+                let cells = i128::from(coder.buffer_elements()?);
+                add((cells - 1)
+                    .checked_mul(i128::from(elem_bytes))
+                    .ok_or(hurray_core::Error::AddressOverflow)?)?;
+            }
+        }
+        Ok((low, high))
+    }
+
+    /// How many consecutive indices from `start` on `axis` advance by exactly one element,
+    /// capped at `limit`.
+    ///
+    /// One means "no run": the caller moves a single element. A value above one licenses a
+    /// single bulk copy of that many elements, which is only sound because both layouts
+    /// step one element at a time across the whole run — the second maintenance rule on
+    /// this module.
+    fn unit_run(&self, axis: usize, start: u64, limit: u64, elem_bytes: i64) -> u64 {
+        match self {
+            Self::Affine { byte_strides } => {
+                if byte_strides.get(axis) == Some(&elem_bytes) {
+                    limit
+                } else {
+                    1
+                }
+            }
+            Self::Separable { byte_tables } => {
+                let table = &byte_tables[axis];
+                let start = start as usize;
+                let mut n = 1u64;
+                // A tiled axis is contiguous *within* a tile and jumps at its boundary, so
+                // the run is found by walking rather than by a stride comparison.
+                while n < limit
+                    && table[start + n as usize] - table[start + n as usize - 1] == elem_bytes
+                {
+                    n += 1;
+                }
+                n
+            }
+            // Consecutive Hilbert indices move one step in index space, which is the
+            // opposite of what a run needs: one step in *storage* for one step along the
+            // last axis. Only an accidental pair would qualify, and recognising it costs
+            // more than it saves.
+            Self::Hilbert { .. } => 1,
+        }
+    }
+
+    /// Whether two addressings place every index of `dims` at the same byte offset.
+    ///
+    /// Sufficient, not necessary: two separable forms could differ by constants that
+    /// cancel across axes and still agree everywhere. A missed equality costs a copy that
+    /// reproduces the source exactly, never a wrong answer, and the case that matters —
+    /// a target spelling the source's own layout — is caught.
+    pub(crate) fn addresses_identically(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Affine { byte_strides: a }, Self::Affine { byte_strides: b }) => a == b,
+            (Self::Separable { byte_tables: a }, Self::Separable { byte_tables: b }) => a == b,
+            (
+                Self::Hilbert {
+                    coder: a,
+                    elem_bytes: ae,
+                },
+                Self::Hilbert {
+                    coder: b,
+                    elem_bytes: be,
+                },
+            ) => a == b && ae == be,
+            _ => false,
+        }
+    }
+}
+
 /// The validated byte geometry of one tensor: where its elements live, relative to the
 /// start of its buffer.
 ///
@@ -76,10 +298,16 @@ pub(crate) struct Geometry {
     /// the descriptor's `byte_offset` for a source, and chosen by the plan for a
     /// destination — non-zero exactly when a stride is negative.
     base: i64,
-    /// Per-axis strides in **bytes**: `stride[k] × elem_bytes`.
-    byte_strides: Vec<i64>,
-    /// One past the highest byte the layout addresses, from the start of the buffer. Zero
-    /// for an empty tensor, which addresses nothing.
+    /// How this layout turns an index into an offset from `base`.
+    addressing: Addressing,
+    /// One past the highest byte **any index addresses**. The bound the run loop's
+    /// arithmetic is proved against; never above `extent`.
+    addressed_end: u64,
+    /// One past the last byte of the smallest buffer that can hold this tensor — the
+    /// layout's own buffer size. Above `addressed_end` for a padded layout, whose
+    /// boundary tiles or unused curve cells are storage no index reaches
+    /// (`tiled.md § Boundary Padding`, `morton.md § Buffer Size`). Zero for an empty
+    /// tensor, which addresses nothing.
     extent: u64,
     /// The lowest byte the layout addresses, from the start of the buffer. Never negative:
     /// that is checked at construction.
@@ -94,10 +322,15 @@ impl Geometry {
         self.base as u64
     }
 
-    /// One past the highest byte addressed, from the start of the buffer: the smallest
-    /// buffer that can hold this tensor.
+    /// One past the last byte of the smallest buffer that can hold this tensor, padding
+    /// included.
     pub(crate) fn extent(&self) -> u64 {
         self.extent
+    }
+
+    /// The addressing this geometry walks.
+    pub(crate) fn addressing(&self) -> &Addressing {
+        &self.addressing
     }
 }
 
@@ -105,11 +338,18 @@ impl Geometry {
 /// `byte_offset` its descriptor declares.
 pub(crate) fn source_geometry(
     dims: &[u64],
-    strides: &[i64],
+    addressing: Addressing,
     byte_offset: u64,
     elem_bytes: u64,
+    buffer_elements: Option<u64>,
 ) -> Result<Geometry> {
-    geometry(dims, strides, i128::from(byte_offset), elem_bytes)
+    geometry(
+        dims,
+        addressing,
+        i128::from(byte_offset),
+        elem_bytes,
+        buffer_elements,
+    )
 }
 
 /// The geometry of a tensor this plan is placing — a destination, whose base is derived
@@ -120,33 +360,17 @@ pub(crate) fn source_geometry(
 /// it that far into the buffer. For non-negative strides the base is 0.
 pub(crate) fn destination_geometry(
     dims: &[u64],
-    strides: &[i64],
+    addressing: Addressing,
     elem_bytes: u64,
+    buffer_elements: Option<u64>,
 ) -> Result<Geometry> {
     // Measured from a base of 0 first, purely to learn how far below it the layout reaches.
-    let reach = negative_reach(dims, strides, elem_bytes)?;
-    geometry(dims, strides, -reach, elem_bytes)
-}
-
-/// How far below its base a layout reaches, in bytes, as a non-positive `int128`.
-fn negative_reach(dims: &[u64], strides: &[i64], elem_bytes: u64) -> Result<i128> {
-    if dims.contains(&0) {
-        return Ok(0);
-    }
-    let elem_bytes = i128::from(elem_bytes);
-    let mut low: i128 = 0;
-    for (&stride, &dim) in strides.iter().zip(dims.iter()) {
-        let term = i128::from(stride)
-            .checked_mul(elem_bytes)
-            .and_then(|byte_stride| byte_stride.checked_mul(i128::from(dim - 1)))
-            .ok_or(hurray_core::Error::AddressOverflow)?;
-        if term < 0 {
-            low = low
-                .checked_add(term)
-                .ok_or(hurray_core::Error::AddressOverflow)?;
-        }
-    }
-    Ok(low)
+    let reach = if dims.contains(&0) {
+        0
+    } else {
+        addressing.extremes(dims, elem_bytes)?.0
+    };
+    geometry(dims, addressing, -reach, elem_bytes, buffer_elements)
 }
 
 /// Computes and validates a tensor's byte geometry.
@@ -155,66 +379,58 @@ fn negative_reach(dims: &[u64], strides: &[i64], elem_bytes: u64) -> Result<i128
 /// only after it has been shown to fit. The three refusals this produces are the whole
 /// arithmetic surface: an overflow beyond `int128`, a value beyond `int64`, and an extent
 /// beyond what this host can address.
-fn geometry(dims: &[u64], strides: &[i64], base: i128, elem_bytes: u64) -> Result<Geometry> {
-    debug_assert_eq!(strides.len(), dims.len());
+///
+/// `buffer_elements` is the layout's own buffer size in elements, which the caller takes
+/// from `hurray_core::layout::LayoutDescriptor::buffer_element_count`. It is not derived
+/// from the addressing: a padded layout stores more than its indices reach, and that
+/// difference is exactly what a destination allocation must include. `None` means the
+/// layout stores exactly what it addresses, which is the affine family — passing its span
+/// through `buffer_element_count` instead would lose a distinction, since that function's
+/// `int64` arithmetic reports an overflow where the honest answer is "representable, but
+/// wider than this host can address".
+fn geometry(
+    dims: &[u64],
+    addressing: Addressing,
+    base: i128,
+    elem_bytes: u64,
+    buffer_elements: Option<u64>,
+) -> Result<Geometry> {
     let eb = i128::from(elem_bytes);
-    let empty = dims.contains(&0);
-
-    let mut byte_strides = Vec::with_capacity(strides.len());
-    // Sum of the extreme negative terms and of the extreme positive terms. Because every
-    // negative term is at most 0 and every positive term at least 0, these two bound every
-    // *partial* sum as well, which is what makes the loop's running total safe.
-    let mut low_sum: i128 = 0;
-    let mut high_sum: i128 = 0;
-    for (&stride, &dim) in strides.iter().zip(dims.iter()) {
-        let byte_stride = i128::from(stride)
-            .checked_mul(eb)
-            .ok_or(hurray_core::Error::AddressOverflow)?;
-        byte_strides.push(fits_i64(byte_stride)?);
-        if empty {
-            continue;
-        }
-        // Every index along this axis is cast to `int64` in the address loop, so the
-        // largest of them has to fit. Only a dimension above 2^63 fails, and only when a
-        // zero stride would have made the cast harmless anyway — checking it outright is
-        // what lets `byte_address` state its proof without a case analysis.
-        let extent = i64::try_from(dim - 1).map_err(|_| Error::BeyondHostLimit {
-            what: "a dimension of the shape",
-            value: i128::from(dim),
-            limit: i128::from(i64::MAX),
-        })?;
-        let term = byte_stride
-            .checked_mul(i128::from(extent))
-            .ok_or(hurray_core::Error::AddressOverflow)?;
-        let slot = if term < 0 {
-            &mut low_sum
-        } else {
-            &mut high_sum
-        };
-        *slot = slot
-            .checked_add(term)
-            .ok_or(hurray_core::Error::AddressOverflow)?;
-    }
 
     // An empty tensor addresses nothing, so it has no span and needs no buffer. The
     // spec's (dim - 1) arithmetic has no meaning for it.
-    if empty {
+    if dims.contains(&0) {
         let base = fits_i64(base)?;
         if base < 0 {
             return Err(hurray_core::Error::AddressOverflow.into());
         }
         return Ok(Geometry {
             base,
-            byte_strides,
+            addressing,
+            addressed_end: 0,
             extent: 0,
             lowest: base as u64,
         });
     }
 
+    // Every index along an axis is cast to `int64` in the address loop, so the largest of
+    // them has to fit. Checking it outright is what lets `byte_address` state its proof
+    // without a case analysis.
+    for &dim in dims {
+        if i64::try_from(dim - 1).is_err() {
+            return Err(Error::BeyondHostLimit {
+                what: "a dimension of the shape",
+                value: i128::from(dim),
+                limit: i128::from(i64::MAX),
+            });
+        }
+    }
+
+    let (low_sum, high_sum) = addressing.extremes(dims, elem_bytes)?;
     let lowest = base
         .checked_add(low_sum)
         .ok_or(hurray_core::Error::AddressOverflow)?;
-    let highest_end = base
+    let addressed_end = base
         .checked_add(high_sum)
         .and_then(|high| high.checked_add(eb))
         .ok_or(hurray_core::Error::AddressOverflow)?;
@@ -228,18 +444,39 @@ fn geometry(dims: &[u64], strides: &[i64], base: i128, elem_bytes: u64) -> Resul
             below: lowest,
         });
     }
-    if highest_end > ADDRESSABLE_LIMIT {
+    // The buffer runs from the lowest byte addressed to that point plus the layout's own
+    // element count — which is where a padded layout's storage exceeds its reach.
+    let extent = match buffer_elements {
+        Some(elements) => {
+            let extent = lowest
+                .checked_add(
+                    i128::from(elements)
+                        .checked_mul(eb)
+                        .ok_or(hurray_core::Error::AddressOverflow)?,
+                )
+                .ok_or(hurray_core::Error::AddressOverflow)?;
+            debug_assert!(
+                extent >= addressed_end,
+                "a layout's buffer size ({extent}) must cover what it addresses \
+                 ({addressed_end})"
+            );
+            extent.max(addressed_end)
+        }
+        None => addressed_end,
+    };
+    if extent > ADDRESSABLE_LIMIT {
         return Err(Error::BeyondHostLimit {
             what: "the byte extent of a tensor's layout",
-            value: highest_end,
+            value: extent,
             limit: ADDRESSABLE_LIMIT,
         });
     }
-    // Both endpoints are now in [0, isize::MAX], so they fit int64 and usize alike.
+    // Every endpoint is now in [0, isize::MAX], so they fit int64 and usize alike.
     Ok(Geometry {
         base: fits_i64(base)?,
-        byte_strides,
-        extent: highest_end as u64,
+        addressing,
+        addressed_end: addressed_end as u64,
+        extent: extent as u64,
         lowest: lowest as u64,
     })
 }
@@ -260,8 +497,16 @@ pub(crate) struct Remap {
     /// disjointness invariant. Iterating the cover writes each output element once, and
     /// the survey is what establishes that the discarded indices carried the same value.
     out_dims: Vec<u64>,
-    src_strides: Vec<i64>,
-    dst_strides: Vec<i64>,
+    /// Element strides of the two layouts, `Some` only for the affine family.
+    ///
+    /// The byte addressing lives in the two geometries; these are kept because two
+    /// questions are about the strides themselves rather than about an address: which
+    /// axes the target broadcasts, and whether the target is *proved* to address every
+    /// element distinctly. Both are affine-only — a zero stride is the only broadcast
+    /// mechanism the format has, and the other dense layouts are injective by
+    /// construction.
+    src_strides: Option<Vec<i64>>,
+    dst_strides: Option<Vec<i64>>,
     src: Geometry,
     dst: Geometry,
     /// Bytes per element. Sub-byte types are refused at plan time, so this is exact — and
@@ -272,9 +517,6 @@ pub(crate) struct Remap {
     /// Elements one work item covers.
     item_elements: u64,
     item_count: usize,
-    /// True when the last axis advances by one element in both layouts, which makes a
-    /// whole row one memory copy instead of one per element.
-    contiguous_last: bool,
 }
 
 impl Remap {
@@ -282,8 +524,8 @@ impl Remap {
     /// safely, or whose destination is not *proved* to address every element distinctly.
     pub(crate) fn new(
         shape: &Shape,
-        src_strides: Vec<i64>,
-        dst_strides: Vec<i64>,
+        src_strides: Option<Vec<i64>>,
+        dst_strides: Option<Vec<i64>>,
         elem_bytes: u64,
         src: Geometry,
         dst: Geometry,
@@ -294,11 +536,16 @@ impl Remap {
         // which is *both* broadcast and empty stays empty — clamping a zero extent up to
         // one would invent an index space for a tensor that has none, and the distinctness
         // check below would then rule on indices that cannot exist.
-        let out_dims: Vec<u64> = dims
-            .iter()
-            .zip(dst_strides.iter())
-            .map(|(&d, &s)| if s == 0 { d.min(1) } else { d })
-            .collect();
+        let out_dims: Vec<u64> = match &dst_strides {
+            Some(strides) => dims
+                .iter()
+                .zip(strides.iter())
+                .map(|(&d, &s)| if s == 0 { d.min(1) } else { d })
+                .collect(),
+            // A tiled, Morton or Hilbert target cannot broadcast: the mechanism is a zero
+            // stride, and none of the three has strides at all.
+            None => dims.clone(),
+        };
 
         // The invariant everything else here rests on: distinct indices of the cover must
         // address distinct output elements. Checked on the *cover* rather than on `dims`,
@@ -314,17 +561,38 @@ impl Remap {
         // aliasing target is refused forever, an unproved one only until the proof is
         // stronger. `Distinctness` is exhaustive, so a new verdict would break this match
         // rather than fall silently into the accepting arm.
-        match strides_provably_distinct(&dst_strides, &out_dims)? {
+        let verdict = match &dst_strides {
+            Some(strides) => strides_provably_distinct(strides, &out_dims)?,
+            // The other three dense layouts are injective by construction, each for its
+            // own reason, and every reason is a precondition `plan` has already enforced:
+            //
+            // - **tiled** — tiles partition the index space (`floor` and `mod` of the same
+            //   tile shape), and `plan` accepts only the variants whose tiles occupy
+            //   disjoint `product(tile_shape)`-element slots, which is exactly what
+            //   `buffer_element_count` returning `Some` certifies. Within a tile the inner
+            //   order is dense, hence injective.
+            // - **Morton** — dimension `d` owns code bits `b × rank + d`, a disjoint set
+            //   per dimension, so distinct indices differ in some bit of the code. This
+            //   needs `shape[k] ≤ 2^morton_bits[k]`, which `validate_against_shape`
+            //   enforces in `plan`.
+            // - **Hilbert** — the curve is a bijection onto `2^(rank × order)` cells and
+            //   every dimension fills it.
+            //
+            // `the_non_affine_targets_address_every_index_distinctly` checks all three
+            // exhaustively, so this comment is an argument with a test behind it.
+            None => Distinctness::Distinct,
+        };
+        match verdict {
             Distinctness::Distinct => {}
             Distinctness::Aliases => {
                 return Err(Error::AliasingTarget {
-                    strides: dst_strides,
+                    strides: dst_strides.unwrap_or_default(),
                     dims: out_dims,
                 })
             }
             Distinctness::NotProven => {
                 return Err(Error::TargetNotProvablyDistinct {
-                    strides: dst_strides,
+                    strides: dst_strides.unwrap_or_default(),
                     dims: out_dims,
                 })
             }
@@ -346,11 +614,6 @@ impl Remap {
             value: i128::from(items),
             limit: usize::MAX as i128,
         })?;
-        let contiguous_last = match (src_strides.last(), dst_strides.last()) {
-            (Some(&s), Some(&d)) => s == 1 && d == 1,
-            // A rank-0 tensor is a single element: there is no row to copy.
-            _ => false,
-        };
         Ok(Self {
             dims,
             out_dims,
@@ -362,7 +625,6 @@ impl Remap {
             total,
             item_elements,
             item_count,
-            contiguous_last,
         })
     }
 
@@ -379,13 +641,36 @@ impl Remap {
         if self.total == 0 {
             return Vec::new();
         }
-        self.dst_strides
-            .iter()
-            .zip(self.src_strides.iter())
+        // Collapsing is a zero target stride against a non-zero source one, so it exists
+        // only when both layouts are affine: nothing else has a stride to be zero.
+        let (Some(dst), Some(src)) = (&self.dst_strides, &self.src_strides) else {
+            return Vec::new();
+        };
+        dst.iter()
+            .zip(src.iter())
             .enumerate()
             .filter(|(k, (&dst, &src))| dst == 0 && src != 0 && self.dims[*k] > 1)
             .map(|(k, _)| k as u32)
             .collect()
+    }
+
+    /// How many elements from `idx` the two layouts can move as one copy: the length of
+    /// the run on the last axis over which **both** advance by exactly one element.
+    ///
+    /// One means a single element. The cap is what keeps a bulk copy inside one run of the
+    /// cover, which is the bound that licenses it (maintenance rule 2 on this module).
+    #[inline]
+    fn run_len(&self, idx: &[u64], remaining: u64) -> u64 {
+        // A rank-0 tensor is a single element: there is no row to copy.
+        if idx.is_empty() {
+            return 1;
+        }
+        let last = idx.len() - 1;
+        let limit = remaining.min(self.out_dims[last] - idx[last]);
+        let eb = self.elem_bytes as i64;
+        limit
+            .min(self.src.addressing().unit_run(last, idx[last], limit, eb))
+            .min(self.dst.addressing().unit_run(last, idx[last], limit, eb))
     }
 
     /// Runs work items `items`, copying elements from `src` into `dst`.
@@ -411,12 +696,7 @@ impl Remap {
         let mut elements = 0u64;
         while remaining > 0 {
             // A run of `n` elements that is contiguous in both layouts is one copy.
-            let n = if self.contiguous_last {
-                let last = idx.len() - 1;
-                remaining.min(self.out_dims[last] - idx[last])
-            } else {
-                1
-            };
+            let n = self.run_len(&idx, remaining);
             let src_at = self.byte_address(&self.src, &idx);
             let dst_at = self.byte_address(&self.dst, &idx);
             let len = n as usize * eb;
@@ -487,18 +767,19 @@ impl Remap {
     ///
     /// # Why plain `int64` arithmetic cannot overflow here
     ///
-    /// Let `t_k = idx[k] × byte_strides[k]`. Since `0 ≤ idx[k] ≤ dims[k] - 1`, each `t_k`
-    /// lies between `0` and the extreme term `byte_strides[k] × (dims[k] - 1)` that
-    /// [`geometry`] already computed — on the same side of zero. [`geometry`] summed the
-    /// negative extremes into `lowest` and the positive extremes into `highest_end`, and
-    /// refused the conversion unless **both** fit in `[0, isize::MAX]`.
+    /// [`Addressing::offset`] sums one term `t_k` per axis — a stride product, a table
+    /// entry, or, for Hilbert, a single term for the whole index. Each `t_k` lies in the
+    /// range [`Addressing::extremes`] reported for that axis, and `extremes` accumulated
+    /// those ranges into `low` and `high` **clamped past zero**: `low` holds only terms at
+    /// most `0`, `high` only terms at least `0`. [`geometry`] then refused the conversion
+    /// unless `base + low` and `base + high + elem_bytes` both fit in `[0, isize::MAX]`.
     ///
-    /// Because every negative term is at most `0` and every positive term at least `0`,
-    /// dropping any subset of terms keeps the sum inside `[lowest, highest_end]`. Every
-    /// *partial* sum this function forms is such a subset, so the running total — and the
-    /// result — lie in `[lowest, highest_end] ⊆ [0, isize::MAX]`. No intermediate value
-    /// can leave `int64`, the result is non-negative, and the cast to `usize` is lossless
-    /// on both 32- and 64-bit hosts.
+    /// Because of the clamping, dropping any subset of terms keeps a sum inside
+    /// `[low, high]`. Every *partial* sum this function forms is such a subset, so the
+    /// running total stays in `[low, high]` and the result in
+    /// `[lowest, addressed_end) ⊆ [0, isize::MAX]`. No intermediate value can leave
+    /// `int64`, the result is non-negative, and the cast to `usize` is lossless on both
+    /// 32- and 64-bit hosts.
     ///
     /// The `idx[k] as i64` cast is lossless for the same reason: [`geometry`] refused the
     /// conversion unless every `dims[k] - 1` fits in `int64`, and `idx[k]` never exceeds
@@ -507,17 +788,12 @@ impl Remap {
     /// The `debug_assert` is a check of that reasoning, not the reason it holds.
     #[inline]
     fn byte_address(&self, geometry: &Geometry, idx: &[u64]) -> usize {
-        let address = idx
-            .iter()
-            .zip(geometry.byte_strides.iter())
-            .fold(geometry.base, |acc, (&i, &byte_stride)| {
-                acc + i as i64 * byte_stride
-            });
+        let address = geometry.base + geometry.addressing.offset(idx);
         debug_assert!(
-            address >= geometry.lowest as i64 && (address as u64) < geometry.extent,
+            address >= geometry.lowest as i64 && (address as u64) < geometry.addressed_end,
             "address {address} outside the proved range [{}, {})",
             geometry.lowest,
-            geometry.extent
+            geometry.addressed_end
         );
         address as usize
     }
@@ -604,17 +880,102 @@ pub(crate) fn element_bytes(
 
 #[cfg(test)]
 mod tests {
+    use hurray_core::layout::{
+        HilbertLayout, LayoutDescriptor, MortonLayout, StridedLayout, TiledLayout,
+    };
+
     use super::*;
+
+    /// The buffer size of an affine layout, through core's own rule.
+    fn affine_elements(dims: &[u64], strides: &[i64]) -> u64 {
+        let shape = Shape::new(dims.to_vec()).unwrap();
+        LayoutDescriptor::Strided(StridedLayout::new(strides.to_vec()))
+            .buffer_element_count(&shape)
+            .unwrap()
+            .unwrap()
+    }
 
     fn remap(dims: Vec<u64>, src: Vec<i64>, dst: Vec<i64>, elem_bytes: u64) -> Remap {
         let shape = Shape::new(dims.clone()).unwrap();
+        let src_addressing = Addressing::affine(&src, elem_bytes).unwrap();
+        let dst_addressing = Addressing::affine(&dst, elem_bytes).unwrap();
         // A source with a negative stride needs its base placed above its own reach, which
         // is what a real descriptor's `byte_offset` does.
-        let reach = negative_reach(&dims, &src, elem_bytes).unwrap();
+        let reach = if dims.contains(&0) {
+            0
+        } else {
+            src_addressing.extremes(&dims, elem_bytes).unwrap().0
+        };
         let byte_offset = u64::try_from(-reach).unwrap();
-        let source = source_geometry(&dims, &src, byte_offset, elem_bytes).unwrap();
-        let destination = destination_geometry(&dims, &dst, elem_bytes).unwrap();
-        Remap::new(&shape, src, dst, elem_bytes, source, destination).unwrap()
+        let source = source_geometry(
+            &dims,
+            src_addressing,
+            byte_offset,
+            elem_bytes,
+            Some(affine_elements(&dims, &src)),
+        )
+        .unwrap();
+        let destination = destination_geometry(
+            &dims,
+            dst_addressing,
+            elem_bytes,
+            Some(affine_elements(&dims, &dst)),
+        )
+        .unwrap();
+        Remap::new(
+            &shape,
+            Some(src),
+            Some(dst),
+            elem_bytes,
+            source,
+            destination,
+        )
+        .unwrap()
+    }
+
+    /// A remap whose destination is a layout with no stride vector.
+    fn remap_into(dims: Vec<u64>, target: &LayoutDescriptor, elem_bytes: u64) -> Remap {
+        let shape = Shape::new(dims.clone()).unwrap();
+        let src: Vec<i64> = LayoutDescriptor::RowMajor
+            .dense_element_strides(&shape)
+            .unwrap()
+            .unwrap();
+        let dst_addressing = addressing_of(target, &shape, elem_bytes);
+        let source = source_geometry(
+            &dims,
+            Addressing::affine(&src, elem_bytes).unwrap(),
+            0,
+            elem_bytes,
+            Some(affine_elements(&dims, &src)),
+        )
+        .unwrap();
+        let destination = destination_geometry(
+            &dims,
+            dst_addressing,
+            elem_bytes,
+            Some(target.buffer_element_count(&shape).unwrap().unwrap()),
+        )
+        .unwrap();
+        Remap::new(&shape, Some(src), None, elem_bytes, source, destination).unwrap()
+    }
+
+    /// The addressing of any dense layout, by the same capability order `plan` uses.
+    fn addressing_of(layout: &LayoutDescriptor, shape: &Shape, elem_bytes: u64) -> Addressing {
+        if let Some(strides) = layout.dense_element_strides(shape).unwrap() {
+            Addressing::affine(&strides, elem_bytes).unwrap()
+        } else if let Some(tables) = layout.separable_axis_offsets(shape).unwrap() {
+            Addressing::separable(tables, elem_bytes).unwrap()
+        } else if let LayoutDescriptor::Hilbert(h) = layout {
+            Addressing::hilbert(HilbertCoder::new(h, shape).unwrap(), elem_bytes).unwrap()
+        } else {
+            panic!("not a dense layout")
+        }
+    }
+
+    fn tiled(tile_shape: Vec<u64>, outer: u8, inner: u8) -> LayoutDescriptor {
+        LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(tile_shape, outer, inner, None, None, None).unwrap(),
+        ))
     }
 
     /// The geometry contract, over the whole cover rather than over the addresses one run
@@ -633,27 +994,35 @@ mod tests {
                     geometry.lowest
                 );
                 assert!(
+                    at + elem <= geometry.addressed_end as usize,
+                    "{name} address {at} + {elem} past the proved end {} at {idx:?}",
+                    geometry.addressed_end
+                );
+                assert!(
                     at + elem <= geometry.extent as usize,
-                    "{name} address {at} + {elem} past the proved extent {} at {idx:?}",
+                    "{name} address {at} + {elem} outside the buffer extent {} at {idx:?}",
                     geometry.extent
                 );
             }
         }
     }
 
-    /// Which stride pairs take which execution path. A new path, or a path that stops being
+    /// Which layout pairs take which execution path. A new path, or a path that stops being
     /// reachable, shows up here rather than as a quiet loss of coverage (rule 3 in this
     /// module's maintenance notes).
     #[test]
     fn path_selection_is_explicit() {
-        // Bulk copy: both layouts advance the last axis by one element.
+        // Bulk copy: both layouts advance the last axis by one element, so a whole row of
+        // four goes in one copy.
         for (dims, src, dst) in [
             (vec![3, 4], vec![4, 1], vec![8, 1]),  // padded rows
             (vec![3, 4], vec![4, 1], vec![-4, 1]), // reversed rows
             (vec![2, 3, 4], vec![12, 4, 1], vec![24, 4, 1]),
         ] {
-            assert!(
-                remap(dims.clone(), src.clone(), dst.clone(), 1).contiguous_last,
+            let remap = remap(dims.clone(), src.clone(), dst.clone(), 1);
+            assert_eq!(
+                remap.run_len(&vec![0; dims.len()], remap.total),
+                *dims.last().unwrap(),
                 "{dims:?}: {src:?} → {dst:?} should copy whole runs"
             );
         }
@@ -663,13 +1032,42 @@ mod tests {
             (vec![3, 4], vec![1, 3], vec![4, 1]),  // column-major →
             (vec![3, 4], vec![4, 1], vec![16, 4]), // strided last axis
         ] {
-            assert!(
-                !remap(dims.clone(), src.clone(), dst.clone(), 1).contiguous_last,
+            let remap = remap(dims.clone(), src.clone(), dst.clone(), 1);
+            assert_eq!(
+                remap.run_len(&vec![0; dims.len()], remap.total),
+                1,
                 "{dims:?}: {src:?} → {dst:?} should move single elements"
             );
         }
         // A rank-0 tensor is one element and has no run to copy.
-        assert!(!remap(vec![], vec![], vec![], 4).contiguous_last);
+        let scalar = remap(vec![], vec![], vec![], 4);
+        assert_eq!(scalar.run_len(&[], 1), 1);
+
+        // A tiled target is contiguous *inside* a tile and jumps at its boundary, so the
+        // run is the tile width — never the whole row, which would copy across the jump.
+        let into_tiles = remap_into(vec![4, 4], &tiled(vec![2, 2], 0x01, 0x01), 1);
+        assert_eq!(into_tiles.run_len(&[0, 0], into_tiles.total), 2);
+        assert_eq!(into_tiles.run_len(&[0, 1], into_tiles.total), 1); // one left in the tile
+        assert_eq!(into_tiles.run_len(&[0, 2], into_tiles.total), 2); // the next tile
+
+        // A column-major inner order has no run at all: consecutive elements of a row sit
+        // a column apart inside the tile.
+        let into_colmajor_tiles = remap_into(vec![4, 4], &tiled(vec![2, 2], 0x01, 0x02), 1);
+        assert_eq!(into_colmajor_tiles.run_len(&[0, 0], 4), 1);
+
+        // Morton and Hilbert interleave, so neither ever runs.
+        let into_morton = remap_into(
+            vec![4, 4],
+            &LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+            1,
+        );
+        assert_eq!(into_morton.run_len(&[0, 0], 4), 1);
+        let into_hilbert = remap_into(
+            vec![4, 4],
+            &LayoutDescriptor::Hilbert(HilbertLayout::new(2, 2).unwrap()),
+            1,
+        );
+        assert_eq!(into_hilbert.run_len(&[0, 0], 4), 1);
     }
 
     /// The geometry bound holds on both paths, at several element widths, with reversed and
@@ -694,6 +1092,99 @@ mod tests {
         }
     }
 
+    /// The same bound for the layouts with no stride vector, whose addresses come from a
+    /// table or from the curve rather than from a dot product — including the padded cases,
+    /// where the destination addresses less than it allocates.
+    #[test]
+    fn every_non_affine_address_lies_inside_the_proved_geometry() {
+        let cases: &[(Vec<u64>, LayoutDescriptor)] = &[
+            (vec![4, 4], tiled(vec![2, 2], 0x01, 0x01)),
+            (vec![6, 8], tiled(vec![2, 4], 0x01, 0x01)),
+            (vec![5, 5], tiled(vec![2, 2], 0x01, 0x02)), // boundary padding on both axes
+            (vec![5, 5], tiled(vec![2, 2], 0x02, 0x01)),
+            (vec![4, 4, 4], tiled(vec![2, 2, 2], 0x01, 0x01)),
+            (
+                vec![4, 4],
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+            ),
+            (
+                vec![3, 3],
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()), // padded
+            ),
+            (
+                vec![4, 4],
+                LayoutDescriptor::Hilbert(HilbertLayout::new(2, 2).unwrap()),
+            ),
+            (
+                vec![4, 4, 4],
+                LayoutDescriptor::Hilbert(HilbertLayout::new(2, 3).unwrap()),
+            ),
+        ];
+        for (dims, target) in cases {
+            for elem_bytes in [1, 2, 4, 8] {
+                let remap = remap_into(dims.clone(), target, elem_bytes);
+                assert_addresses_stay_inside_their_geometry(&remap);
+            }
+        }
+    }
+
+    /// The claim `Remap::new` makes for a target with no stride vector: its addressing is
+    /// injective, so the distinctness predicate is not needed. Checked exhaustively here,
+    /// because the alternative is an unverified assertion in a comment.
+    #[test]
+    fn the_non_affine_targets_address_every_index_distinctly() {
+        let cases: &[(Vec<u64>, LayoutDescriptor)] = &[
+            (vec![4, 4], tiled(vec![2, 2], 0x01, 0x01)),
+            (vec![5, 7], tiled(vec![2, 3], 0x01, 0x01)),
+            (vec![5, 7], tiled(vec![2, 3], 0x02, 0x02)),
+            (vec![5, 7], tiled(vec![3, 2], 0x01, 0x02)),
+            (vec![5, 7], tiled(vec![1, 7], 0x01, 0x01)), // one tile per row
+            (vec![6, 6], tiled(vec![6, 6], 0x01, 0x01)), // a single tile
+            (vec![3, 4, 5], tiled(vec![2, 2, 2], 0x01, 0x01)),
+            (
+                vec![3, 3],
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+            ),
+            (
+                vec![4, 7],
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 3]).unwrap()),
+            ),
+            (
+                vec![3, 3, 3],
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2, 2]).unwrap()),
+            ),
+            (
+                vec![2, 2],
+                LayoutDescriptor::Hilbert(HilbertLayout::new(1, 2).unwrap()),
+            ),
+            (
+                vec![8, 8],
+                LayoutDescriptor::Hilbert(HilbertLayout::new(3, 2).unwrap()),
+            ),
+            (
+                vec![4, 4, 4],
+                LayoutDescriptor::Hilbert(HilbertLayout::new(2, 3).unwrap()),
+            ),
+        ];
+        for (dims, target) in cases {
+            let shape = Shape::new(dims.clone()).unwrap();
+            let addressing = addressing_of(target, &shape, 1);
+            let total: u64 = dims.iter().product();
+            let mut seen = std::collections::HashMap::new();
+            let mut idx = vec![0u64; dims.len()];
+            for flat in 0..total {
+                decode_into(flat, dims, &mut idx);
+                let at = addressing.offset(&idx);
+                if let Some(first) = seen.insert(at, idx.clone()) {
+                    panic!(
+                        "layout 0x{:02X} over {dims:?} maps {first:?} and {idx:?} both to {at}",
+                        target.tag()
+                    );
+                }
+            }
+        }
+    }
+
     /// A destination's extent is exactly what its own addresses need: one element past the
     /// highest, and no slack. An optimization that over-allocates would hide a bound error.
     #[test]
@@ -709,5 +1200,18 @@ mod tests {
             highest + remap.elem_bytes as usize,
             remap.dst.extent as usize
         );
+    }
+
+    /// A padded destination's extent is deliberately **not** tight: it holds whole tiles,
+    /// including the boundary padding no index addresses. Allocating only what the indices
+    /// reach would produce a buffer no conforming reader accepts.
+    #[test]
+    fn a_padded_destination_allocates_its_padding() {
+        // Shape [5, 5] in 2×2 tiles: a 3×3 tile grid of 4 elements each, so 36 elements
+        // hold a tensor of 25. The highest index [4, 4] sits in the last tile's first slot.
+        let remap = remap_into(vec![5, 5], &tiled(vec![2, 2], 0x01, 0x01), 1);
+        assert_eq!(remap.dst.extent, 36);
+        assert_eq!(remap.dst.addressed_end, 33);
+        assert!(remap.dst.addressed_end < remap.dst.extent);
     }
 }

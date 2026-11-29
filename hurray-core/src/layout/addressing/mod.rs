@@ -16,6 +16,8 @@ pub mod row_major;
 pub mod strided;
 pub mod tiled;
 
+pub use hilbert::HilbertCoder;
+
 use crate::{ElementType, Error, Result, Shape, DYNAMIC};
 
 /// Implemented by every dense layout descriptor.

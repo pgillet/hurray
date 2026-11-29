@@ -46,6 +46,98 @@ impl ElementAddress for MortonLayout {
     }
 }
 
+/// The per-axis element-offset contributions of a Morton layout.
+///
+/// Morton addressing is **separable**: `morton.md § Morton Index Computation` sends bit
+/// `b` of dimension `d` to code bit `b × rank + d`, so each dimension owns a disjoint set
+/// of code bits and the interleaved code is the *sum* of per-dimension contributions.
+/// Entry `k[i]` is what index `i` on axis `k` contributes, so
+/// `element_offset(idx) == Σ_k tables[k][idx[k]]`.
+///
+/// Every entry is non-negative — the contributions are bit spreads of a non-negative
+/// index — which is what lets a caller bound a partial sum by the total.
+///
+/// # Errors
+///
+/// - [`Error::IndexArithmeticOverflow`] — the bits sum past 64, so a code does not fit a
+///   `uint64`.
+/// - [`Error::IndexRankMismatch`] — `morton_bits.len()` does not equal the shape rank.
+/// - [`Error::AddressOverflow`] — a code exceeds `int64`, which the signed offset
+///   arithmetic every caller uses cannot carry.
+pub(crate) fn axis_offsets(layout: &MortonLayout, dims: &[u64]) -> Result<Vec<Vec<i64>>> {
+    if layout.morton_bits.len() != dims.len() {
+        return Err(Error::IndexRankMismatch {
+            index_rank: layout.morton_bits.len(),
+            shape_rank: dims.len(),
+        });
+    }
+    let total_bits: u32 = layout.morton_bits.iter().sum();
+    if total_bits > 64 {
+        return Err(Error::IndexArithmeticOverflow);
+    }
+    let rank = dims.len() as u32;
+    let mut tables = Vec::with_capacity(dims.len());
+    for (d, (&dim, &bits)) in dims.iter().zip(layout.morton_bits.iter()).enumerate() {
+        let extent = usize::try_from(dim).map_err(|_| Error::AddressOverflow)?;
+        let mut table = Vec::with_capacity(extent);
+        for i in 0..dim {
+            let mut code: u64 = 0;
+            for b in 0..bits {
+                let bit = (i >> b) & 1;
+                // Σ bits ≤ 64 does not bound the shift: bits [60, 1] over rank 2 sums
+                // to 61 and still sends bit 59 of dimension 0 to code bit 118. Checked
+                // here for the same reason `element_offset` checks it.
+                let shift = b * rank + d as u32;
+                if shift >= 64 {
+                    return Err(Error::IndexArithmeticOverflow);
+                }
+                code |= bit << shift;
+            }
+            table.push(i64::try_from(code).map_err(|_| Error::AddressOverflow)?);
+        }
+        tables.push(table);
+    }
+    Ok(tables)
+}
+
+/// The number of elements a buffer must hold for a Morton layout: `2^Σ morton_bits`,
+/// per `morton.md § Buffer Size` — or `None` when the specification's own sections
+/// disagree about it.
+///
+/// Larger than the element count whenever a dimension is not a power of two — the padding
+/// `morton.md`'s own note warns about, bounded by `2^rank`.
+///
+/// # Why unequal bit counts return `None`
+///
+/// § Morton Index Computation places bit `b` of dimension `d` at code bit `b × rank + d`,
+/// **skipping** dimensions that have run out of bits without reusing the positions they
+/// would have occupied. With equal counts nothing is skipped and the codes fill
+/// `0 ..= 2^Σ bits - 1` exactly, which is what § Buffer Size states. With unequal counts
+/// the code has holes, and the highest code exceeds that size: over `morton_bits = [2, 3]`
+/// the index `[3, 6]` encodes to 45, where § Buffer Size allows 32 elements. The
+/// non-normative note's bound — "worst-case padding factor per dimension is strictly less
+/// than 2×" — is violated too, and far more severely (`[1, 5]` reaches a factor above 10),
+/// so the two size statements describe a **dense** code while the index formula produces a
+/// sparse one. Which of the two is normative is a question for the specification, not for
+/// this function to guess: the readings disagree about the *address* of an element, so
+/// picking one would silently mis-order data for any peer that picked the other.
+///
+/// # Errors
+///
+/// [`Error::IndexArithmeticOverflow`] — the bits sum to 64 or more, so the size does not
+/// fit a `uint64`.
+pub(crate) fn buffer_elements(layout: &MortonLayout) -> Result<Option<u64>> {
+    let bits = &layout.morton_bits;
+    if bits.iter().any(|b| b != &bits[0]) {
+        return Ok(None);
+    }
+    let total_bits: u32 = bits.iter().sum();
+    Ok(Some(
+        1u64.checked_shl(total_bits)
+            .ok_or(Error::IndexArithmeticOverflow)?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

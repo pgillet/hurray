@@ -12,7 +12,9 @@ use std::ops::Range;
 use hurray_core::descriptor::TensorDescriptor;
 use hurray_core::{BufferHandle, DeviceTag, LayoutDescriptor, SyncMode};
 
-use crate::remap::{destination_geometry, element_bytes, source_geometry, Remap};
+use hurray_core::layout::addressing::HilbertCoder;
+
+use crate::remap::{destination_geometry, element_bytes, source_geometry, Addressing, Remap};
 use crate::{Error, Result};
 
 /// The buffers of one input tensor, in its descriptor's buffer-table order.
@@ -510,13 +512,26 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     source.layout.validate_against_shape(shape)?;
     target.layout.validate_against_shape(shape)?;
 
-    let src_strides = affine_strides(&source.layout, source, target)?;
-    let dst_strides = affine_strides(&target.layout, source, target)?;
+    let source_side = layout_plan(&source.layout, source, target, elem_bytes)?;
+    let target_side = layout_plan(&target.layout, source, target, elem_bytes)?;
+
+    // Two descriptions imply the same bytes exactly when they address every index
+    // identically. The comparison belongs here because this crate owns the arithmetic
+    // that decides it — pushing it onto every caller is what § 5 refuses.
+    let aliases = source_side
+        .addressing
+        .addresses_identically(&target_side.addressing);
 
     // The source's byte geometry, validated: every address its layout reaches is proved
     // representable and inside its own buffer here, before a run reads a byte. This is
     // also where a descriptor whose buffer cannot hold the tensor it describes is caught.
-    let src_geometry = source_geometry(shape.dims(), &src_strides, source.byte_offset, elem_bytes)?;
+    let src_geometry = source_geometry(
+        shape.dims(),
+        source_side.addressing,
+        source.byte_offset,
+        elem_bytes,
+        source_side.buffer_elements,
+    )?;
     if src_geometry.extent() > handle.byte_size() {
         return Err(Error::SourceBufferTooSmall {
             tensor: 0,
@@ -526,11 +541,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         });
     }
 
-    // Two descriptions imply the same bytes exactly when they address every index
-    // identically, which for this family is one comparison: the stride vectors. The
-    // comparison belongs here because this crate owns the arithmetic that decides it —
-    // pushing it onto every caller is what § 5 refuses.
-    if src_strides == dst_strides {
+    if aliases {
         let output = output_descriptor(source, target, handle, source.byte_offset)?;
         return Ok(Planned::Ready(ReadyPlan {
             inputs: vec![source.clone()],
@@ -547,7 +558,12 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // The destination's geometry, by the same checked arithmetic. It also chooses the
     // output's `byte_offset`: a negative stride reverses an axis, so element [0, …, 0] is
     // not the lowest address the tensor reads, and the base has to sit that far in.
-    let dst_geometry = destination_geometry(shape.dims(), &dst_strides, elem_bytes)?;
+    let dst_geometry = destination_geometry(
+        shape.dims(),
+        target_side.addressing,
+        elem_bytes,
+        target_side.buffer_elements,
+    )?;
     let dst_byte_size = dst_geometry.extent();
     let dst_byte_offset = dst_geometry.byte_offset();
     // The alignment is carried from the source: this version converts the layout and
@@ -566,8 +582,8 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     )?;
     let remap = Remap::new(
         shape,
-        src_strides,
-        dst_strides,
+        source_side.strides,
+        target_side.strides,
         elem_bytes,
         src_geometry,
         dst_geometry,
@@ -603,20 +619,82 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     }
 }
 
-/// The stride vector of a layout, or a refusal naming the pair.
-fn affine_strides(
+/// What one layout comes to for one shape: how it addresses, and how much storage it
+/// needs.
+struct LayoutSide {
+    addressing: Addressing,
+    /// Element strides, `Some` for the affine family only. [`Remap`] needs them for the
+    /// two questions that are about strides rather than addresses.
+    strides: Option<Vec<i64>>,
+    /// The layout's own buffer size in elements, padding included, or `None` when the
+    /// layout stores exactly what it addresses.
+    buffer_elements: Option<u64>,
+}
+
+/// Resolves a layout's addressing and buffer size, or refuses the conversion naming the
+/// pair.
+///
+/// The order is capability-first rather than tag-first: a layout is affine, else
+/// separable, else Hilbert, else not something this crate can walk. Only Hilbert is named,
+/// because it is the one dense layout with neither of the two general forms.
+fn layout_plan(
     layout: &LayoutDescriptor,
     source: &TensorDescriptor,
     target: &Target,
-) -> Result<Vec<i64>> {
-    layout
-        .dense_element_strides(&source.shape)?
-        .ok_or_else(|| Error::UnsupportedConversion {
-            from: format!("layout 0x{:02X}", source.layout.tag()),
-            to: format!("layout 0x{:02X}", target.layout.tag()),
-            reason: "this version converts between layouts with an affine stride form \
-                     (row-major, column-major, strided) only",
-        })
+    elem_bytes: u64,
+) -> Result<LayoutSide> {
+    let shape = &source.shape;
+    let refuse = |reason: &'static str| Error::UnsupportedConversion {
+        from: format!("layout 0x{:02X}", source.layout.tag()),
+        to: format!("layout 0x{:02X}", target.layout.tag()),
+        reason,
+    };
+
+    // The affine family stores exactly the span it addresses, and the geometry computes
+    // that span in checked `int128` — so its size is left to the geometry rather than
+    // taken from `buffer_element_count`, which would report an overflow for a stride
+    // vector that is merely wider than this host can address.
+    if let Some(strides) = layout.dense_element_strides(shape)? {
+        return Ok(LayoutSide {
+            addressing: Addressing::affine(&strides, elem_bytes)?,
+            strides: Some(strides),
+            buffer_elements: None,
+        });
+    }
+
+    // Every other layout states its own buffer size, and the absence of one is the
+    // sharper refusal: storage the specification does not determine can be neither
+    // allocated for a destination nor bounds-checked for a source.
+    let Some(buffer_elements) = layout.buffer_element_count(shape)? else {
+        return Err(refuse(
+            "this layout's buffer size is not determined by the specification: a sparse \
+             or indirect layout sizes its buffers from the data (the sparse pass); a \
+             tiled layout with strided outer or inner strides, or with a recursive tiling \
+             whose tile shape does not divide its parent's, has no stated size at all \
+             (tiled.md § Boundary Padding); and a Morton layout with unequal morton_bits \
+             has two contradictory ones (morton.md § Buffer Size against § Morton Index \
+             Computation)",
+        ));
+    };
+    if let Some(tables) = layout.separable_axis_offsets(shape)? {
+        return Ok(LayoutSide {
+            addressing: Addressing::separable(tables, elem_bytes)?,
+            strides: None,
+            buffer_elements: Some(buffer_elements),
+        });
+    }
+    if let LayoutDescriptor::Hilbert(h) = layout {
+        return Ok(LayoutSide {
+            addressing: Addressing::hilbert(HilbertCoder::new(h, shape)?, elem_bytes)?,
+            strides: None,
+            buffer_elements: Some(buffer_elements),
+        });
+    }
+    Err(refuse(
+        "this version converts between the dense layouts — row-major, column-major, \
+         strided, tiled, Morton and Hilbert; sparse, block-paged and composite tensors \
+         are converted by their own passes",
+    ))
 }
 
 /// Builds the output descriptor through `hurray-core`'s own constructor, so it is valid
