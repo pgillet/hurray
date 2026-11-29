@@ -8,20 +8,98 @@ use crate::{Error, Result, Shape};
 
 use super::{validate_index, ElementAddress};
 
-impl ElementAddress for HilbertLayout {
-    fn element_offset(&self, index: &[u64], shape: &Shape) -> Result<u64> {
-        validate_index(index, shape)?;
+/// The largest curve rank a [`HilbertCoder`] can hold coordinates for.
+///
+/// Not a policy limit: `hilbert_rank × hilbert_order` must be at most 64 for the index to
+/// fit a `uint64`, and `hilbert_order` is at least 1, so no valid curve exceeds this.
+const MAX_COORDS: usize = 64;
 
-        let r = self.hilbert_rank as usize;
-        let p = self.hilbert_order as usize;
+/// A reusable Hilbert addresser: checks the curve's parameters once, then computes
+/// element offsets with no allocation and no per-call index validation.
+///
+/// Hilbert is the one dense layout whose address is **not separable**. Skilling's
+/// transform XORs coordinates against each other, so no per-axis contribution exists to
+/// tabulate — [`crate::layout::LayoutDescriptor::separable_axis_offsets`] returns `None`
+/// for it — and every element's offset must be computed from the whole index. A caller
+/// converting a whole tensor therefore calls this once per element, which is what the type
+/// exists for: [`ElementAddress::element_offset`] copies the index into a fresh `Vec` on
+/// every call, because Skilling's algorithm mutates its coordinates in place.
+///
+/// # Examples
+///
+/// ```
+/// use hurray_core::layout::addressing::HilbertCoder;
+/// use hurray_core::layout::HilbertLayout;
+/// use hurray_core::Shape;
+///
+/// let layout = HilbertLayout::new(2, 2).unwrap();
+/// let shape = Shape::new(vec![4, 4]).unwrap();
+/// let coder = HilbertCoder::new(&layout, &shape).unwrap();
+///
+/// // The spec's conformance table: index [2, 2] sits at Hilbert index 8.
+/// assert_eq!(coder.element_offset(&[2, 2]), 8);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HilbertCoder {
+    /// Curve dimensions, equal to the tensor rank.
+    r: usize,
+    /// Curve order: every dimension is `2^p` elements long.
+    p: usize,
+}
 
-        // Hilbert index has r×p bits; guard against u64 overflow.
+impl HilbertCoder {
+    /// Builds a coder for a Hilbert layout and the shape it describes.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidLayout`] — the layout's constraints do not hold for this shape
+    ///   (`hilbert.md § Validity Constraints`), so the curve does not address it.
+    /// - [`Error::IndexArithmeticOverflow`] — `hilbert_rank × hilbert_order` exceeds 64,
+    ///   so a Hilbert index does not fit a `uint64`.
+    pub fn new(layout: &HilbertLayout, shape: &Shape) -> Result<Self> {
+        // Shape agreement is the layout's own validity rule, and checking it here is what
+        // lets `element_offset` take an index without validating it: every in-bounds index
+        // of this shape is a coordinate of this curve.
+        crate::layout::LayoutDescriptor::Hilbert(layout.clone()).validate_against_shape(shape)?;
+        let r = layout.hilbert_rank as usize;
+        let p = layout.hilbert_order as usize;
         if r.saturating_mul(p) > 64 {
             return Err(Error::IndexArithmeticOverflow);
         }
+        debug_assert!(r <= MAX_COORDS, "r × p ≤ 64 and p ≥ 1 bound r by 64");
+        Ok(Self { r, p })
+    }
 
-        // Working copy of coordinates; Skilling algorithm mutates them in place.
-        let mut x: Vec<u64> = index.to_vec();
+    /// The number of elements a buffer must hold for this curve: `2^(rank × order)`.
+    ///
+    /// Every element of the padded cube is addressed — the curve is a bijection onto it,
+    /// and `hilbert.md § Validity Constraints` requires every dimension to equal
+    /// `2^hilbert_order` — so this is both the required size and the addressed span.
+    pub fn buffer_elements(&self) -> Result<u64> {
+        1u64.checked_shl((self.r * self.p) as u32)
+            .ok_or(Error::IndexArithmeticOverflow)
+    }
+
+    /// The Hilbert index of `index`, by the normative `CoordsToHilbert` algorithm.
+    ///
+    /// Allocates nothing: the coordinates Skilling's algorithm mutates live in a
+    /// fixed-size array, which [`MAX_COORDS`] is sized for.
+    ///
+    /// # Panics
+    ///
+    /// Never, for an index of the shape the coder was built for. A shorter index, or one
+    /// out of the shape's bounds, is a caller bug rather than a format condition: the
+    /// offset it returns is then meaningless, and a debug build asserts instead.
+    #[inline]
+    pub fn element_offset(&self, index: &[u64]) -> u64 {
+        debug_assert_eq!(index.len(), self.r, "index rank must equal hilbert_rank");
+        let r = self.r;
+        let p = self.p;
+
+        // Working copy of the coordinates; Skilling's algorithm mutates them in place.
+        let mut buf = [0u64; MAX_COORDS];
+        let x = &mut buf[..r];
+        x.copy_from_slice(index);
 
         let m = 1u64 << (p - 1); // 2^(p-1)
 
@@ -57,23 +135,30 @@ impl ElementAddress for HilbertLayout {
             }
             q >>= 1;
         }
-        for xi in x.iter_mut().take(r) {
+        for xi in x.iter_mut() {
             *xi ^= t;
         }
 
-        // Bit packing: bit (b*r + (r-1-d)) of h holds bit b of X[d].
+        // Bit packing: bit (b*r + (r-1-d)) of h holds bit b of X[d]. Every shift is below
+        // 64 because `new` refused a curve with r × p > 64: the largest is
+        // (p-1)·r + (r-1) = p·r - 1.
         let mut h: u64 = 0;
         for b in 0..p {
-            for (d, &xd) in x.iter().enumerate().take(r) {
+            for (d, &xd) in x.iter().enumerate() {
                 let bit = (xd >> b) & 1;
                 let shift = b * r + (r - 1 - d);
-                if shift >= 64 {
-                    return Err(Error::IndexArithmeticOverflow);
-                }
+                debug_assert!(shift < 64, "r × p ≤ 64 bounds every shift");
                 h |= bit << shift;
             }
         }
-        Ok(h)
+        h
+    }
+}
+
+impl ElementAddress for HilbertLayout {
+    fn element_offset(&self, index: &[u64], shape: &Shape) -> Result<u64> {
+        validate_index(index, shape)?;
+        Ok(HilbertCoder::new(self, shape)?.element_offset(index))
     }
 }
 

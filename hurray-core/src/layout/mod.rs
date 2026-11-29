@@ -969,6 +969,204 @@ impl LayoutDescriptor {
         }
         Ok(Some((min_offset, max_offset)))
     }
+
+    /// Returns the per-axis element-offset contributions of a layout whose addressing is
+    /// **separable**, or `None` for a layout that has no such form.
+    ///
+    /// A layout is separable when each axis contributes to the element offset
+    /// independently of the others:
+    ///
+    /// ```text
+    /// element_offset(idx) = Σ tables[k][idx[k]]
+    /// ```
+    ///
+    /// This is strictly weaker than having a stride vector, and that is the point. The
+    /// affine layouts are separable with `tables[k][i] = i × stride[k]`; **tiled** and
+    /// **Morton** are separable with contributions that are not linear in the index —
+    /// tiled derives both the tile and the intra-tile index from `idx[k]` alone, and
+    /// Morton gives each dimension a disjoint set of code bits. So one address formula
+    /// covers all five, which is what lets a consumer walk any of them with the same loop.
+    ///
+    /// **Hilbert is the exception**: Skilling's transform XORs coordinates against each
+    /// other, so no per-axis contribution exists and this returns `None`. Address a
+    /// Hilbert layout through [`addressing::HilbertCoder`] instead. Sparse, indirect and
+    /// composite layouts return `None` too, as they do from
+    /// [`LayoutDescriptor::dense_element_strides`]: their addressing needs the tensor's
+    /// index buffers or its members, not just the shape.
+    ///
+    /// A table has one entry per *logical* index on its axis, so the tables hold
+    /// `Σ shape[k]` entries in total — not the element count. An affine caller that only
+    /// needs the strides should prefer [`LayoutDescriptor::dense_element_strides`], which
+    /// allocates nothing per index.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DynamicDimInIndexing`] — a dimension is [`crate::DYNAMIC`]: an
+    ///   unresolved extent has no table.
+    /// - [`Error::IndexRankMismatch`] — a layout field's length does not equal the rank.
+    /// - [`Error::AddressOverflow`] — a contribution does not fit `int64`.
+    /// - [`Error::IndexArithmeticOverflow`] — a Morton code does not fit `uint64`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::layout::{LayoutDescriptor, MortonLayout, TiledLayout};
+    /// use hurray_core::layout::addressing::ElementAddress;
+    /// use hurray_core::Shape;
+    ///
+    /// // Row-major 3×4: the contributions are the strides, scaled.
+    /// let shape = Shape::new(vec![3, 4]).unwrap();
+    /// assert_eq!(
+    ///     LayoutDescriptor::RowMajor.separable_axis_offsets(&shape).unwrap(),
+    ///     Some(vec![vec![0, 4, 8], vec![0, 1, 2, 3]]),
+    /// );
+    ///
+    /// // The tiled layout from `tiled.md § Example`: shape [6, 8] in 2×4 tiles. Element
+    /// // [3, 5] sits at offset 29, and the tables sum to it: 24 + 5.
+    /// let tiled = LayoutDescriptor::Tiled(Box::new(
+    ///     TiledLayout::new(vec![2, 4], 0x01, 0x01, None, None, None).unwrap(),
+    /// ));
+    /// let shape = Shape::new(vec![6, 8]).unwrap();
+    /// let tables = tiled.separable_axis_offsets(&shape).unwrap().unwrap();
+    /// assert_eq!(tables[0][3] + tables[1][5], 29);
+    /// assert_eq!(tiled.element_offset(&[3, 5], &shape).unwrap(), 29);
+    ///
+    /// // Morton: dimension 0 owns the even code bits, dimension 1 the odd ones.
+    /// let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap());
+    /// let shape = Shape::new(vec![4, 4]).unwrap();
+    /// let tables = morton.separable_axis_offsets(&shape).unwrap().unwrap();
+    /// assert_eq!(tables[0], vec![0, 1, 4, 5]);
+    /// assert_eq!(tables[1], vec![0, 2, 8, 10]);
+    /// assert_eq!(tables[0][2] + tables[1][3], 14); // the spec's own example
+    /// ```
+    pub fn separable_axis_offsets(&self, shape: &Shape) -> crate::Result<Option<Vec<Vec<i64>>>> {
+        if let Some(dim) = shape.dims().iter().position(|&d| d == crate::DYNAMIC) {
+            return Err(Error::DynamicDimInIndexing { dim: dim as u32 });
+        }
+        let dims = shape.dims();
+        match self {
+            // The affine family: the tables are the stride vector, tabulated. Derived
+            // from `dense_element_strides` rather than re-deriving the canonical strides,
+            // so the two answers cannot drift apart.
+            Self::RowMajor | Self::ColMajor | Self::Strided(_) => {
+                let Some(strides) = self.dense_element_strides(shape)? else {
+                    return Ok(None);
+                };
+                Ok(Some(addressing::tiled::strided_axis_offsets(
+                    dims, &strides,
+                )?))
+            }
+            Self::Tiled(t) => Ok(Some(addressing::tiled::axis_offsets(t, dims)?)),
+            Self::Morton(m) => Ok(Some(addressing::morton::axis_offsets(m, dims)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the number of elements a buffer must hold for this layout and shape, or
+    /// `None` when the specification does not determine it.
+    ///
+    /// This is the layout's own buffer-size rule, which for the padded layouts is **larger
+    /// than the element count**: a tiled layout stores whole tiles including boundary
+    /// padding (`tiled.md § Boundary Padding`), and a Morton layout stores the whole
+    /// `2^Σ morton_bits` cube (`morton.md § Buffer Size`). A caller sizing a destination
+    /// buffer needs this number and not the span of the offsets the tensor's own indices
+    /// reach, which is smaller whenever a dimension does not fill its padding.
+    ///
+    /// `None` has two causes, and neither means the layout is invalid:
+    ///
+    /// - **the size depends on the data** — every sparse and indirect layout, where the
+    ///   stored-entry count is in no descriptor field, and the composite head, which owns
+    ///   no buffer at all;
+    /// - **the specification states no size** — the three tiled variants whose tiles do
+    ///   not sit one after another in `product(tile_shape)`-element slots (a strided outer
+    ///   or inner layout, and a recursive tiling whose tile shape does not divide its
+    ///   parent's), and a Morton layout whose `morton_bits` are not all equal, where
+    ///   `morton.md`'s index formula and its buffer-size formula contradict each other.
+    ///
+    /// An **empty** tensor (any dimension zero) needs no storage and is reported as
+    /// `Some(0)` for every layout, including the padded ones: it has no elements to
+    /// address, so the padding has nothing to pad.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DynamicDimInIndexing`] — a dimension is [`crate::DYNAMIC`].
+    /// - [`Error::IndexRankMismatch`] — a layout field's length does not equal the rank.
+    /// - [`Error::AddressOverflow`] — the total does not fit `uint64`.
+    /// - [`Error::IndexArithmeticOverflow`] — a Morton or Hilbert index space exceeds
+    ///   `uint64`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::layout::{LayoutDescriptor, MortonLayout, StridedLayout, TiledLayout};
+    /// use hurray_core::Shape;
+    ///
+    /// let shape = Shape::new(vec![6, 8]).unwrap();
+    ///
+    /// // Dense: the element count.
+    /// assert_eq!(
+    ///     LayoutDescriptor::RowMajor.buffer_element_count(&shape).unwrap(),
+    ///     Some(48)
+    /// );
+    ///
+    /// // Tiled in 4×5 tiles: the grid is 2×2 tiles of 20 elements — 80, not 48.
+    /// let tiled = LayoutDescriptor::Tiled(Box::new(
+    ///     TiledLayout::new(vec![4, 5], 0x01, 0x01, None, None, None).unwrap(),
+    /// ));
+    /// assert_eq!(tiled.buffer_element_count(&shape).unwrap(), Some(80));
+    ///
+    /// // Morton over a 3×3 tensor with 2 bits per dimension: the whole 4×4 cube.
+    /// let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap());
+    /// let small = Shape::new(vec![3, 3]).unwrap();
+    /// assert_eq!(morton.buffer_element_count(&small).unwrap(), Some(16));
+    ///
+    /// // A strided layout's buffer spans its own reach: strides [-4, 1] over [3, 4]
+    /// // reach -8 through 3, which is twelve elements.
+    /// let reversed = LayoutDescriptor::Strided(StridedLayout::new(vec![-4, 1]));
+    /// let shape = Shape::new(vec![3, 4]).unwrap();
+    /// assert_eq!(reversed.buffer_element_count(&shape).unwrap(), Some(12));
+    /// ```
+    pub fn buffer_element_count(&self, shape: &Shape) -> crate::Result<Option<u64>> {
+        if let Some(dim) = shape.dims().iter().position(|&d| d == crate::DYNAMIC) {
+            return Err(Error::DynamicDimInIndexing { dim: dim as u32 });
+        }
+        let dims = shape.dims();
+        match self {
+            Self::RowMajor | Self::ColMajor | Self::Strided(_) => {
+                let Some((min, max)) = self.element_offset_span(shape)? else {
+                    return Ok(None);
+                };
+                if dims.contains(&0) {
+                    return Ok(Some(0));
+                }
+                // Inclusive span, so the count is one more than the difference. A
+                // broadcast axis contributes nothing to it, which is why a broadcast
+                // tensor's buffer is smaller than its element count.
+                let width = i128::from(max) - i128::from(min) + 1;
+                Ok(Some(
+                    u64::try_from(width).map_err(|_| Error::AddressOverflow)?,
+                ))
+            }
+            Self::Tiled(t) => addressing::tiled::buffer_elements(t, dims),
+            Self::Morton(m) => {
+                if dims.contains(&0) {
+                    return Ok(Some(0));
+                }
+                if m.morton_bits.len() != dims.len() {
+                    return Err(Error::IndexRankMismatch {
+                        index_rank: m.morton_bits.len(),
+                        shape_rank: dims.len(),
+                    });
+                }
+                addressing::morton::buffer_elements(m)
+            }
+            Self::Hilbert(h) => {
+                let coder = addressing::HilbertCoder::new(h, shape)?;
+                Ok(Some(coder.buffer_elements()?))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// The answer [`strides_provably_distinct`] gives, as a verdict rather than a `bool`.
@@ -2185,5 +2383,358 @@ mod tests {
                 .unwrap(),
             Distinctness::Distinct
         );
+    }
+
+    // ── separable_axis_offsets ────────────────────────────────────────────────
+
+    /// Every dense layout and shape in this list, in order: the layout, and the shape to
+    /// test it against.
+    fn separable_cases() -> Vec<(LayoutDescriptor, Vec<u64>)> {
+        let tiled = |tile: Vec<u64>, outer: u8, inner: u8| {
+            LayoutDescriptor::Tiled(Box::new(
+                TiledLayout::new(tile, outer, inner, None, None, None).unwrap(),
+            ))
+        };
+        vec![
+            (LayoutDescriptor::RowMajor, vec![3, 4]),
+            (LayoutDescriptor::ColMajor, vec![3, 4]),
+            (
+                LayoutDescriptor::Strided(StridedLayout::new(vec![8, 1])),
+                vec![3, 4],
+            ),
+            (
+                LayoutDescriptor::Strided(StridedLayout::new(vec![-4, 1])),
+                vec![3, 4],
+            ),
+            (
+                LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1])),
+                vec![3, 4],
+            ),
+            (LayoutDescriptor::RowMajor, vec![]),
+            (LayoutDescriptor::RowMajor, vec![0, 4]),
+            // Tiled: the spec's example, both grid orders, both inner orders, boundary
+            // padding, a single tile, rank 3, and recursion.
+            (tiled(vec![2, 4], 0x01, 0x01), vec![6, 8]),
+            (tiled(vec![2, 2], 0x01, 0x01), vec![5, 5]),
+            (tiled(vec![2, 2], 0x02, 0x01), vec![5, 5]),
+            (tiled(vec![2, 2], 0x01, 0x02), vec![5, 5]),
+            (tiled(vec![2, 2], 0x02, 0x02), vec![5, 5]),
+            (tiled(vec![6, 6], 0x01, 0x01), vec![6, 6]),
+            (tiled(vec![1, 4], 0x01, 0x01), vec![4, 4]),
+            (tiled(vec![2, 2, 2], 0x01, 0x01), vec![3, 4, 5]),
+            (tiled(vec![2, 2], 0x01, 0x01), vec![0, 5]),
+            (
+                LayoutDescriptor::Tiled(Box::new(
+                    TiledLayout::new(
+                        vec![4, 4],
+                        0x01,
+                        0x04,
+                        None,
+                        None,
+                        Some(Box::new(
+                            TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+                        )),
+                    )
+                    .unwrap(),
+                )),
+                vec![8, 8],
+            ),
+            // Tiled with explicit outer and inner strides: the addressing is separable
+            // even where the buffer size is not stated.
+            (
+                LayoutDescriptor::Tiled(Box::new(
+                    TiledLayout::new(
+                        vec![2, 2],
+                        0x03,
+                        0x03,
+                        Some(OuterStrides::new(vec![3, 1])),
+                        Some(InnerStrides::new(vec![1, 2])),
+                        None,
+                    )
+                    .unwrap(),
+                )),
+                vec![4, 4],
+            ),
+            (
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+                vec![4, 4],
+            ),
+            (
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+                vec![3, 3],
+            ),
+            (
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 3]).unwrap()),
+                vec![4, 7],
+            ),
+            (
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2, 2]).unwrap()),
+                vec![3, 3, 3],
+            ),
+        ]
+    }
+
+    /// Every index of `dims`, in row-major order.
+    fn all_indices(dims: &[u64]) -> Vec<Vec<u64>> {
+        let total: u64 = dims.iter().product();
+        (0..total)
+            .map(|flat| {
+                let mut rest = flat;
+                let mut index = vec![0u64; dims.len()];
+                for k in (0..dims.len()).rev() {
+                    index[k] = rest % dims[k];
+                    rest /= dims[k];
+                }
+                index
+            })
+            .collect()
+    }
+
+    /// The separability claim itself: the per-axis tables sum to exactly what
+    /// `element_offset` computes, for every index of every case. The two are independent
+    /// implementations of the same spec sections — `element_offset` derives a tile index
+    /// and an intra-tile offset per call, the tables are built once per axis — so this is
+    /// the test that would catch a wrong table.
+    #[test]
+    fn separable_axis_offsets_sum_to_the_element_offset() {
+        for (layout, dims) in separable_cases() {
+            let shape = Shape::new(dims.clone()).unwrap();
+            let tables = layout
+                .separable_axis_offsets(&shape)
+                .unwrap()
+                .expect("every case here is separable");
+            assert_eq!(tables.len(), dims.len());
+            for (k, table) in tables.iter().enumerate() {
+                assert_eq!(table.len() as u64, dims[k]);
+            }
+            for index in all_indices(&dims) {
+                let summed: i64 = index
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &i)| tables[k][i as usize])
+                    .sum();
+                let direct = layout.element_offset(&index, &shape).unwrap() as i64;
+                assert_eq!(
+                    summed, direct,
+                    "layout 0x{:02X} over {dims:?} at {index:?}",
+                    layout.tag()
+                );
+            }
+        }
+    }
+
+    /// Hilbert is the exception the doc comment names: no per-axis form exists, so the
+    /// answer is `None` rather than a wrong table. A caller addresses it through
+    /// `HilbertCoder`.
+    #[test]
+    fn hilbert_has_no_separable_form() {
+        let shape = Shape::new(vec![4, 4]).unwrap();
+        let hilbert = LayoutDescriptor::Hilbert(HilbertLayout::new(2, 2).unwrap());
+        assert_eq!(hilbert.separable_axis_offsets(&shape).unwrap(), None);
+        // And the reason, demonstrated: were it separable, the offsets of [0,0], [0,1],
+        // [1,0] and [1,1] would satisfy f(1,1) = f(1,0) + f(0,1) - f(0,0). The curve
+        // answers 0, 3, 1, 2 — and 2 ≠ 1 + 3 - 0.
+        let at = |i: u64, j: u64| hilbert.element_offset(&[i, j], &shape).unwrap() as i64;
+        assert_eq!((at(0, 0), at(0, 1), at(1, 0), at(1, 1)), (0, 3, 1, 2));
+        assert_ne!(at(1, 1), at(1, 0) + at(0, 1) - at(0, 0));
+    }
+
+    /// Sparse, indirect and composite layouts have no dense addressing at all, and answer
+    /// the way they answer `dense_element_strides`: `None`, not an error.
+    #[test]
+    fn layouts_with_no_dense_addressing_have_no_separable_form() {
+        let shape = Shape::new(vec![4, 4]).unwrap();
+        for layout in [
+            LayoutDescriptor::Coo(CooLayout::new(0, false)),
+            LayoutDescriptor::Csr(CsrLayout::new(0)),
+        ] {
+            assert_eq!(layout.separable_axis_offsets(&shape).unwrap(), None);
+            assert_eq!(layout.buffer_element_count(&shape).unwrap(), None);
+        }
+    }
+
+    // ── buffer_element_count ──────────────────────────────────────────────────
+
+    /// The buffer size covers everything the layout addresses, for every case — the
+    /// invariant a destination allocation rests on. Checked against the addresses rather
+    /// than against the formula, so a size that merely looks plausible fails here.
+    #[test]
+    fn a_buffer_element_count_covers_every_address() {
+        for (layout, dims) in separable_cases() {
+            let shape = Shape::new(dims.clone()).unwrap();
+            let Some(count) = layout.buffer_element_count(&shape).unwrap() else {
+                continue; // the variants whose size the specification does not state
+            };
+            let (mut lowest, mut highest) = (0i64, 0i64);
+            for index in all_indices(&dims) {
+                let at = layout.element_offset(&index, &shape).unwrap() as i64;
+                lowest = lowest.min(at);
+                highest = highest.max(at);
+            }
+            let addressed = if dims.contains(&0) {
+                0
+            } else {
+                (highest - lowest + 1) as u64
+            };
+            assert!(
+                count >= addressed,
+                "layout 0x{:02X} over {dims:?}: buffer of {count} for {addressed} addressed",
+                layout.tag()
+            );
+        }
+    }
+
+    /// The padded layouts store more than they address, which is the whole reason a caller
+    /// cannot size a destination from the element count.
+    #[test]
+    fn a_padded_layout_counts_its_padding() {
+        let shape = Shape::new(vec![5, 5]).unwrap();
+        let tiled = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+        ));
+        // A 3×3 grid of 2×2 tiles: 36 elements hold a tensor of 25.
+        assert_eq!(tiled.buffer_element_count(&shape).unwrap(), Some(36));
+
+        let shape = Shape::new(vec![3, 3]).unwrap();
+        let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap());
+        assert_eq!(morton.buffer_element_count(&shape).unwrap(), Some(16));
+
+        let shape = Shape::new(vec![4, 4]).unwrap();
+        let hilbert = LayoutDescriptor::Hilbert(HilbertLayout::new(2, 2).unwrap());
+        assert_eq!(hilbert.buffer_element_count(&shape).unwrap(), Some(16));
+    }
+
+    /// The three tiled variants whose tiles do not occupy consecutive
+    /// `product(tile_shape)`-element slots have no stated size — and their addressing is
+    /// still available, which is what makes `None` a statement about the specification
+    /// rather than about the layout.
+    #[test]
+    fn a_tiled_layout_the_spec_does_not_size_answers_none() {
+        let shape = Shape::new(vec![4, 4]).unwrap();
+        let cases = [
+            TiledLayout::new(
+                vec![2, 2],
+                0x03,
+                0x01,
+                Some(OuterStrides::new(vec![2, 1])),
+                None,
+                None,
+            )
+            .unwrap(),
+            TiledLayout::new(
+                vec![2, 2],
+                0x01,
+                0x03,
+                None,
+                Some(InnerStrides::new(vec![1, 2])),
+                None,
+            )
+            .unwrap(),
+            // 3 does not divide 2: the nested tiling pads inside the tile.
+            TiledLayout::new(
+                vec![2, 2],
+                0x01,
+                0x04,
+                None,
+                None,
+                Some(Box::new(
+                    TiledLayout::new(vec![3, 3], 0x01, 0x01, None, None, None).unwrap(),
+                )),
+            )
+            .unwrap(),
+        ];
+        for layout in cases {
+            let layout = LayoutDescriptor::Tiled(Box::new(layout));
+            assert_eq!(layout.buffer_element_count(&shape).unwrap(), None);
+            assert!(layout.separable_axis_offsets(&shape).unwrap().is_some());
+        }
+    }
+
+    /// A recursive tiling whose tile shape *divides* its parent's is sized: the nested
+    /// level pads nothing, so the tile holds exactly `product(tile_shape)` elements.
+    #[test]
+    fn a_recursive_tiling_that_divides_is_sized() {
+        let shape = Shape::new(vec![8, 8]).unwrap();
+        let layout = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![4, 4],
+                0x01,
+                0x04,
+                None,
+                None,
+                Some(Box::new(
+                    TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+                )),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(layout.buffer_element_count(&shape).unwrap(), Some(64));
+    }
+
+    /// `morton.md` states two sizes for a layout with unequal bit counts, and they
+    /// disagree: § Buffer Size allows `2^5 = 32` elements over `morton_bits = [2, 3]`,
+    /// while § Morton Index Computation sends index `[3, 6]` to code 45. Until the
+    /// specification settles which is normative, there is no size to report — and the
+    /// addressing is still available, because the index formula is unambiguous.
+    #[test]
+    fn a_morton_layout_with_unequal_bits_has_no_stated_size() {
+        let shape = Shape::new(vec![4, 7]).unwrap();
+        let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 3]).unwrap());
+        assert_eq!(morton.element_offset(&[3, 6], &shape).unwrap(), 45);
+        assert_eq!(morton.buffer_element_count(&shape).unwrap(), None);
+        assert!(morton.separable_axis_offsets(&shape).unwrap().is_some());
+
+        // Equal counts have no holes, so the codes fill the cube exactly and the size is
+        // stated.
+        let shape = Shape::new(vec![4, 4]).unwrap();
+        let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap());
+        assert_eq!(morton.buffer_element_count(&shape).unwrap(), Some(16));
+    }
+
+    /// An empty tensor needs no storage, whatever the layout: there is no element to pad
+    /// around.
+    #[test]
+    fn an_empty_tensor_needs_no_buffer_in_any_layout() {
+        for dims in [vec![0u64, 4], vec![4, 0], vec![0, 0]] {
+            let shape = Shape::new(dims.clone()).unwrap();
+            for layout in [
+                LayoutDescriptor::RowMajor,
+                LayoutDescriptor::ColMajor,
+                LayoutDescriptor::Strided(StridedLayout::new(vec![4, 1])),
+                LayoutDescriptor::Tiled(Box::new(
+                    TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+                )),
+                LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+            ] {
+                assert_eq!(
+                    layout.buffer_element_count(&shape).unwrap(),
+                    Some(0),
+                    "layout 0x{:02X} over {dims:?}",
+                    layout.tag()
+                );
+            }
+        }
+    }
+
+    /// A dynamic dimension has no table and no size: both refuse, the way
+    /// `dense_element_strides` does.
+    #[test]
+    fn a_dynamic_dimension_has_neither_tables_nor_a_size() {
+        let shape = Shape::new(vec![crate::DYNAMIC, 4]).unwrap();
+        for layout in [
+            LayoutDescriptor::RowMajor,
+            LayoutDescriptor::Tiled(Box::new(
+                TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+            )),
+        ] {
+            assert!(matches!(
+                layout.separable_axis_offsets(&shape),
+                Err(Error::DynamicDimInIndexing { dim: 0 })
+            ));
+            assert!(matches!(
+                layout.buffer_element_count(&shape),
+                Err(Error::DynamicDimInIndexing { dim: 0 })
+            ));
+        }
     }
 }
