@@ -83,7 +83,8 @@ impl HilbertCoder {
     /// The Hilbert index of `index`, by the normative `CoordsToHilbert` algorithm.
     ///
     /// Allocates nothing: the coordinates Skilling's algorithm mutates live in a
-    /// fixed-size array, which [`MAX_COORDS`] is sized for.
+    /// fixed-size array, sized for the largest rank a valid curve can have (64, since
+    /// `hilbert_rank × hilbert_order` is at most 64 and the order is at least 1).
     ///
     /// # Panics
     ///
