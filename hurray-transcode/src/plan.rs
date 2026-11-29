@@ -44,16 +44,24 @@ impl Target {
     ///
     /// # Which layouts are accepted as a destination
     ///
-    /// Every layout whose stride magnitudes are **strictly nested** — row-major,
-    /// column-major, any axis permutation of either, and any padded or reversed variant of
-    /// those — and, where at most **two axes can move** at the shape being planned, every
-    /// injective stride vector, interleaved or not: that case is decided exactly rather
-    /// than approximated. That is the set a conversion can write into while provably
-    /// addressing each element once, and it is the whole accepted set: a target outside it
-    /// is refused at plan time with [`Error::AliasingTarget`] or
-    /// [`Error::TargetNotProvablyDistinct`] (ADR-045 § 1). A zero stride in the *target* is the one deliberate exclusion — that
-    /// is a broadcast collapse, which is reached through the survey rather than by writing
-    /// the repeats.
+    /// **Tiled, Morton and Hilbert** are accepted outright: their addressing is injective
+    /// by construction, so there is nothing to prove. The three variants whose buffer size
+    /// the specification does not determine are the exception — a strided tile grid,
+    /// strided intra-tile strides, and a recursive tiling whose tile shape does not divide
+    /// its parent's — along with a Morton layout whose `morton_bits` are unequal, where
+    /// `morton.md` states two sizes that disagree. Each is refused with
+    /// [`Error::UnsupportedConversion`].
+    ///
+    /// For a **strided** target the set is the one ADR-045 § 1 decides: every layout whose
+    /// stride magnitudes are strictly nested — row-major, column-major, any axis
+    /// permutation of either, and any padded or reversed variant of those — and, where at
+    /// most **two axes can move** at the shape being planned, every injective stride
+    /// vector, interleaved or not: that case is decided exactly rather than approximated.
+    /// That is the set a conversion can write into while provably addressing each element
+    /// once, and a target outside it is refused at plan time with
+    /// [`Error::AliasingTarget`] or [`Error::TargetNotProvablyDistinct`]. A zero stride in
+    /// the *target* is the one deliberate exclusion — that is a broadcast collapse, which
+    /// is reached through the survey rather than by writing the repeats.
     ///
     /// The check cannot move here, to construction, and the reason is not convenience:
     /// distinctness is a property of the strides **and** the shape — `[2, 3]` addresses
@@ -450,9 +458,12 @@ impl ReadyPlan {
 /// Every plan-time refusal is a precondition, and each names what it refused:
 /// [`Error::UnresolvedShape`] for a dynamic dimension, [`Error::NonHostBuffer`] for device
 /// memory, [`Error::SourceBufferTooSmall`] for a descriptor whose buffer cannot hold the
-/// tensor it describes, and [`Error::UnsupportedConversion`] for a pair this version does
-/// not implement — a sub-byte element type, a quantized source, a layout with no affine
-/// stride form (tiled, Morton, Hilbert, sparse, block-paged, composite).
+/// tensor it describes — padding included, for a tiled or Morton layout — and
+/// [`Error::UnsupportedConversion`] for a pair this version does not implement: a sub-byte
+/// element type, a quantized source, a sparse, block-paged or composite layout, or one of
+/// the four dense variants whose buffer size the specification does not determine (a
+/// strided tile grid, strided intra-tile strides, a recursive tiling whose tile shape does
+/// not divide its parent's, and unequal `morton_bits`).
 ///
 /// # Examples
 ///
