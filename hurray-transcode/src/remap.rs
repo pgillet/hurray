@@ -34,8 +34,9 @@
 //!    bounds because those `n` elements are consecutive cover indices along the last axis
 //!    *and* both layouts advance that axis by exactly one element across the whole run —
 //!    which is what [`Remap::run_len`] establishes, by a stride comparison for an affine
-//!    layout and by walking the axis table for a tiled or Morton one (a tiled axis is
-//!    contiguous inside a tile and jumps at its boundary). A path that copies across an
+//!    layout, by walking the axis table for a tiled or Morton one (a tiled axis is
+//!    contiguous inside a tile and jumps at its boundary), and by walking **both** tables
+//!    together when each side has one. A path that copies across an
 //!    axis boundary, or at a stride other than 1, needs its own bound before it can be
 //!    trusted.
 //! 3. **Every path is named in a test.** `path_selection_is_explicit` pins which layout
@@ -493,6 +494,32 @@ fn geometry(
     })
 }
 
+/// The run **two** separable sides agree on, walked together.
+///
+/// Asking each side in turn bounds the work by the *first* side's run, which can be
+/// arbitrarily longer than the answer they settle on. A tiled destination whose last axis
+/// is one long tile scans the whole row, and a tiled source of tile width 2 then caps the
+/// copy at two elements — so the scan costs `O(row)` for `O(1)` of copying, which is
+/// quadratic over the row. Walking the two tables together stops at the **shorter** run, so
+/// a scan costs what the copy it licenses is worth. No planning memory, and no change to
+/// the answer.
+///
+/// Only the separable pair needs this: every other form answers in constant time, so for
+/// those, asking in turn (cheap side first) is already optimal.
+#[inline]
+fn joint_unit_run(a: &[i64], b: &[i64], start: u64, limit: u64, elem_bytes: i64) -> u64 {
+    let start = start as usize;
+    let mut n = 1u64;
+    while n < limit {
+        let i = start + n as usize;
+        if a[i] - a[i - 1] != elem_bytes || b[i] - b[i - 1] != elem_bytes {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
 /// Which run policy a pair of geometries admits (see [`Runs`]).
 fn run_policy(src: &Geometry, dst: &Geometry, rank: usize, elem_bytes: u64) -> Runs {
     // A rank-0 tensor is a single element: there is no row to copy.
@@ -792,9 +819,21 @@ impl Remap {
             return limit;
         }
         let eb = self.elem_bytes as i64;
-        // Cheapest side first, and its answer becomes the other's limit. See
-        // `Addressing::scans` for why the order is load-bearing rather than tidy.
         let (src, dst) = (self.src.addressing(), self.dst.addressing());
+        // Two tables: walk them together, so neither side's scan outruns the answer.
+        if let (
+            Addressing::Separable {
+                byte_tables: source,
+            },
+            Addressing::Separable {
+                byte_tables: target,
+            },
+        ) = (src, dst)
+        {
+            return joint_unit_run(&source[last], &target[last], idx[last], limit, eb);
+        }
+        // One table at most: ask the constant-time side first, and its answer becomes the
+        // scan's limit. See `Addressing::scans` for why the order is load-bearing.
         let (first, second) = if src.scans() { (dst, src) } else { (src, dst) };
         let run = limit.min(first.unit_run(last, idx[last], limit, eb));
         if run == 1 {
@@ -1278,10 +1317,42 @@ mod tests {
         let back = remap_between(vec![8, 8], &hilbert, &tiles, 1);
         assert_eq!(back.run_len(&[0, 0], 64), 1);
 
-        // And the tiled-to-tiled pair still batches: both sides scan, and the shorter run
-        // bounds the longer one.
-        let tiled_pair = remap_between(vec![8, 8], &tiles, &tiled(vec![2, 2], 0x01, 0x01), 1);
-        assert_eq!(tiled_pair.run_len(&[0, 0], 64), 2);
+        // Two tables, walked together. The source's last axis runs in pairs (tile width 2,
+        // table [0, 1, 4, 5, …]) and the destination's runs the whole row (one tile per
+        // row, table [0, 1, 2, …]), so the answer alternates 2, 1, 2, 1 — and the walk
+        // stops at the *shorter* run rather than scanning the destination's whole row for
+        // every copy, which is what keeps the pair linear in the row.
+        let narrow_tiles = remap_between(
+            vec![4, 8],
+            &tiled(vec![2, 2], 0x01, 0x01),
+            &tiled(vec![1, 8], 0x01, 0x01),
+            1,
+        );
+        assert_eq!(narrow_tiles.run_len(&[0, 0], 8), 2);
+        assert_eq!(narrow_tiles.run_len(&[0, 1], 8), 1);
+        assert_eq!(narrow_tiles.run_len(&[0, 2], 8), 2);
+        // Reversed, the answer is the same: the walk is symmetric in its two sides.
+        let reversed = remap_between(
+            vec![4, 8],
+            &tiled(vec![1, 8], 0x01, 0x01),
+            &tiled(vec![2, 2], 0x01, 0x01),
+            1,
+        );
+        assert_eq!(reversed.run_len(&[0, 0], 8), 2);
+        assert_eq!(reversed.run_len(&[0, 1], 8), 1);
+
+        // A Morton side never reaches the walk at all: its last-axis table has no unit
+        // step (rank 2, bits [2, 2] gives [0, 2, 8, 10]), so the policy is `Single` and no
+        // table is touched. This is why a Morton source feeding a tiled destination was
+        // already linear, and why the pair above is the one that pins the joint walk.
+        let morton_src = remap_between(
+            vec![4, 4],
+            &LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).unwrap()),
+            &tiled(vec![1, 4], 0x01, 0x01),
+            1,
+        );
+        assert_eq!(morton_src.runs, Runs::Single);
+        assert_eq!(morton_src.run_len(&[0, 0], 4), 1);
     }
 
     /// The geometry bound holds on both paths, at several element widths, with reversed and

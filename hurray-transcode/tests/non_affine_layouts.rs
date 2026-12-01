@@ -782,6 +782,55 @@ fn a_reversed_source_converts_into_a_tiled_destination() {
     assert_eq!(&out[..4], &[12, 13, 8, 9]);
 }
 
+// ── 7b. A long last axis between two tiled layouts ──────────────────────────
+
+/// Two tiled layouts whose last-axis runs disagree — pairs against a whole row — over an
+/// axis long enough for the cost to matter.
+///
+/// This is the pair that reaches the joint table walk in `run_len`: both sides are
+/// separable and both can batch, so neither is settled in constant time. It is also a
+/// **canary**. Asking the sides in turn makes the destination scan all 4096 of its
+/// contiguous offsets before the source caps each copy at two elements, which is quadratic
+/// in the row — about 67 million table reads here against 32 thousand. Measured at **0.47 s
+/// against 0.07 s** in a debug build, and the gap widens with the axis. Nothing asserts a
+/// duration, because a timing assertion in CI is a coin flip; a regression shows up as this
+/// test's own runtime.
+#[test]
+fn a_long_last_axis_between_two_tiled_layouts_stays_linear() {
+    let dims = [8u64, 4096];
+    let total = (dims[0] * dims[1]) as usize;
+    let source_layout = tiled(vec![2, 2], 0x01, 0x01); // runs of two
+    let target_layout = tiled(vec![1, 4096], 0x01, 0x01); // one tile per row
+    let logical: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    let stored = oracle(
+        &logical,
+        &dims,
+        &LayoutDescriptor::RowMajor,
+        &source_layout,
+        1,
+        0,
+        buffer_bytes(&source_layout, &dims, 1) as usize,
+    );
+    let source = descriptor(
+        &dims,
+        source_layout,
+        stored.len() as u64,
+        ElementType::Uint8,
+    );
+    let plan = ready(&source, &Target::layout(target_layout.clone()));
+    let out = convert_with_fill(&plan, &stored, 0);
+    let expected = oracle(
+        &logical,
+        &dims,
+        &LayoutDescriptor::RowMajor,
+        &target_layout,
+        1,
+        0,
+        out.len(),
+    );
+    assert_eq!(out, expected);
+}
+
 // ── 8. Parallel agreement ─────────────────────────────────────────────────────
 
 /// The acceptance test ADR-044 § 6 names, for the padded destinations: the thread pool's
