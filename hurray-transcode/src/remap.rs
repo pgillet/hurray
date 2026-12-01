@@ -493,8 +493,92 @@ fn geometry(
     })
 }
 
+/// Which run policy a pair of geometries admits (see [`Runs`]).
+fn run_policy(src: &Geometry, dst: &Geometry, rank: usize, elem_bytes: u64) -> Runs {
+    // A rank-0 tensor is a single element: there is no row to copy.
+    if rank == 0 {
+        return Runs::Single;
+    }
+    let last = rank - 1;
+    let eb = elem_bytes as i64;
+    // A side that can never advance the last axis one element at a time settles it for
+    // both: a copy spans two elements only if *both* layouts step through them.
+    let batches = |addressing: &Addressing| match addressing {
+        Addressing::Affine { byte_strides } => byte_strides.get(last) == Some(&eb),
+        Addressing::Separable { byte_tables } => byte_tables
+            .get(last)
+            .map(|table| table.windows(2).any(|pair| pair[1] - pair[0] == eb))
+            .unwrap_or(false),
+        Addressing::Hilbert { .. } => false,
+    };
+    if !batches(src.addressing()) || !batches(dst.addressing()) {
+        return Runs::Single;
+    }
+    // Both affine with a unit stride: the run is the rest of the axis, every time.
+    if !src.addressing().scans() && !dst.addressing().scans() {
+        return Runs::WholeLastAxis;
+    }
+    Runs::Measured
+}
+
 fn fits_i64(value: i128) -> Result<i64> {
     i64::try_from(value).map_err(|_| hurray_core::Error::AddressOverflow.into())
+}
+
+/// How long a run the two layouts can move as one copy, decided once per plan.
+///
+/// The decision is a property of the two addressing forms and the last axis's strides, so
+/// asking it per element is waste — and it is the per-element waste that showed up as a
+/// measured regression on the pre-existing affine path, where no run is possible at all
+/// and every question had a foregone answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    /// One element at a time: at least one side cannot advance the last axis by one
+    /// element, so no copy can span two.
+    Single,
+    /// The whole remaining last axis, with no further checking: both sides are affine with
+    /// a unit stride on it, so the run is bounded only by the cover.
+    WholeLastAxis,
+    /// Measured per index, because a side's run length varies along the axis — a tiled
+    /// layout is contiguous inside a tile and jumps at its boundary.
+    Measured,
+}
+
+/// One side's addressing, resolved for the length of one run loop.
+///
+/// This hoists [`Addressing`]'s match out of the per-element path. The form is a property
+/// of the plan, so a loop that re-examined it per element paid for a decision already
+/// made — measured at **+12%** on a 4 MiB row-major → column-major conversion, which is
+/// the path that existed before the non-affine layouts did and must not get slower for
+/// them. The arithmetic and its proof are unchanged: a `Walk` is
+/// [`Addressing::offset`] with the variant already chosen.
+trait Walk {
+    /// The byte offset of `idx` from the layout's base.
+    fn offset(&self, idx: &[u64]) -> i64;
+}
+
+/// The affine pair, which is every conversion within the row-major / column-major /
+/// strided family.
+struct AffineWalk<'a>(&'a [i64]);
+
+impl Walk for AffineWalk<'_> {
+    #[inline]
+    fn offset(&self, idx: &[u64]) -> i64 {
+        idx.iter()
+            .zip(self.0.iter())
+            .fold(0i64, |acc, (&i, &byte_stride)| acc + i as i64 * byte_stride)
+    }
+}
+
+/// Any other pair, dispatched per element as before — a table lookup or a curve
+/// evaluation dwarfs the match in front of it.
+struct AnyWalk<'a>(&'a Addressing);
+
+impl Walk for AnyWalk<'_> {
+    #[inline]
+    fn offset(&self, idx: &[u64]) -> i64 {
+        self.0.offset(idx)
+    }
 }
 
 /// A planned element move between two affine-strided layouts of one tensor.
@@ -529,6 +613,8 @@ pub(crate) struct Remap {
     /// Elements one work item covers.
     item_elements: u64,
     item_count: usize,
+    /// The run policy, decided once (see [`Runs`]).
+    runs: Runs,
 }
 
 impl Remap {
@@ -626,6 +712,7 @@ impl Remap {
             value: i128::from(items),
             limit: usize::MAX as i128,
         })?;
+        let runs = run_policy(&src, &dst, out_dims.len(), elem_bytes);
         Ok(Self {
             dims,
             out_dims,
@@ -637,6 +724,7 @@ impl Remap {
             total,
             item_elements,
             item_count,
+            runs,
         })
     }
 
@@ -694,12 +782,15 @@ impl Remap {
     /// cover, which is the bound that licenses it (maintenance rule 2 on this module).
     #[inline]
     fn run_len(&self, idx: &[u64], remaining: u64) -> u64 {
-        // A rank-0 tensor is a single element: there is no row to copy.
-        if idx.is_empty() {
+        if self.runs == Runs::Single {
             return 1;
         }
+        // Non-empty whenever a run is possible: `run_policy` answers `Single` for rank 0.
         let last = idx.len() - 1;
         let limit = remaining.min(self.out_dims[last] - idx[last]);
+        if self.runs == Runs::WholeLastAxis {
+            return limit;
+        }
         let eb = self.elem_bytes as i64;
         // Cheapest side first, and its answer becomes the other's limit. See
         // `Addressing::scans` for why the order is load-bearing rather than tidy.
@@ -713,11 +804,36 @@ impl Remap {
     }
 
     /// Runs work items `items`, copying elements from `src` into `dst`.
+    ///
+    /// The addressing forms are matched **here**, once, and the loop that follows is
+    /// monomorphic in them (see [`Walk`]).
     pub(crate) fn run_items<D: DestinationBytes>(
         &self,
         src: &[u8],
         dst: &mut D,
         items: Range<usize>,
+    ) -> RunReport {
+        match (self.src.addressing(), self.dst.addressing()) {
+            (
+                Addressing::Affine {
+                    byte_strides: source,
+                },
+                Addressing::Affine {
+                    byte_strides: target,
+                },
+            ) => self.copy_items(src, dst, items, AffineWalk(source), AffineWalk(target)),
+            (source, target) => self.copy_items(src, dst, items, AnyWalk(source), AnyWalk(target)),
+        }
+    }
+
+    /// The copy loop, with both sides' addressing already resolved.
+    fn copy_items<D: DestinationBytes, S: Walk, T: Walk>(
+        &self,
+        src: &[u8],
+        dst: &mut D,
+        items: Range<usize>,
+        src_walk: S,
+        dst_walk: T,
     ) -> RunReport {
         let start = (items.start as u64)
             .saturating_mul(self.item_elements)
@@ -736,8 +852,8 @@ impl Remap {
         while remaining > 0 {
             // A run of `n` elements that is contiguous in both layouts is one copy.
             let n = self.run_len(&idx, remaining);
-            let src_at = self.byte_address(&self.src, &idx);
-            let dst_at = self.byte_address(&self.dst, &idx);
+            let src_at = self.byte_address_with(&src_walk, &self.src, &idx);
+            let dst_at = self.byte_address_with(&dst_walk, &self.dst, &idx);
             let len = n as usize * eb;
             debug_assert!(
                 src_at + len <= self.src.extent as usize && src_at + len <= src.len(),
@@ -827,7 +943,15 @@ impl Remap {
     /// The `debug_assert` is a check of that reasoning, not the reason it holds.
     #[inline]
     fn byte_address(&self, geometry: &Geometry, idx: &[u64]) -> usize {
-        let address = geometry.base + geometry.addressing.offset(idx);
+        self.byte_address_with(&AnyWalk(geometry.addressing()), geometry, idx)
+    }
+
+    /// [`Remap::byte_address`] with the addressing form already chosen. **The** place a
+    /// byte address is formed: the proof above is stated for this arithmetic, and a copy
+    /// of it elsewhere would not be covered by it (maintenance rule 1).
+    #[inline]
+    fn byte_address_with<W: Walk>(&self, walk: &W, geometry: &Geometry, idx: &[u64]) -> usize {
+        let address = geometry.base + walk.offset(idx);
         debug_assert!(
             address >= geometry.lowest as i64 && (address as u64) < geometry.addressed_end,
             "address {address} outside the proved range [{}, {})",
