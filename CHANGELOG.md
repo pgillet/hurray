@@ -114,7 +114,14 @@ workspace share one version and are released together.
   it, which is how the four refusals above reach a caller as a fact rather than as a policy.
   `HilbertCoder` is Skilling's algorithm without the per-call `Vec` that
   `ElementAddress::element_offset` allocated, which a per-element caller cannot afford; the
-  trait implementation now delegates to it.
+  trait implementation now delegates to it. Its `element_offset` is the **unchecked** fast
+  path, and documents the two obligations it does not check.
+
+  Both reservations are fallible, so a table no machine can hold is the new
+  `Error::AddressTableTooLarge` rather than an abort — which is what lets a caller plan
+  against a descriptor it did not write. An empty tensor tabulates nothing at all, however
+  long its other axes measure, and an affine inner tile order contributes arithmetic rather
+  than a table, so a tile larger than the tensor costs nothing.
 
 - **`strides_provably_distinct`** and **`Distinctness`** in `hurray-core`: whether a stride
   vector provably maps every index of a shape to a distinct element. Aliasing strides are

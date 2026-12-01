@@ -331,6 +331,36 @@ assert!(matches!(err, Error::UnsupportedConversion { .. }));
 # }
 ```
 
+## What each one costs
+
+Measured on one host, for a 4 MiB `uint8` tensor of shape `[2048, 2048]`, converting out of
+row-major. Absolute numbers are machine-specific; the **ratios** are the useful part, and
+they follow from how each layout addresses rather than from this implementation.
+
+| Target | Throughput | Planning |
+|---|---|---|
+| strided, padded rows (whole rows copied) | ~25 GB/s | <1 µs |
+| tiled `[1, 2048]` (one tile per row) | ~1.5 GB/s | ~37 µs |
+| tiled `[32, 32]` | ~0.8 GB/s | ~37 µs |
+| column-major (element by element) | ~140 MB/s | <1 µs |
+| Morton | ~90 MB/s | ~59 µs |
+| Hilbert | ~8 MB/s | <1 µs |
+
+Three things worth taking from it:
+
+- **Contiguity is worth two orders of magnitude.** A conversion that can copy whole runs
+  moves bytes at memcpy speed; one that moves single elements does not. A tiled target is
+  in between because a tile *row* is contiguous — which is why `[1, 2048]` tiles beat
+  `[32, 32]` tiles, and why both beat column-major.
+- **Hilbert is the expensive one**, as `hilbert.md § Description` says it would be:
+  Skilling's transform runs `rank × order` iterations per element and has no run to batch,
+  so it is roughly an order of magnitude below Morton. Choose it for the locality it buys a
+  *reader*, not for conversion throughput.
+- **Planning is not free for the separable layouts.** It builds one offset table per axis —
+  `Σ shape[k]` entries, not one per element — so it scales with the perimeter of the tensor
+  rather than its volume. Hilbert plans in under a microsecond precisely because it has no
+  table to build.
+
 ## The invariant to hold on to
 
 A conversion into any of these layouts writes **each addressed byte exactly once**, and
