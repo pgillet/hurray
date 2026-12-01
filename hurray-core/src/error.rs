@@ -390,6 +390,18 @@ pub enum Error {
     #[error("index arithmetic overflow in space-filling curve computation")]
     IndexArithmeticOverflow,
 
+    /// An addressing table for this layout and shape does not fit in memory.
+    ///
+    /// Raised by [`crate::layout::LayoutDescriptor::separable_axis_offsets`], whose
+    /// tables hold one entry per logical index along an axis: a single axis of
+    /// `2^60` elements asks for 8 exbibytes. The allocation is **attempted fallibly**, so
+    /// an impossible one is this error rather than an abort — which is what lets a caller
+    /// plan against an untrusted descriptor. Note that a successful reservation is not a
+    /// promise the memory is backed: on a system that overcommits, a table large enough to
+    /// matter can still be fatal when it is written.
+    #[error("an addressing table of {entries} entries for axis {axis} does not fit in memory")]
+    AddressTableTooLarge { axis: u32, entries: u64 },
+
     // ── Descriptor (Layer 4) errors ───────────────────────────────────────────
     /// The sync mode byte is not a recognized value.
     ///

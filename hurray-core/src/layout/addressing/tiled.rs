@@ -114,12 +114,61 @@ fn strided_offset(idx: &[u64], strides: &[i64]) -> Result<i64> {
 /// Entries are non-negative unless the layout declares negative outer or inner strides,
 /// which `tiled.md` permits (both are `int64`).
 ///
+/// # Allocation
+///
+/// One table of `dims[k]` entries per axis, and **nothing proportional to the tile
+/// shape**: an affine inner order contributes `intra × stride`, which is arithmetic rather
+/// than a table, so a tile far larger than the tensor costs nothing. A nested tiling does
+/// need its own tables, and they are built only for the intra-tile indices this level can
+/// actually reach — `min(tile_shape[k], dims[k])` — so the peak is bounded by the final
+/// size rather than by the tile geometry.
+///
 /// # Errors
 ///
 /// - [`Error::IndexRankMismatch`] — `tile_shape.len()` does not equal the shape rank.
 /// - [`Error::AddressOverflow`] — a tile count, a tile size or an offset overflows
 ///   `int64`.
+/// - [`Error::AddressTableTooLarge`] — a table does not fit in memory.
 pub(crate) fn axis_offsets(layout: &TiledLayout, dims: &[u64]) -> Result<Vec<Vec<i64>>> {
+    axis_offsets_within(layout, dims, dims)
+}
+
+/// How an inner layout contributes an intra-tile offset.
+///
+/// The distinction is about memory, not about addressing: an affine order is a stride per
+/// axis, so tabulating it would allocate `tile_shape[k]` entries to store a multiplication.
+enum Inner {
+    /// `intra × strides[k]`, for `inner_layout` in {`0x01`, `0x02`, `0x03`}.
+    Affine(Vec<i64>),
+    /// A nested tiling's own per-axis tables, for `inner_layout == 0x04`.
+    Tables(Vec<Vec<i64>>),
+}
+
+impl Inner {
+    /// The contribution of intra-tile index `intra` on axis `k`.
+    fn at(&self, k: usize, intra: u64) -> Result<i64> {
+        match self {
+            Self::Affine(strides) => i64::try_from(intra)
+                .map_err(|_| Error::AddressOverflow)?
+                .checked_mul(strides[k])
+                .ok_or(Error::AddressOverflow),
+            Self::Tables(tables) => Ok(tables[k][intra as usize]),
+        }
+    }
+}
+
+/// `axis_offsets`, with the table lengths bounded by what the caller can present.
+///
+/// `dims` determines the *addressing* — the tile grid comes from it — while `reachable[k]`
+/// says how many leading indices on axis `k` a caller can actually index with, which is
+/// what the tables are sized for. The two differ only under recursion: a nested tiling
+/// addresses the whole tile shape, but a tensor smaller than its own tile never presents
+/// the upper intra-tile indices.
+fn axis_offsets_within(
+    layout: &TiledLayout,
+    dims: &[u64],
+    reachable: &[u64],
+) -> Result<Vec<Vec<i64>>> {
     let rank = dims.len();
     if layout.tile_shape.len() != rank {
         return Err(Error::IndexRankMismatch {
@@ -127,6 +176,7 @@ pub(crate) fn axis_offsets(layout: &TiledLayout, dims: &[u64]) -> Result<Vec<Vec
             shape_rank: rank,
         });
     }
+    debug_assert_eq!(reachable.len(), rank);
 
     // The tile grid: ceil(dims[k] / tile_shape[k]), per § Boundary Padding.
     let grid: Vec<u64> = dims
@@ -158,11 +208,9 @@ pub(crate) fn axis_offsets(layout: &TiledLayout, dims: &[u64]) -> Result<Vec<Vec
             .ok_or(Error::AddressOverflow)
     })?;
 
-    // The intra-tile contribution of each axis, indexed by the intra-tile index: one
-    // table per axis, of length tile_shape[k].
-    let inner: Vec<Vec<i64>> = match layout.inner_layout {
-        0x01 => strided_axis_offsets(&layout.tile_shape, &row_major_strides(&layout.tile_shape)?)?,
-        0x02 => strided_axis_offsets(&layout.tile_shape, &col_major_strides(&layout.tile_shape)?)?,
+    let inner = match layout.inner_layout {
+        0x01 => Inner::Affine(row_major_strides(&layout.tile_shape)?),
+        0x02 => Inner::Affine(col_major_strides(&layout.tile_shape)?),
         0x03 => {
             let strides = &layout
                 .inner_strides
@@ -175,38 +223,62 @@ pub(crate) fn axis_offsets(layout: &TiledLayout, dims: &[u64]) -> Result<Vec<Vec
                     shape_rank: rank,
                 });
             }
-            strided_axis_offsets(&layout.tile_shape, strides)?
+            Inner::Affine(strides.clone())
         }
         0x04 => {
-            let inner = layout
+            let nested = layout
                 .inner_tiled
                 .as_ref()
                 .expect("inner_tiled is Some when inner_layout == 0x04");
             // The nested tiling addresses the outer tile's index space, so its own dims
-            // are this level's tile shape.
-            axis_offsets(inner, &layout.tile_shape)?
+            // are this level's tile shape — but a tensor smaller than its tile never
+            // reaches the tile's upper indices, and the tables are sized for that.
+            let within: Vec<u64> = layout
+                .tile_shape
+                .iter()
+                .zip(reachable.iter())
+                .map(|(&tile, &reach)| tile.min(reach))
+                .collect();
+            Inner::Tables(axis_offsets_within(nested, &layout.tile_shape, &within)?)
         }
         _ => unreachable!("inner_layout validated in TiledLayout::new"),
     };
 
     let mut tables = Vec::with_capacity(rank);
     for k in 0..rank {
-        let extent = usize::try_from(dims[k]).map_err(|_| Error::AddressOverflow)?;
-        let mut table = Vec::with_capacity(extent);
-        for i in 0..dims[k] {
+        let mut table = table_of(reachable[k], k)?;
+        for i in 0..reachable[k] {
             let tile =
                 i64::try_from(i / layout.tile_shape[k]).map_err(|_| Error::AddressOverflow)?;
-            let intra = (i % layout.tile_shape[k]) as usize;
+            let intra = i % layout.tile_shape[k];
             let offset = tile
                 .checked_mul(outer_strides[k])
                 .and_then(|tiles| tiles.checked_mul(tile_size))
-                .and_then(|base| base.checked_add(inner[k][intra]))
+                .ok_or(Error::AddressOverflow)?
+                .checked_add(inner.at(k, intra)?)
                 .ok_or(Error::AddressOverflow)?;
             table.push(offset);
         }
         tables.push(table);
     }
     Ok(tables)
+}
+
+/// An empty table with room for `entries`, reserved **fallibly**.
+///
+/// A table holds one `int64` per logical index along one axis, and a descriptor can name a
+/// dimension no machine can hold a table for. `Vec::with_capacity` would abort the process
+/// there; this returns an error a caller planning against an untrusted descriptor can
+/// handle.
+pub(crate) fn table_of(entries: u64, axis: usize) -> Result<Vec<i64>> {
+    let too_large = || Error::AddressTableTooLarge {
+        axis: axis as u32,
+        entries,
+    };
+    let entries = usize::try_from(entries).map_err(|_| too_large())?;
+    let mut table = Vec::new();
+    table.try_reserve_exact(entries).map_err(|_| too_large())?;
+    Ok(table)
 }
 
 /// The number of elements a buffer must hold for a tiled layout, per
@@ -307,9 +379,8 @@ fn col_major_strides(dims: &[u64]) -> Result<Vec<i64>> {
 pub(crate) fn strided_axis_offsets(dims: &[u64], strides: &[i64]) -> Result<Vec<Vec<i64>>> {
     debug_assert_eq!(dims.len(), strides.len());
     let mut tables = Vec::with_capacity(dims.len());
-    for (&dim, &stride) in dims.iter().zip(strides.iter()) {
-        let extent = usize::try_from(dim).map_err(|_| Error::AddressOverflow)?;
-        let mut table = Vec::with_capacity(extent);
+    for (k, (&dim, &stride)) in dims.iter().zip(strides.iter()).enumerate() {
+        let mut table = table_of(dim, k)?;
         for i in 0..dim {
             let i = i64::try_from(i).map_err(|_| Error::AddressOverflow)?;
             table.push(i.checked_mul(stride).ok_or(Error::AddressOverflow)?);

@@ -226,6 +226,18 @@ impl Addressing {
         Ok((low, high))
     }
 
+    /// Whether answering [`Addressing::unit_run`] costs a walk of the axis rather than a
+    /// comparison.
+    ///
+    /// Not a detail: `run_len` asks the cheap side first and passes its answer down as the
+    /// other's limit, so a scan never runs past a bound the other side has already set —
+    /// and never runs at all when that bound is one element. Without the ordering, a tiled
+    /// source feeding a Hilbert destination rescans the whole remaining tile row for every
+    /// single element the destination then refuses to batch, which is quadratic in the row.
+    fn scans(&self) -> bool {
+        matches!(self, Self::Separable { .. })
+    }
+
     /// How many consecutive indices from `start` on `axis` advance by exactly one element,
     /// capped at `limit`.
     ///
@@ -633,7 +645,23 @@ impl Remap {
     }
 
     /// The axes this remap collapses: a real source axis mapped onto a single output
-    /// element. Empty unless the target broadcasts an axis the source does not.
+    /// element. Empty unless the target broadcasts an axis whose source values are not
+    /// already known to repeat.
+    ///
+    /// # Why the source's addressing form is not the question
+    ///
+    /// Whether collapsing an axis preserves the logical value depends on the *values* the
+    /// source holds along it, never on how the source addresses them. Only the **target**
+    /// needs a stride vector here — a zero stride is the whole collapse mechanism, and no
+    /// other layout has one — while the source's form matters for exactly one shortcut:
+    /// an affine source with a zero stride on the same axis already holds one value there,
+    /// so there is nothing to establish. Every other source addresses each index
+    /// distinctly, so only the data can say whether the values repeat, and the axis must
+    /// go to the survey.
+    ///
+    /// Reading this off `src_strides.is_some()` instead was a silent value loss: a tiled
+    /// `[[1, 2], [3, 4]]` into a target with strides `[0, 1]` planned as `Ready` and
+    /// produced `[[1, 2]]`, discarding 3 and 4.
     pub(crate) fn collapsed_axes(&self) -> Vec<u32> {
         // An empty tensor has no values, so there is no repetition to establish — and the
         // canonical strides of a shape with a zero extent carry a zero stride that is an
@@ -641,15 +669,20 @@ impl Remap {
         if self.total == 0 {
             return Vec::new();
         }
-        // Collapsing is a zero target stride against a non-zero source one, so it exists
-        // only when both layouts are affine: nothing else has a stride to be zero.
-        let (Some(dst), Some(src)) = (&self.dst_strides, &self.src_strides) else {
+        // No stride vector, no zero stride, no collapse: a tiled, Morton or Hilbert target
+        // addresses every index of the cover distinctly.
+        let Some(dst) = &self.dst_strides else {
             return Vec::new();
         };
         dst.iter()
-            .zip(src.iter())
             .enumerate()
-            .filter(|(k, (&dst, &src))| dst == 0 && src != 0 && self.dims[*k] > 1)
+            .filter(|&(k, &dst)| dst == 0 && self.dims[k] > 1)
+            .filter(|&(k, _)| match &self.src_strides {
+                // The one source that needs no survey: it broadcasts the same axis, so it
+                // holds a single value along it by construction.
+                Some(src) => src[k] != 0,
+                None => true,
+            })
             .map(|(k, _)| k as u32)
             .collect()
     }
@@ -668,9 +701,15 @@ impl Remap {
         let last = idx.len() - 1;
         let limit = remaining.min(self.out_dims[last] - idx[last]);
         let eb = self.elem_bytes as i64;
-        limit
-            .min(self.src.addressing().unit_run(last, idx[last], limit, eb))
-            .min(self.dst.addressing().unit_run(last, idx[last], limit, eb))
+        // Cheapest side first, and its answer becomes the other's limit. See
+        // `Addressing::scans` for why the order is load-bearing rather than tidy.
+        let (src, dst) = (self.src.addressing(), self.dst.addressing());
+        let (first, second) = if src.scans() { (dst, src) } else { (src, dst) };
+        let run = limit.min(first.unit_run(last, idx[last], limit, eb));
+        if run == 1 {
+            return 1;
+        }
+        run.min(second.unit_run(last, idx[last], run, eb))
     }
 
     /// Runs work items `items`, copying elements from `src` into `dst`.
@@ -933,6 +972,41 @@ mod tests {
         .unwrap()
     }
 
+    /// A remap between any two dense layouts.
+    fn remap_between(
+        dims: Vec<u64>,
+        source: &LayoutDescriptor,
+        target: &LayoutDescriptor,
+        elem_bytes: u64,
+    ) -> Remap {
+        let shape = Shape::new(dims.clone()).unwrap();
+        let elements = |layout: &LayoutDescriptor| layout.buffer_element_count(&shape).unwrap();
+        let src_geometry = source_geometry(
+            &dims,
+            addressing_of(source, &shape, elem_bytes),
+            0,
+            elem_bytes,
+            elements(source),
+        )
+        .unwrap();
+        let dst_geometry = destination_geometry(
+            &dims,
+            addressing_of(target, &shape, elem_bytes),
+            elem_bytes,
+            elements(target),
+        )
+        .unwrap();
+        Remap::new(
+            &shape,
+            source.dense_element_strides(&shape).unwrap(),
+            target.dense_element_strides(&shape).unwrap(),
+            elem_bytes,
+            src_geometry,
+            dst_geometry,
+        )
+        .unwrap()
+    }
+
     /// A remap whose destination is a layout with no stride vector.
     fn remap_into(dims: Vec<u64>, target: &LayoutDescriptor, elem_bytes: u64) -> Remap {
         let shape = Shape::new(dims.clone()).unwrap();
@@ -1068,6 +1142,22 @@ mod tests {
             1,
         );
         assert_eq!(into_hilbert.run_len(&[0, 0], 4), 1);
+
+        // Tiled against Hilbert, in both directions. The answer is one element either way,
+        // and the *order* of the two questions is what keeps it cheap: Hilbert answers
+        // without walking anything, so the tiled side is never asked to scan a tile row it
+        // cannot batch. See `Addressing::scans`.
+        let hilbert = LayoutDescriptor::Hilbert(HilbertLayout::new(3, 2).unwrap());
+        let tiles = tiled(vec![8, 8], 0x01, 0x01);
+        let out = remap_between(vec![8, 8], &tiles, &hilbert, 1);
+        assert_eq!(out.run_len(&[0, 0], 64), 1);
+        let back = remap_between(vec![8, 8], &hilbert, &tiles, 1);
+        assert_eq!(back.run_len(&[0, 0], 64), 1);
+
+        // And the tiled-to-tiled pair still batches: both sides scan, and the shorter run
+        // bounds the longer one.
+        let tiled_pair = remap_between(vec![8, 8], &tiles, &tiled(vec![2, 2], 0x01, 0x01), 1);
+        assert_eq!(tiled_pair.run_len(&[0, 0], 64), 2);
     }
 
     /// The geometry bound holds on both paths, at several element widths, with reversed and

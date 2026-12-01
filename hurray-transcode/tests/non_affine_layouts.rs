@@ -18,7 +18,9 @@ use hurray_core::layout::{HilbertLayout, MortonLayout, StridedLayout, TiledLayou
 use hurray_core::{
     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode, MIN_BUFFER_ALIGNMENT,
 };
-use hurray_transcode::{plan, AlignedDestination, BufferPlan, Error, Planned, ReadyPlan, Target};
+use hurray_transcode::{
+    plan, AlignedDestination, BufferPlan, Error, Planned, ReadyPlan, SurveyQuestion, Target,
+};
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -403,6 +405,215 @@ fn an_empty_tensor_in_a_padded_layout_needs_no_buffer() {
             assert_eq!(report.elements_written(), 0);
         }
     }
+}
+
+// ── 3b. Broadcast collapse out of a layout with no stride vector ─────────────
+
+/// Collapsing an axis is admissible only if the data repeats along it, and **that is a
+/// question about values, not about how the source addresses them**. A tiled, Morton or
+/// Hilbert source addresses every index distinctly, so nothing but the data can say — the
+/// plan must ask for a survey, and the survey must refuse data that does not repeat.
+///
+/// Reading the question off the source's addressing form instead was a silent value loss:
+/// a tiled `[[1, 2], [3, 4]]` into strides `[0, 1]` planned as `Ready` and produced
+/// `[[1, 2]]`, discarding 3 and 4.
+#[test]
+fn a_non_affine_source_into_a_broadcast_target_is_surveyed_and_refused() {
+    let dims = [2u64, 2];
+    let collapsing = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    for layout in [
+        tiled(vec![2, 1], 0x01, 0x01),
+        tiled(vec![1, 2], 0x02, 0x01),
+        morton(vec![1, 1]),
+        hilbert(1, 2),
+    ] {
+        // Logical [[1, 2], [3, 4]]: axis 0 does **not** repeat.
+        let logical: Vec<u8> = vec![1, 2, 3, 4];
+        let stored = oracle(
+            &logical,
+            &dims,
+            &LayoutDescriptor::RowMajor,
+            &layout,
+            1,
+            0,
+            buffer_bytes(&layout, &dims, 1) as usize,
+        );
+        let source = descriptor(
+            &dims,
+            layout.clone(),
+            stored.len() as u64,
+            ElementType::Uint8,
+        );
+
+        let Planned::NeedsSurvey(survey) =
+            plan(&source, &Target::layout(collapsing.clone())).unwrap()
+        else {
+            panic!(
+                "layout 0x{:02X}: collapsing an axis of a non-affine source must ask the data",
+                layout.tag()
+            )
+        };
+        assert!(matches!(
+            survey.question(),
+            SurveyQuestion::BroadcastRepetition { axes } if axes.as_slice() == [0]
+        ));
+        let err = survey.survey(&[&[&stored]]).unwrap_err();
+        assert!(
+            matches!(err, Error::RepetitionNotHeld { dim: 0, .. }),
+            "layout 0x{:02X}: the survey must refuse data that does not repeat, got {err}",
+            layout.tag()
+        );
+    }
+}
+
+/// The same conversion where the data *does* repeat: the survey passes, and the run writes
+/// one row rather than two.
+#[test]
+fn a_non_affine_source_whose_values_repeat_collapses_after_a_survey() {
+    let dims = [2u64, 2];
+    let collapsing = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    for layout in [
+        tiled(vec![2, 1], 0x01, 0x01),
+        tiled(vec![1, 2], 0x02, 0x01),
+        morton(vec![1, 1]),
+        hilbert(1, 2),
+    ] {
+        // Logical [[7, 8], [7, 8]]: axis 0 repeats, so one row carries the whole tensor.
+        let logical: Vec<u8> = vec![7, 8, 7, 8];
+        let stored = oracle(
+            &logical,
+            &dims,
+            &LayoutDescriptor::RowMajor,
+            &layout,
+            1,
+            0,
+            buffer_bytes(&layout, &dims, 1) as usize,
+        );
+        let source = descriptor(
+            &dims,
+            layout.clone(),
+            stored.len() as u64,
+            ElementType::Uint8,
+        );
+
+        let Planned::NeedsSurvey(survey) =
+            plan(&source, &Target::layout(collapsing.clone())).unwrap()
+        else {
+            panic!("layout 0x{:02X}: a collapse is survey-gated", layout.tag())
+        };
+        let ready = survey.survey(&[&[&stored]]).unwrap();
+        assert_eq!(ready.destinations(0)[0].byte_size, 2);
+        let out = convert_with_fill(&ready, &stored, 0);
+        assert_eq!(out, vec![7, 8], "layout 0x{:02X}", layout.tag());
+    }
+}
+
+/// An affine source that already broadcasts the axis needs no survey: it holds one value
+/// there by construction. The shortcut is about the *source's* zero stride, which is the
+/// only thing the addressing form can settle.
+#[test]
+fn an_affine_source_that_already_broadcasts_needs_no_survey() {
+    let broadcast = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    let source = descriptor(&[2, 2], broadcast.clone(), 2, ElementType::Uint8);
+    assert!(matches!(
+        plan(&source, &Target::layout(broadcast)).unwrap(),
+        Planned::Ready(_)
+    ));
+}
+
+// ── 3c. Identical addressing, different storage ──────────────────────────────
+
+/// Two tiled layouts can place every logical element at the same offset and still need
+/// different buffers, because a tiled buffer holds whole **tiles**. Aliasing on the
+/// strength of equal addressing alone would publish an output descriptor whose buffer is
+/// smaller than its own layout requires.
+///
+/// Both directions are asserted, because they are not symmetric: the larger tile needs a
+/// copy, while the smaller one fits in the buffer it is handed and aliases legitimately.
+#[test]
+fn identical_addressing_with_a_larger_padding_requirement_is_not_aliased() {
+    let dims = [1u64, 2];
+    let narrow = tiled(vec![1, 2], 0x01, 0x01); // 2 elements, no padding
+    let wide = tiled(vec![1, 4], 0x01, 0x01); // 4 elements, 2 of padding
+    let shape = Shape::new(dims.to_vec()).unwrap();
+
+    // The premise: the two layouts address the two logical elements identically.
+    assert_eq!(
+        narrow.separable_axis_offsets(&shape).unwrap(),
+        wide.separable_axis_offsets(&shape).unwrap()
+    );
+    assert_eq!(narrow.buffer_element_count(&shape).unwrap(), Some(2));
+    assert_eq!(wide.buffer_element_count(&shape).unwrap(), Some(4));
+
+    // Narrow → wide: the source's two bytes cannot hold the target's four, so the plan
+    // produces a buffer instead of aliasing one.
+    let source = descriptor(&dims, narrow.clone(), 2, ElementType::Uint8);
+    let plan_out = ready(&source, &Target::layout(wide.clone()));
+    assert_eq!(
+        plan_out.buffer_plans(0),
+        [BufferPlan::Produce {
+            byte_size: 4,
+            alignment: MIN_BUFFER_ALIGNMENT
+        }]
+    );
+    assert_eq!(plan_out.outputs()[0].buffers[0].byte_size(), 4);
+    let out = convert_with_fill(&plan_out, &[5, 6], 0);
+    assert_eq!(&out[..2], &[5, 6]);
+
+    // Wide → narrow: four bytes hold the narrow layout's two, so this one aliases.
+    let source = descriptor(&dims, wide, 4, ElementType::Uint8);
+    let plan_back = ready(&source, &Target::layout(narrow));
+    assert_eq!(
+        plan_back.buffer_plans(0),
+        [BufferPlan::Alias {
+            input: 0,
+            buffer: 0
+        }]
+    );
+}
+
+/// The storage check is made at the offset the alias would **keep**, not from byte 0. A
+/// buffer with room for the target's layout at its start can still be short of it at the
+/// source's `byte_offset`.
+#[test]
+fn an_alias_accounts_for_the_source_byte_offset() {
+    let dims = [1u64, 2];
+    let narrow = tiled(vec![1, 2], 0x01, 0x01); // needs 2 elements
+    let wide = tiled(vec![1, 4], 0x01, 0x01); // needs 4, and addresses them identically
+    let handle = BufferHandle::new(
+        6,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .unwrap();
+    // Six bytes, the tensor starting at byte 4: the narrow layout fits (4 + 2 = 6) and the
+    // wide one does not (4 + 4 = 8), though both address the two elements at 4 and 5.
+    let source = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Uint8,
+        Shape::new(dims.to_vec()).unwrap(),
+        4,
+        narrow,
+        vec![handle],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let plan_out = ready(&source, &Target::layout(wide));
+    assert_eq!(
+        plan_out.buffer_plans(0),
+        [BufferPlan::Produce {
+            byte_size: 4,
+            alignment: MIN_BUFFER_ALIGNMENT
+        }],
+        "the alias must account for the 4 bytes the source offset consumes"
+    );
+    // And the produced output is based at 0, since its own layout has no negative reach.
+    assert_eq!(plan_out.outputs()[0].byte_offset, 0);
 }
 
 // ── 4. Recursive tiling ───────────────────────────────────────────────────────

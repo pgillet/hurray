@@ -86,18 +86,34 @@ impl HilbertCoder {
     /// fixed-size array, sized for the largest rank a valid curve can have (64, since
     /// `hilbert_rank × hilbert_order` is at most 64 and the order is at least 1).
     ///
+    /// # Preconditions
+    ///
+    /// This is the **unchecked** fast path, for a caller walking a whole tensor: the
+    /// validation belongs at the boundary, not on every element. Two obligations, both of
+    /// which [`crate::layout::addressing::ElementAddress::element_offset`] discharges for
+    /// you:
+    ///
+    /// 1. `index.len()` equals `hilbert_rank`. A shorter or longer slice **panics**, in
+    ///    every build, inside the copy — there is no meaningful answer to return.
+    /// 2. every component is below `2^hilbert_order`, which the coder's shape guarantees
+    ///    for any in-bounds index. A larger component is not a panic and not an error: it
+    ///    is outside the curve, so the value returned is **meaningless** rather than
+    ///    wrong, and nothing downstream should be addressed with it. A debug build asserts.
+    ///
     /// # Panics
     ///
-    /// Never, for an index of the shape the coder was built for. A shorter index, or one
-    /// out of the shape's bounds, is a caller bug rather than a format condition: the
-    /// offset it returns is then meaningless, and a debug build asserts instead.
+    /// If `index.len() != hilbert_rank`, per obligation 1.
     #[inline]
     pub fn element_offset(&self, index: &[u64]) -> u64 {
-        debug_assert_eq!(index.len(), self.r, "index rank must equal hilbert_rank");
+        debug_assert!(
+            index.iter().all(|&i| i >> self.p == 0),
+            "every coordinate must be below 2^hilbert_order"
+        );
         let r = self.r;
         let p = self.p;
 
         // Working copy of the coordinates; Skilling's algorithm mutates them in place.
+        // `copy_from_slice` is what enforces obligation 1, in every build.
         let mut buf = [0u64; MAX_COORDS];
         let x = &mut buf[..r];
         x.copy_from_slice(index);
@@ -167,6 +183,137 @@ impl ElementAddress for HilbertLayout {
 mod tests {
     use super::*;
     use crate::{Error, Shape};
+
+    /// `HilbertToCoords` from `hilbert.md § Normative Index Mapping`, transcribed.
+    ///
+    /// The **inverse** algorithm, which this crate does not implement: the only direction
+    /// production code needs is coordinates → index. Having it here makes the tests below
+    /// algorithmically independent of the code they check — comparing `CoordsToHilbert`
+    /// against itself (which is what checking the trait impl against `HilbertCoder` now
+    /// amounts to, since the impl delegates) could not catch an error in the transform.
+    fn hilbert_to_coords(h: u64, r: usize, p: usize) -> Vec<u64> {
+        let mut x = vec![0u64; r];
+        // needless_range_loop: transcribed from the spec's own pseudocode, where the bit
+        // position is a function of `d` — an enumerate() would obscure the correspondence.
+        #[allow(clippy::needless_range_loop)]
+        for b in 0..p {
+            for d in 0..r {
+                let bit = (h >> (b * r + (r - 1 - d))) & 1;
+                x[d] |= bit << b;
+            }
+        }
+        let mut t = x[r - 1] >> 1;
+        for i in (1..r).rev() {
+            x[i] ^= x[i - 1];
+        }
+        x[0] ^= t;
+        let mut q = 2u64;
+        while q != (1 << p) {
+            let mask = q - 1;
+            for i in (0..r).rev() {
+                if x[i] & q != 0 {
+                    x[0] ^= mask;
+                } else {
+                    t = (x[0] ^ x[i]) & mask;
+                    x[0] ^= t;
+                    x[i] ^= t;
+                }
+            }
+            q <<= 1;
+        }
+        x
+    }
+
+    /// The curves this file checks: (order, rank), each small enough to enumerate whole.
+    const CURVES: &[(u32, u32)] = &[(2, 2), (3, 2), (4, 2), (2, 3), (3, 3), (2, 4)];
+
+    /// `CoordsToHilbert` and `HilbertToCoords` are inverses, over every index of every
+    /// curve. Two transcriptions of two different spec algorithms agreeing is the
+    /// independent check the conformance table alone cannot give at this size.
+    #[test]
+    fn the_two_normative_algorithms_are_inverses() {
+        for &(order, rank) in CURVES {
+            let r = rank as usize;
+            let p = order as usize;
+            let layout = HilbertLayout::new(order, rank).unwrap();
+            let shape = Shape::new(vec![1u64 << order; r]).unwrap();
+            let coder = HilbertCoder::new(&layout, &shape).unwrap();
+            for h in 0..(1u64 << (r * p)) {
+                let coords = hilbert_to_coords(h, r, p);
+                assert!(
+                    coords.iter().all(|&c| c < 1 << order),
+                    "r={rank} p={order}: HilbertToCoords({h}) left the cube: {coords:?}"
+                );
+                assert_eq!(
+                    coder.element_offset(&coords),
+                    h,
+                    "r={rank} p={order}: CoordsToHilbert(HilbertToCoords({h})) != {h}"
+                );
+            }
+        }
+    }
+
+    /// The curve is a **bijection** onto its cube: every index is some coordinate's, and
+    /// no two coordinates share one. That is what licenses a transcoder to treat a Hilbert
+    /// destination as injective without a proof per shape.
+    #[test]
+    fn every_curve_is_a_bijection_onto_its_cube() {
+        for &(order, rank) in CURVES {
+            let r = rank as usize;
+            let p = order as usize;
+            let layout = HilbertLayout::new(order, rank).unwrap();
+            let shape = Shape::new(vec![1u64 << order; r]).unwrap();
+            let coder = HilbertCoder::new(&layout, &shape).unwrap();
+            let cells = 1u64 << (r * p);
+            assert_eq!(coder.buffer_elements().unwrap(), cells);
+
+            let mut seen = vec![false; cells as usize];
+            let mut index = vec![0u64; r];
+            for flat in 0..cells {
+                let mut rest = flat;
+                for k in (0..r).rev() {
+                    index[k] = rest % (1 << order);
+                    rest /= 1 << order;
+                }
+                let h = coder.element_offset(&index);
+                assert!(h < cells, "r={rank} p={order}: index {h} outside the cube");
+                assert!(
+                    !seen[h as usize],
+                    "r={rank} p={order}: two coordinates share index {h}"
+                );
+                seen[h as usize] = true;
+            }
+            assert!(seen.into_iter().all(|hit| hit));
+        }
+    }
+
+    /// The property the curve is chosen *for* (`hilbert.md § Description`): consecutive
+    /// indices are adjacent in index space — one step, in one coordinate. Morton does not
+    /// have this, so a test that passed for both would be testing nothing.
+    #[test]
+    fn consecutive_indices_are_one_step_apart_in_one_coordinate() {
+        for &(order, rank) in CURVES {
+            let r = rank as usize;
+            let p = order as usize;
+            for h in 1..(1u64 << (r * p)) {
+                let before = hilbert_to_coords(h - 1, r, p);
+                let after = hilbert_to_coords(h, r, p);
+                let moved: Vec<usize> = (0..r).filter(|&k| before[k] != after[k]).collect();
+                assert_eq!(
+                    moved.len(),
+                    1,
+                    "r={rank} p={order}: {h} moved {} coordinates: {before:?} → {after:?}",
+                    moved.len()
+                );
+                let k = moved[0];
+                assert_eq!(
+                    before[k].abs_diff(after[k]),
+                    1,
+                    "r={rank} p={order}: {h} jumped on axis {k}: {before:?} → {after:?}"
+                );
+            }
+        }
+    }
 
     // Spec docs/spec/layouts/hilbert.md § Normative Index Mapping (CoordsToHilbert):
     // Full 4×4 conformance table for hilbert_rank=2, hilbert_order=2.

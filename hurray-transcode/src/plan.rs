@@ -552,18 +552,35 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         });
     }
 
+    // Identical addressing is necessary for an alias and not sufficient. Two layouts can
+    // place every logical element at the same offset and still require different storage:
+    // a tiled layout holds whole tiles, so `tile_shape = [1, 4]` over shape `[1, 2]` needs
+    // four elements where `[1, 2]` needs two, with identical axis tables. Aliasing there
+    // would publish an output descriptor whose buffer is smaller than its own layout
+    // declares — a descriptor no conforming reader should accept — so the target's storage
+    // is checked at the base the alias would keep, and a source buffer that cannot hold it
+    // falls through to a real copy.
     if aliases {
-        let output = output_descriptor(source, target, handle, source.byte_offset)?;
-        return Ok(Planned::Ready(ReadyPlan {
-            inputs: vec![source.clone()],
-            outputs: vec![output],
-            buffer_plans: vec![vec![BufferPlan::Alias {
-                input: 0,
-                buffer: 0,
-            }]],
-            destinations: vec![vec![]],
-            work: None,
-        }));
+        let as_target = source_geometry(
+            shape.dims(),
+            target_side.addressing.clone(),
+            source.byte_offset,
+            elem_bytes,
+            target_side.buffer_elements,
+        )?;
+        if as_target.extent() <= handle.byte_size() {
+            let output = output_descriptor(source, target, handle, source.byte_offset)?;
+            return Ok(Planned::Ready(ReadyPlan {
+                inputs: vec![source.clone()],
+                outputs: vec![output],
+                buffer_plans: vec![vec![BufferPlan::Alias {
+                    input: 0,
+                    buffer: 0,
+                }]],
+                destinations: vec![vec![]],
+                work: None,
+            }));
+        }
     }
 
     // The destination's geometry, by the same checked arithmetic. It also chooses the
