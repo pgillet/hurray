@@ -319,14 +319,17 @@ fn padding_is_left_exactly_as_the_caller_allocated_it() {
     }
 }
 
-/// The write-once invariant of `address_safety.rs`, weakened exactly as far as padding
-/// requires and no further: every byte the conversion writes, it writes **once**.
+/// The property the write-at-most-once invariant rests on: the **specification's own**
+/// address function sends distinct indices to distinct elements, for every supported
+/// layout and shape.
 ///
-/// This is what makes the work items safe to run in parallel through a raw pointer, and
-/// for these layouts it rests on the injectivity of the address function rather than on
-/// the stride predicate.
+/// Note what this does and does not observe. It walks `element_offset` — the reference
+/// function — and not the engine's writes, so it establishes the premise rather than the
+/// conclusion. That the engine then writes where the premise says is covered by the oracle
+/// comparisons above, by `padding_is_left_exactly_as_the_caller_allocated_it`, and for the
+/// raw-pointer path by `serial_and_parallel_agree_on_a_padded_destination` under Miri.
 #[test]
-fn every_non_affine_plan_writes_each_output_byte_at_most_once() {
+fn the_reference_address_function_is_injective_for_every_supported_layout() {
     for (dims, target) in cases() {
         let shape = Shape::new(dims.clone()).unwrap();
         let mut writes = std::collections::HashMap::<u64, usize>::new();
