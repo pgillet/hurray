@@ -797,10 +797,13 @@ fn a_reversed_source_converts_into_a_tiled_destination() {
 /// test's own runtime.
 #[test]
 fn a_long_last_axis_between_two_tiled_layouts_stays_linear() {
-    let dims = [8u64, 4096];
+    // Miri interprets every table read, so it gets an axis long enough to exercise the
+    // walk and short enough to finish; the cost property is a native-run concern.
+    let width: u64 = if cfg!(miri) { 64 } else { 4096 };
+    let dims = [8u64, width];
     let total = (dims[0] * dims[1]) as usize;
     let source_layout = tiled(vec![2, 2], 0x01, 0x01); // runs of two
-    let target_layout = tiled(vec![1, 4096], 0x01, 0x01); // one tile per row
+    let target_layout = tiled(vec![1, width], 0x01, 0x01); // one tile per row
     let logical: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
     let stored = oracle(
         &logical,
