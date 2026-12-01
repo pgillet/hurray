@@ -57,6 +57,11 @@ impl ElementAddress for MortonLayout {
 /// Every entry is non-negative — the contributions are bit spreads of a non-negative
 /// index — which is what lets a caller bound a partial sum by the total.
 ///
+/// # Allocation
+///
+/// One table of `dims[k]` entries per axis, reserved fallibly: the padding a Morton layout
+/// implies is in the *buffer*, not in the tables.
+///
 /// # Errors
 ///
 /// - [`Error::IndexArithmeticOverflow`] — the bits sum past 64, so a code does not fit a
@@ -64,6 +69,7 @@ impl ElementAddress for MortonLayout {
 /// - [`Error::IndexRankMismatch`] — `morton_bits.len()` does not equal the shape rank.
 /// - [`Error::AddressOverflow`] — a code exceeds `int64`, which the signed offset
 ///   arithmetic every caller uses cannot carry.
+/// - [`Error::AddressTableTooLarge`] — a table does not fit in memory.
 pub(crate) fn axis_offsets(layout: &MortonLayout, dims: &[u64]) -> Result<Vec<Vec<i64>>> {
     if layout.morton_bits.len() != dims.len() {
         return Err(Error::IndexRankMismatch {
@@ -78,8 +84,7 @@ pub(crate) fn axis_offsets(layout: &MortonLayout, dims: &[u64]) -> Result<Vec<Ve
     let rank = dims.len() as u32;
     let mut tables = Vec::with_capacity(dims.len());
     for (d, (&dim, &bits)) in dims.iter().zip(layout.morton_bits.iter()).enumerate() {
-        let extent = usize::try_from(dim).map_err(|_| Error::AddressOverflow)?;
-        let mut table = Vec::with_capacity(extent);
+        let mut table = super::tiled::table_of(dim, d)?;
         for i in 0..dim {
             let mut code: u64 = 0;
             for b in 0..bits {

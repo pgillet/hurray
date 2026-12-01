@@ -994,10 +994,25 @@ impl LayoutDescriptor {
     /// [`LayoutDescriptor::dense_element_strides`]: their addressing needs the tensor's
     /// index buffers or its members, not just the shape.
     ///
+    /// # Allocation and complexity
+    ///
     /// A table has one entry per *logical* index on its axis, so the tables hold
-    /// `Σ shape[k]` entries in total — not the element count. An affine caller that only
-    /// needs the strides should prefer [`LayoutDescriptor::dense_element_strides`], which
-    /// allocates nothing per index.
+    /// `Σ shape[k]` `int64` entries in total — not the element count, and nothing
+    /// proportional to a tile shape or to a Morton cube. For a strongly asymmetric tensor
+    /// that can still exceed the payload: a `uint8` tensor of shape `[1, 1_000_000]` holds
+    /// 1 MB and its tables hold 8 MB. An affine caller that only needs the strides should
+    /// prefer [`LayoutDescriptor::dense_element_strides`], which allocates nothing per
+    /// index.
+    ///
+    /// Every reservation is **fallible**: a dimension no machine can hold a table for is
+    /// [`Error::AddressTableTooLarge`] rather than an abort, so a caller may plan against
+    /// an untrusted descriptor. On a system that overcommits, a successful reservation is
+    /// still not a promise that the memory is backed.
+    ///
+    /// An **empty** tensor (any dimension zero) returns one empty table per axis: it has no
+    /// index to address, so there is nothing to tabulate — and a table sized from a
+    /// non-empty axis of an empty tensor would be pure waste (shape `[0, 1_000_000_000]`
+    /// would ask for 7.5 GiB to describe no elements at all).
     ///
     /// # Errors
     ///
@@ -1044,6 +1059,12 @@ impl LayoutDescriptor {
             return Err(Error::DynamicDimInIndexing { dim: dim as u32 });
         }
         let dims = shape.dims();
+        // An empty tensor addresses nothing, so every table is empty whatever the layout.
+        // Checked before any table is built, because the axes of an empty tensor can still
+        // be arbitrarily long.
+        if dims.contains(&0) && self.separable_axis_offsets_exist() {
+            return Ok(Some(vec![Vec::new(); dims.len()]));
+        }
         match self {
             // The affine family: the tables are the stride vector, tabulated. Derived
             // from `dense_element_strides` rather than re-deriving the canonical strides,
@@ -1060,6 +1081,19 @@ impl LayoutDescriptor {
             Self::Morton(m) => Ok(Some(addressing::morton::axis_offsets(m, dims)?)),
             _ => Ok(None),
         }
+    }
+
+    /// Whether this layout has a separable form at all, independent of the shape.
+    ///
+    /// Exists so the empty-tensor shortcut in
+    /// [`LayoutDescriptor::separable_axis_offsets`] cannot turn a `None` layout into
+    /// `Some(empty tables)` — a Hilbert layout has no tables for *any* shape, and saying
+    /// otherwise for an empty one would be a different answer to the same question.
+    fn separable_axis_offsets_exist(&self) -> bool {
+        matches!(
+            self,
+            Self::RowMajor | Self::ColMajor | Self::Strided(_) | Self::Tiled(_) | Self::Morton(_)
+        )
     }
 
     /// Returns the number of elements a buffer must hold for this layout and shape, or
@@ -2504,8 +2538,11 @@ mod tests {
                 .unwrap()
                 .expect("every case here is separable");
             assert_eq!(tables.len(), dims.len());
+            // One entry per logical index — except for an empty tensor, which has no index
+            // to address and so gets no entries, whatever its other axes measure.
+            let expected = |k: usize| if dims.contains(&0) { 0 } else { dims[k] };
             for (k, table) in tables.iter().enumerate() {
-                assert_eq!(table.len() as u64, dims[k]);
+                assert_eq!(table.len() as u64, expected(k));
             }
             for index in all_indices(&dims) {
                 let summed: i64 = index
@@ -2522,6 +2559,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An empty tensor gets no table entries, however long its other axes are. Without
+    /// the shortcut, shape `[0, 1_000_000_000]` asks for 7.5 GiB of tables to describe no
+    /// elements — and `None` stays `None`, since Hilbert has no separable form for any
+    /// shape.
+    #[test]
+    fn an_empty_tensor_tabulates_nothing() {
+        let shape = Shape::new(vec![0, 1_000_000_000]).unwrap();
+        for layout in [
+            LayoutDescriptor::RowMajor,
+            LayoutDescriptor::ColMajor,
+            LayoutDescriptor::Strided(StridedLayout::new(vec![1_000_000_000, 1])),
+            LayoutDescriptor::Tiled(Box::new(
+                TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+            )),
+            LayoutDescriptor::Morton(MortonLayout::new(vec![30, 30]).unwrap()),
+        ] {
+            assert_eq!(
+                layout.separable_axis_offsets(&shape).unwrap(),
+                Some(vec![Vec::new(), Vec::new()]),
+                "layout 0x{:02X}",
+                layout.tag()
+            );
+        }
+        let hilbert = LayoutDescriptor::Hilbert(HilbertLayout::new(2, 2).unwrap());
+        assert_eq!(hilbert.separable_axis_offsets(&shape).unwrap(), None);
+    }
+
+    /// A table nothing can hold is an error, not an abort: the reservation is fallible, so
+    /// a caller may plan against a descriptor it did not write.
+    #[test]
+    fn a_table_that_cannot_be_allocated_is_an_error() {
+        // 2^60 entries of int64 is 8 EiB. The tensor itself is describable — the shape is
+        // valid and its buffer size fits `uint64` — so nothing refuses this earlier.
+        let shape = Shape::new(vec![1 << 60, 2]).unwrap();
+        for layout in [
+            LayoutDescriptor::RowMajor,
+            LayoutDescriptor::Tiled(Box::new(
+                TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+            )),
+            // Bits summing to at most 64, so the code arithmetic is not what refuses.
+            LayoutDescriptor::Morton(MortonLayout::new(vec![60, 2]).unwrap()),
+        ] {
+            let err = layout.separable_axis_offsets(&shape).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::AddressTableTooLarge {
+                        axis: 0,
+                        entries: 1152921504606846976
+                    }
+                ),
+                "layout 0x{:02X} gave {err:?}",
+                layout.tag()
+            );
+        }
+    }
+
+    /// A tile far larger than the tensor costs nothing: an affine inner order contributes
+    /// arithmetic rather than a table, so the only allocation is the final one.
+    #[test]
+    fn an_oversized_tile_does_not_allocate_for_its_own_shape() {
+        let shape = Shape::new(vec![1, 2]).unwrap();
+        // A tile of a billion elements on axis 1, over a tensor of two.
+        let layout = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(vec![1, 1_000_000_000], 0x01, 0x01, None, None, None).unwrap(),
+        ));
+        let tables = layout.separable_axis_offsets(&shape).unwrap().unwrap();
+        assert_eq!(tables, vec![vec![0], vec![0, 1]]);
+
+        // The same for a recursive tiling: the nested tables are built only for the
+        // intra-tile indices this tensor can reach.
+        let layout = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![1, 1_000_000_000],
+                0x01,
+                0x04,
+                None,
+                None,
+                Some(Box::new(
+                    TiledLayout::new(vec![1, 1_000_000], 0x01, 0x01, None, None, None).unwrap(),
+                )),
+            )
+            .unwrap(),
+        ));
+        let tables = layout.separable_axis_offsets(&shape).unwrap().unwrap();
+        assert_eq!(tables, vec![vec![0], vec![0, 1]]);
     }
 
     /// Hilbert is the exception the doc comment names: no per-axis form exists, so the
