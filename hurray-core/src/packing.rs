@@ -44,8 +44,24 @@ use crate::element_type::ElementType;
 /// assert!(SubByteWidth::new(3).is_none());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// Serialize derives; Deserialize is written by hand below. A derived one would construct
+// the type field-wise and so bypass `new` — the only thing that makes the invariant true —
+// and a deserialized width of 0 would then divide by zero in `group`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct SubByteWidth(u32);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for SubByteWidth {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bits = u32::deserialize(deserializer)?;
+        Self::new(bits).ok_or_else(|| {
+            serde::de::Error::invalid_value(
+                serde::de::Unexpected::Unsigned(u64::from(bits)),
+                &"a packed element width of 1, 2, 4 or 6 bits",
+            )
+        })
+    }
+}
 
 impl SubByteWidth {
     /// The packed width of `bits`, or `None` if the format has no packed type that wide.
@@ -165,9 +181,15 @@ impl SubByteWidth {
 /// One packed element's bits: which byte they start in, and how they split if they cross
 /// into the next one.
 ///
-/// The field is the element's whole storage, so writing `low_mask` and `high_mask` and
-/// nothing else is what makes a packed write touch one element and leave its byte-mates
-/// alone.
+/// The field is the element's whole storage, so writing [`PackedField::low_mask`] and
+/// [`PackedField::high_mask`] and nothing else is what makes a packed write touch one
+/// element and leave its byte-mates alone.
+///
+/// [`PackedField::at_bit`] is the only constructor, which is what makes every accessor
+/// here total: a field always holds at least one bit in its own byte and at most five in
+/// the next, so neither mask can be built from an out-of-range shift. The parts were
+/// public fields in review and are accessors now for exactly that reason — a struct whose
+/// fields anyone may set cannot promise anything about them.
 ///
 /// # Examples
 ///
@@ -178,29 +200,23 @@ impl SubByteWidth {
 ///
 /// // int4 element 1 is the high nibble of byte 0.
 /// let field = PackedField::at_bit(4, int4);
-/// assert_eq!((field.byte, field.shift), (0, 4));
-/// assert_eq!((field.low_bits, field.high_bits), (4, 0));
+/// assert_eq!((field.byte(), field.shift()), (0, 4));
+/// assert_eq!((field.low_bits(), field.high_bits()), (4, 0));
 /// assert_eq!(field.low_mask(), 0xF0);
 ///
 /// // A 6-bit element can straddle two bytes: element 1 is B0[7:6] + B1[3:0].
 /// let float6 = SubByteWidth::new(6).expect("6 is a packed width");
 /// let field = PackedField::at_bit(6, float6);
-/// assert_eq!((field.byte, field.shift), (0, 6));
-/// assert_eq!((field.low_bits, field.high_bits), (2, 4));
+/// assert_eq!((field.byte(), field.shift()), (0, 6));
+/// assert_eq!((field.low_bits(), field.high_bits()), (2, 4));
 /// assert_eq!((field.low_mask(), field.high_mask()), (0xC0, 0x0F));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedField {
-    /// Index of the byte the element's low bits live in.
-    pub byte: u64,
-    /// Bit position of those low bits within that byte, counting from the least
-    /// significant bit.
-    pub shift: u32,
-    /// How many of the element's bits live in `byte`. Always at least 1.
-    pub low_bits: u32,
-    /// How many live in the byte after it. Zero unless the field crosses a byte boundary,
-    /// which only a 6-bit element can do.
-    pub high_bits: u32,
+    byte: u64,
+    shift: u32,
+    low_bits: u32,
+    high_bits: u32,
 }
 
 impl PackedField {
@@ -210,6 +226,13 @@ impl PackedField {
     /// (see this module's documentation), so a caller that knows a tensor's `byte_offset`
     /// and an element's linear offset has it by arithmetic.
     ///
+    /// Any `bit_offset` is accepted and split honestly, including one no tensor produces.
+    /// That matters for reading the split: a **6-bit** element is the only one that can
+    /// cross a byte boundary *at the offsets a tensor's packing produces*, because a
+    /// sub-byte `byte_offset` is a byte boundary and 8 is a multiple of 1, 2 and 4 — but
+    /// `at_bit(5, four_bit)` is a 3 + 1 split, and that is the right answer for the offset
+    /// it was asked about rather than a contradiction of the rule.
+    ///
     /// # Examples
     ///
     /// ```
@@ -218,11 +241,73 @@ impl PackedField {
     /// let bool_ = SubByteWidth::new(1).expect("1 is a packed width");
     /// // bool element 11: byte 1, bit 3.
     /// let field = PackedField::at_bit(11, bool_);
-    /// assert_eq!((field.byte, field.shift, field.low_bits), (1, 3, 1));
+    /// assert_eq!((field.byte(), field.shift(), field.low_bits()), (1, 3, 1));
     /// assert_eq!(field.low_mask(), 0b0000_1000);
     /// ```
     pub fn at_bit(bit_offset: u64, width: SubByteWidth) -> Self {
-        let bits = width.bits();
+        Self::split(bit_offset, width.bits())
+    }
+
+    /// Index of the byte this element's low bits live in.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{PackedField, SubByteWidth};
+    ///
+    /// let bools = SubByteWidth::new(1).expect("1 is a packed width");
+    /// assert_eq!(PackedField::at_bit(11, bools).byte(), 1);
+    /// ```
+    pub fn byte(self) -> u64 {
+        self.byte
+    }
+
+    /// Bit position of those low bits within that byte, counting from the least
+    /// significant bit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{PackedField, SubByteWidth};
+    ///
+    /// let bools = SubByteWidth::new(1).expect("1 is a packed width");
+    /// assert_eq!(PackedField::at_bit(11, bools).shift(), 3);
+    /// ```
+    pub fn shift(self) -> u32 {
+        self.shift
+    }
+
+    /// How many of the element's bits live in [`PackedField::byte`]. Always at least 1.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{PackedField, SubByteWidth};
+    ///
+    /// let float6 = SubByteWidth::new(6).expect("6 is a packed width");
+    /// // Element 1 of a 6-bit buffer keeps two bits in byte 0.
+    /// assert_eq!(PackedField::at_bit(6, float6).low_bits(), 2);
+    /// ```
+    pub fn low_bits(self) -> u32 {
+        self.low_bits
+    }
+
+    /// How many live in the byte after it — zero unless the field crosses a byte boundary.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{PackedField, SubByteWidth};
+    ///
+    /// let float6 = SubByteWidth::new(6).expect("6 is a packed width");
+    /// assert_eq!(PackedField::at_bit(6, float6).high_bits(), 4);
+    /// assert_eq!(PackedField::at_bit(18, float6).high_bits(), 0);
+    /// ```
+    pub fn high_bits(self) -> u32 {
+        self.high_bits
+    }
+
+    fn split(bit_offset: u64, bits: u32) -> Self {
         let shift = (bit_offset % 8) as u32;
         // `shift ≤ 7`, so at least one bit always lands in `byte`: `low_bits ≥ 1`.
         let low_bits = bits.min(8 - shift);
@@ -319,18 +404,18 @@ mod tests {
             for e in 0..64u64 {
                 let field = PackedField::at_bit(e * u64::from(bits), width);
                 assert_eq!(
-                    field.byte,
+                    field.byte(),
                     e / u64::from(packing_factor),
                     "{bits}-bit, e={e}"
                 );
                 assert_eq!(
-                    field.shift,
+                    field.shift(),
                     (e % u64::from(packing_factor)) as u32 * bits,
                     "{bits}-bit, e={e}"
                 );
                 // A power-of-two width divides the byte, so no field ever spans one.
-                assert_eq!(field.high_bits, 0, "{bits}-bit, e={e}");
-                assert_eq!(field.low_bits, bits, "{bits}-bit, e={e}");
+                assert_eq!(field.high_bits(), 0, "{bits}-bit, e={e}");
+                assert_eq!(field.low_bits(), bits, "{bits}-bit, e={e}");
             }
         }
     }
@@ -354,10 +439,10 @@ mod tests {
             for &(p, byte_in_group, low_mask, high_mask) in &table {
                 let e = group * 4 + p as u64;
                 let field = PackedField::at_bit(e * 6, width);
-                assert_eq!(field.byte, group * 3 + byte_in_group, "element {e}");
+                assert_eq!(field.byte(), group * 3 + byte_in_group, "element {e}");
                 assert_eq!(field.low_mask(), low_mask, "element {e}");
                 assert_eq!(field.high_mask(), high_mask, "element {e}");
-                assert_eq!(field.low_bits + field.high_bits, 6, "element {e}");
+                assert_eq!(field.low_bits() + field.high_bits(), 6, "element {e}");
             }
         }
     }
@@ -382,6 +467,66 @@ mod tests {
         }
     }
 
+    /// The invariant `SubByteWidth` exists for must survive the wire, not only the
+    /// constructor: a derived `Deserialize` would build the type field-wise and let a width
+    /// of 0 through, which divides by zero in `group`.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialization_refuses_a_width_the_format_does_not_have() {
+        use serde::de::value::{Error, U32Deserializer};
+        use serde::de::IntoDeserializer;
+        use serde::Deserialize;
+
+        // Deserialized straight from a number, which is what the derive would have done —
+        // no serialization format needed to show the check is there.
+        for bits in [0u32, 3, 5, 7, 8, 16, u32::MAX] {
+            let source: U32Deserializer<Error> = bits.into_deserializer();
+            assert!(
+                SubByteWidth::deserialize(source).is_err(),
+                "width {bits} was accepted"
+            );
+        }
+        for bits in [1u32, 2, 4, 6] {
+            let source: U32Deserializer<Error> = bits.into_deserializer();
+            let width =
+                SubByteWidth::deserialize(source).unwrap_or_else(|e| panic!("width {bits}: {e}"));
+            assert_eq!(width.bits(), bits);
+        }
+    }
+
+    /// `at_bit` accepts any offset and splits it honestly. The rule that only a 6-bit
+    /// element crosses a byte holds for the offsets a tensor's packing produces — a
+    /// multiple of the width, since a sub-byte `byte_offset` is a byte boundary — and this
+    /// pins what the function answers outside that set, so the contract is tested rather
+    /// than only asserted in prose.
+    #[test]
+    fn an_unaligned_offset_is_split_rather_than_rejected() {
+        let four = SubByteWidth::new(4).expect("4 is a packed width");
+        let field = PackedField::at_bit(5, four);
+        assert_eq!((field.byte(), field.shift()), (0, 5));
+        assert_eq!((field.low_bits(), field.high_bits()), (3, 1));
+        assert_eq!(
+            (field.low_mask(), field.high_mask()),
+            (0b1110_0000, 0b0000_0001)
+        );
+
+        // At every offset a tensor can produce — a multiple of the width — a power-of-two
+        // width stays inside one byte.
+        for bits in [1u32, 2, 4] {
+            let width = SubByteWidth::new(bits).expect("a packed width");
+            for e in 0..64u64 {
+                for byte_offset in 0..4u64 {
+                    let field = PackedField::at_bit(byte_offset * 8 + e * u64::from(bits), width);
+                    assert_eq!(
+                        field.high_bits(),
+                        0,
+                        "{bits}-bit, e={e}, byte {byte_offset}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_field_covers_exactly_its_own_bits() {
         for bits in [1u32, 2, 4, 6] {
@@ -393,7 +538,7 @@ mod tests {
                     bits,
                     "{bits}-bit, e={e}"
                 );
-                assert!(field.low_bits >= 1, "{bits}-bit, e={e}");
+                assert!(field.low_bits() >= 1, "{bits}-bit, e={e}");
             }
         }
     }
