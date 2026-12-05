@@ -1014,9 +1014,8 @@ impl Remap {
         // The volume moved, `⌈elements × bits / 8⌉`, and **not** `ElementWidth::byte_span`:
         // that is the buffer rule, which rounds up to whole packing groups, and a report of
         // what a run moved is not a report of what its destination had to allocate. The two
-        // differ for the 6-bit pair — one element is 1 byte of volume in a 3-byte group —
-        // which is exactly where a reviewer caught the implementation disagreeing with its
-        // own documentation.
+        // differ for the 6-bit pair — one element is 1 byte of volume inside a 3-byte
+        // group.
         let bits = elements.saturating_mul(self.width.scale());
         RunReport::new(elements, bits.div_ceil(8))
     }
