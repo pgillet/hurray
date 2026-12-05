@@ -209,6 +209,19 @@ fn empty_tensor_produces_an_empty_buffer() {
     assert_eq!(r.destinations(0)[0].byte_size, 0);
     assert_eq!(r.outputs()[0].buffers[0].byte_size(), 0);
     assert_eq!(convert(&r, &[]), Vec::<u8>::new());
+
+    // The same, declared at a non-zero `byte_offset`: the span is empty while the base is
+    // not, so a byte extent must not be a span measured from the base.
+    let offset = descriptor(
+        ElementType::Float32,
+        vec![0, 4],
+        LayoutDescriptor::RowMajor,
+        64,
+        16,
+    );
+    let r = ready(&offset, &Target::layout(LayoutDescriptor::ColMajor));
+    assert_eq!(r.destinations(0)[0].byte_size, 0);
+    assert_eq!(convert(&r, &[0u8; 64]), Vec::<u8>::new());
 }
 
 // ── Aliasing: two descriptions of the same bytes ──────────────────────────────

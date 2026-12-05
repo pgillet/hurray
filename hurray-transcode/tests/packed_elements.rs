@@ -1091,3 +1091,17 @@ fn the_same_span_in_whole_bytes_is_not_refused() {
     );
     assert!(plan(&descriptor, &Target::layout(strided(vec![-1]))).is_ok());
 }
+
+/// An empty packed tensor whose `byte_offset` is not zero: the span is empty while the base
+/// is not, so the byte extent must not be computed as `extent - base`.
+#[test]
+fn an_empty_packed_tensor_at_a_nonzero_offset_has_no_extent() {
+    let dims = [0u64, 4];
+    let descriptor = descriptor(ElementType::Int4, &dims, LayoutDescriptor::RowMajor, 8, 4);
+    let plan = ready(&descriptor, LayoutDescriptor::ColMajor);
+    assert_eq!(plan.destinations(0)[0].byte_size, 0);
+    let report = plan
+        .run(&[&[&[0u8; 8][..]]], &mut [&mut [&mut [][..]]])
+        .expect("the run");
+    assert_eq!(report.elements_written(), 0);
+}

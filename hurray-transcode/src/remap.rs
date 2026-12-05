@@ -371,6 +371,13 @@ impl Geometry {
     /// rounds the *span* up to whole packing groups, and those groups are relative to the
     /// tensor's `byte_offset` rather than to the buffer's start.
     pub(crate) fn byte_extent(&self) -> u64 {
+        // An empty tensor addresses nothing and needs no buffer. Its `extent` is 0 while
+        // its base — a declared `byte_offset` — need not be, so there is no span to
+        // convert and the subtraction below would not be meaningful for it. Every
+        // non-empty tensor has `extent ≥ base + one element`.
+        if self.extent == 0 {
+            return 0;
+        }
         let base = self.base as u64;
         self.width.byte_offset(base) + self.width.byte_span(self.extent - base)
     }
@@ -1006,7 +1013,8 @@ impl Remap {
         }
         RunReport::new(
             elements,
-            self.width.byte_span(elements * self.width.scale()),
+            self.width
+                .byte_span(elements.saturating_mul(self.width.scale())),
         )
     }
 
