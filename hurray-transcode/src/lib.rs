@@ -36,14 +36,23 @@
 //!
 //! ## What this version converts
 //!
-//! Between any two **dense** layouts, for whole-byte element types: row-major,
-//! column-major and strided, whose addressing is affine; tiled and Morton, whose
-//! addressing is separable but not linear; and Hilbert, which is neither. The two
+//! Between any two **dense** layouts: row-major, column-major and strided, whose
+//! addressing is affine; tiled and Morton, whose addressing is separable but not linear;
+//! and Hilbert, which is neither. The two
 //! degenerate strides `docs/spec/layouts/strided.md` mandates support for are included —
 //! a **negative** stride (a reversed axis) and a **zero** stride (a broadcast).
 //! Materialising a broadcast is a plain conversion; collapsing a repeated axis back into
 //! one is admissible only if the data repeats, so it is reached through a survey that can
 //! refuse.
+//!
+//! Every element type moves, **packed types included** — `bool`, `int2`/`uint2`,
+//! `int4`/`uint4`/`float4_e2m1`, the two 6-bit floats, and extension types declaring a
+//! packed width. A packed element is a bit field rather than a byte range, so the engine
+//! addresses **bits** instead of bytes and moves one element at a time; the encoding is
+//! carried through exactly, and the unused tail bits of the last packing group are cleared
+//! as `element-types.md` requires. A conversion that *produces* a packed destination is a
+//! single work item, because two elements can share a byte and the invariant behind
+//! parallel execution is that no two items write one byte.
 //!
 //! The padded layouts bring one property the affine family does not have: a tiled buffer
 //! holds whole tiles and a Morton buffer a whole power-of-two cube, so a destination is
@@ -111,10 +120,12 @@
 mod aligned;
 mod dest;
 mod error;
+mod packed;
 #[cfg(feature = "rayon")]
 mod parallel;
 mod plan;
 mod remap;
+mod width;
 
 pub use aligned::AlignedDestination;
 pub use error::{Error, Result};

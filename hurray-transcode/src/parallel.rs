@@ -23,10 +23,15 @@
 //!    strides — including `[1, 1]`, which has no zero stride and still aliases. A broadcast
 //!    axis is clamped out of the cover before the check, so the one aliasing target this
 //!    crate supports is the one whose repeats are never written twice.
-//! 3. **Distinct elements occupy disjoint byte ranges.** Addressing is affine in whole
-//!    elements and every element is exactly `elem_bytes` long, so two distinct element
-//!    offsets are at least `elem_bytes` apart. `element_bytes` refuses sub-byte types,
-//!    which is what keeps this step true.
+//! 3. **Distinct elements occupy disjoint byte ranges.** Every element is exactly as long
+//!    as the plan's address unit is scaled by, so two distinct element addresses are at
+//!    least one element apart. For a **whole-byte** element type that unit is a byte and
+//!    the ranges are disjoint. For a **packed** type it is a bit: two elements can share a
+//!    byte, and writing one is a read-modify-write of it, so this step is false — which is
+//!    why `Remap::new` gives a packed destination exactly **one** work item. The fan-out
+//!    below then has nothing to overlap, and the step holds vacuously rather than by
+//!    assumption. Layout-aware packed partitioning, where a worker owns every destination
+//!    byte it may touch, is [#296](https://github.com/pgillet/hurray/issues/296).
 //! 4. **Every byte written is inside the destination.** `Geometry` proves at plan time
 //!    that every address lies in `[0, extent)` with `extent ≤ isize::MAX`, and a run
 //!    refuses a destination shorter than `extent` before writing anything.
@@ -52,8 +57,10 @@ pub(crate) struct SharedDestination {
 // documentation. Sending it to another thread is therefore no more than sending a disjoint
 // `&mut [u8]` would be.
 unsafe impl Send for SharedDestination {}
-// SAFETY: as above — a shared reference to this handle grants no read path and no write
-// path other than `write_at`, whose disjointness argument is the one recorded on `Send`.
+// SAFETY: as above — a shared reference to this handle grants no access path other than
+// `write_at` and `patch_at`, whose disjointness argument is the one recorded on `Send`.
+// `patch_at` reads the byte it writes, which is sound for the same reason: the byte belongs
+// to one work item, and a packed destination has only one item at all.
 unsafe impl Sync for SharedDestination {}
 
 impl SharedDestination {
@@ -89,6 +96,27 @@ impl DestinationBytes for SharedDestination {
         // `copy_nonoverlapping` requires.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len());
+        }
+    }
+
+    #[inline]
+    fn patch_at(&mut self, offset: usize, mask: u8, bits: u8) {
+        // A hard check for the same reason as in `write_at`, and once per element rather
+        // than per byte: a packed write is the one path that reads the destination, so a
+        // bad address here would be an out-of-bounds *read* as well as a write.
+        assert!(
+            offset < self.len,
+            "destination overrun: byte {offset} of a {} byte destination",
+            self.len
+        );
+        // SAFETY: `offset < self.len`, asserted immediately above, so the byte lies inside
+        // the allocation `self.ptr` came from. A packed destination is a single work item
+        // (step 3 in this module's documentation), so no other thread reads or writes that
+        // byte concurrently and the read-modify-write cannot be torn.
+        unsafe {
+            let at = self.ptr.add(offset);
+            let patched = (std::ptr::read(at) & !mask) | (bits & mask);
+            std::ptr::write(at, patched);
         }
     }
 }

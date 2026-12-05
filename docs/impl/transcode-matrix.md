@@ -19,8 +19,8 @@ what works today should not have to infer it from an ADR's audit. Hence this tab
 > This page covers one crate's conversion surface, which is neither.
 
 **Status as of this writing:** `hurray-transcode` converts between any two **dense**
-layouts for whole-byte element types — row-major, column-major and strided (reversed axes
-and broadcasts included), tiled, Morton and Hilbert. Four dense variants are `deferred` on
+layouts — row-major, column-major and strided (reversed axes and broadcasts included),
+tiled, Morton and Hilbert — for every element type, packed sub-byte types included. Four dense variants are `deferred` on
 a specification question rather than on implementation work, each with its issue below.
 Every other implementable row reads `deferred`. The rows that read `refused` are decided
 and permanent, and the reason is recorded with each.
@@ -66,7 +66,7 @@ it yet.
 
 | Conversion | Status | Since | Governed by |
 |---|---|---|---|
-| row-major ↔ column-major ↔ strided, any direction, whole-byte element types | `supported` | 0.3.0 | § 14, `memory-layout.md`, `strided.md` |
+| row-major ↔ column-major ↔ strided, any direction | `supported` | 0.3.0 | § 14, `memory-layout.md`, `strided.md` |
 | tiled at either end, dense tile grid and dense intra-tile order (`outer_layout` and `inner_layout` in {`0x01`, `0x02`}) | `supported` | 0.3.0 | § 14, `tiled.md` |
 | tiled with a recursive inner tiling (`inner_layout = 0x04`) whose tile shape **divides** its parent's | `supported` | 0.3.0 | § 14, `tiled.md § Recursive Tiling` |
 | tiled with a strided tile grid (`outer_layout = 0x03`) or strided intra-tile strides (`inner_layout = 0x03`) | `deferred` | — | [#289](https://github.com/pgillet/hurray/issues/289) — `tiled.md § Boundary Padding`'s `total_tiles × tile_elements` does not describe a tile grid placed by arbitrary strides: the tiles may be spaced apart, reversed or overlapping, and the section states no size for any of those. Refused as `UnsupportedConversion` until the specification states one; the addressing itself is unambiguous, so admitting it later is additive. |
@@ -78,16 +78,16 @@ it yet.
 | negative stride → positive stride (axis reversal normalised), and the reverse | `supported` | 0.3.0 | § 14b |
 | zero stride materialised (broadcast expanded) | `supported` | 0.3.0 | § 14b |
 | repeated axis collapsed back to a zero stride | `survey-gated` | 0.3.0 | § 14b — the survey refuses data that does not repeat along the collapsed axis. |
-| a layout conversion of a sub-byte-typed tensor (`int4`, `bool`, the `float6` pair) | `deferred` | — | § 14 — moving one element is a bit-field edit, not a copy; it belongs with the packing row below. |
+| a layout conversion of a sub-byte-typed tensor (`bool`, `int2`/`uint2`, `int4`/`uint4`/`float4_e2m1`, the `float6` pair) | `supported` | 0.3.0 | § 14, `memory-layout.md § Sub-Byte Types`, `element-types.md § 6-bit packing`. An element is a bit field, so the engine addresses bits rather than bytes and moves one element at a time. The encoding is carried through unchanged — no canonicalisation of a negative zero or a subnormal — and the unused tail bits of the final packing group are cleared, which `element-types.md` requires. Such a conversion is partitioned as a **single work item**: two elements can share a byte, and the invariant behind parallel execution is that no two items write one byte ([#301](https://github.com/pgillet/hurray/issues/301), [#296](https://github.com/pgillet/hurray/issues/296)). Run batching for packed moves is [#298](https://github.com/pgillet/hurray/issues/298). |
 | a layout conversion of a rank-0 (scalar) tensor | `supported` | 0.3.0 | `data-model.md § Scalar Tensors` — one element, and only the affine layouts are valid for it. |
-| a layout conversion of an extension-typed (private) tensor | `deferred` | — | § 14g — movement and repacking are permitted; only casting is refused. |
+| a layout conversion of an extension-typed (private) tensor, packed or whole-byte | `supported` | 0.3.0 | § 14g — movement and repacking are permitted; only casting is refused. The width and packing come from the type's own descriptor (`metadata.md § Extension Type Section`), which restricts a packed private type to 1, 2 or 4 bits. |
 | a **target** whose strides map two indices to one element (`[1, 1]` over shape `[2, 2]`) | `refused` | — | `Error::AliasingTarget`. Two logical indices would share one stored element, so the destination can represent faithfully only those tensors whose values already agree there — and a plan sees descriptors, never values, so the refusal is unconditional: the conversion would lose a value serially, and two work items could write one byte in parallel (§ 1, § 6). `strided.md` § Aliasing permits such a *descriptor* and places no obligation on a writer to materialise arbitrary values into one, which is the refusal this is. A zero stride is the one exception — that is the broadcast collapse above, where the axis is excluded from the output cover and the survey establishes that the discarded indices carried the same value. |
 | a target whose strides are injective but not *provably* so, with **three or more movable axes** (`[2, 3, 4]` over shape `[2, 2, 2]`) | `deferred` | — | `Error::TargetNotProvablyDistinct`. With at most two axes of extent above 1 there is no gap left: that case is decided exactly by a `gcd`, so an interleaved two-axis target such as `[2, 3]` over shape `[3, 2]` is **supported**, and `[2, 3]` over shape `[4, 3]` is refused as aliasing rather than deferred. Beyond two movable axes the planning check is a sufficient condition — strides strictly nested by magnitude — which admits every dense layout, every permutation of one, and every padded variant; deciding injectivity there is the bounded subset-sum problem, and recognising more interleavings is a later pass, not a correctness gap. `deferred` here is not a scheduled promise: such a target is **unreachable through negotiation** — a layout preference is one tag byte, so no peer can request a stride vector — and no consumer has asked for one, so this waits for a caller rather than for a release. |
 | dense → sparse (COO, CSR, CSC, CSF) | `deferred`, survey-gated | — | § 4, § 7(c) |
 | sparse → dense | `deferred` | — | § 14 |
 | sparse → sparse | `deferred` | — | § 14 |
 | block-paged → dense (pages gathered) | `deferred` | — | § 14, § 6 |
-| sub-byte repacking (`int4`, `bool` packing order) | `deferred` | — | § 14, `memory-layout.md` |
+| layout conversion of packed elements, preserving the format-defined LSB-first encoding | `supported` | 0.3.0 | § 14, `memory-layout.md § Sub-Byte Types`. Elements are repositioned within the packed destination; packing order is not independently configurable — the format defines one order and carries no field that could select another, so "repacking" only ever arises from a layout change. |
 | rank change (reshape) | `refused` | — | Rank is logical: a reshape is a descriptor change, and materialising nothing is not this crate's job ([#113](https://github.com/pgillet/hurray/issues/113), corollary 1). |
 
 Dense → sparse is survey-gated for sizing rather than admissibility: the number of stored

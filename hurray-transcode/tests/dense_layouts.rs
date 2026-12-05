@@ -209,6 +209,19 @@ fn empty_tensor_produces_an_empty_buffer() {
     assert_eq!(r.destinations(0)[0].byte_size, 0);
     assert_eq!(r.outputs()[0].buffers[0].byte_size(), 0);
     assert_eq!(convert(&r, &[]), Vec::<u8>::new());
+
+    // The same, declared at a non-zero `byte_offset`: the span is empty while the base is
+    // not, so a byte extent must not be a span measured from the base.
+    let offset = descriptor(
+        ElementType::Float32,
+        vec![0, 4],
+        LayoutDescriptor::RowMajor,
+        64,
+        16,
+    );
+    let r = ready(&offset, &Target::layout(LayoutDescriptor::ColMajor));
+    assert_eq!(r.destinations(0)[0].byte_size, 0);
+    assert_eq!(convert(&r, &[0u8; 64]), Vec::<u8>::new());
 }
 
 // ── Aliasing: two descriptions of the same bytes ──────────────────────────────
@@ -530,19 +543,28 @@ fn a_dynamic_dimension_is_refused_at_plan_time() {
 }
 
 #[test]
-fn sub_byte_element_types_are_refused_by_name() {
-    for ty in [
-        ElementType::Int4,
-        ElementType::Bool,
-        ElementType::Float6E2M3,
+fn a_packed_element_type_plans_a_conversion() {
+    // Sub-byte types were refused until the packing pass; they are now moved as bit
+    // fields, and the published size is the type's own buffer rule — 12 int4 elements in
+    // 6 bytes, 12 bool in 2, 12 six-bit in three groups of 3 bytes.
+    for (ty, bytes) in [
+        (ElementType::Int4, 6u64),
+        (ElementType::Bool, 2),
+        (ElementType::Uint2, 3),
+        (ElementType::Float4E2M1, 6),
+        (ElementType::Float6E2M3, 9),
     ] {
         let source = descriptor(ty, vec![3, 4], LayoutDescriptor::RowMajor, 16, 0);
-        let err = plan(&source, &Target::layout(LayoutDescriptor::ColMajor)).unwrap_err();
-        match err {
-            Error::UnsupportedConversion { reason, .. } => {
-                assert!(reason.contains("sub-byte"), "{reason}");
+        let plan = plan(&source, &Target::layout(LayoutDescriptor::ColMajor))
+            .unwrap_or_else(|e| panic!("{ty:?}: {e}"));
+        match plan {
+            Planned::Ready(ready) => {
+                assert_eq!(ready.destinations(0)[0].byte_size, bytes, "{ty:?}");
+                // One work item, whatever the size: a packed destination's elements share
+                // bytes, so the partition is what keeps two writers off one byte.
+                assert_eq!(ready.work_item_count(), 1, "{ty:?}");
             }
-            other => panic!("expected an unsupported-conversion refusal, got {other}"),
+            Planned::NeedsSurvey(_) => panic!("{ty:?}: a layout change needs no survey"),
         }
     }
 }

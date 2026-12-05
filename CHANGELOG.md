@@ -15,6 +15,41 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: layout conversion of packed (sub-byte) tensors**
+  ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 14). Every element type
+  now moves, not only the whole-byte ones: `bool`, `int2`/`uint2`,
+  `int4`/`uint4`/`float4_e2m1`, `float6_e2m3`/`float6_e3m2`, and extension types declaring
+  a packed width. A 4-bit quantized weight matrix can be retiled for a kernel, and a
+  boolean mask transposed for a consumer, through the same `plan` / `run` split as any
+  other layout conversion.
+
+  The engine did not grow a second path for it. A packed element is a bit field rather
+  than a byte range, so the same addressing is scaled by the element's **bit** width
+  instead of its byte width and every address it forms is a bit offset; only the leaf
+  changes, from a byte copy to a bit-field move. Where an element's bits live is
+  `hurray-core`'s to say, and it now says it once: `PackedField::at_bit` and
+  `SubByteWidth` are new public items there, covering both of the specification's
+  statements — the byte-and-bit pair for 1, 2 and 4 bits, and the four-elements-in-three-
+  bytes group for the 6-bit pair, which the LSB-first bit stream reproduces exactly.
+
+  Three consequences are worth knowing before using it. A conversion that **produces** a
+  packed destination is a single work item, because two elements can share a byte and the
+  invariant behind parallel execution is that no two items write one byte — `run_parallel`
+  still runs, with one item ([#296](https://github.com/pgillet/hurray/issues/296) is where
+  a byte-owning partition becomes possible, and
+  [#298](https://github.com/pgillet/hurray/issues/298) is run batching). The unused tail
+  bits of a destination's final packing group are **cleared**, as `element-types.md`
+  requires, while padding elements of a tiled or Morton buffer and the few slack bits below
+  a reversed tensor's first element are left exactly as allocated. And a packed plan's
+  address span is bounded in bits, so a tensor beyond `2^63` bits is refused by name
+  rather than narrowed.
+
+  Encodings are moved, never interpreted: a `float4_e2m1` negative zero and a 6-bit
+  subnormal arrive bit-identical and uncanonicalised. The tests establish that against an
+  independent oracle built from the specification's own placement statements, in each
+  direction, rather than by round-tripping — two mutually wrong implementations round-trip
+  perfectly.
+
 - **`hurray-transcode`: a new crate for representation conversion**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044). The format specifies
   conversions — `interchange.md`'s layout negotiation and on-the-fly transcoding — that no
