@@ -18,7 +18,9 @@ the descriptor permits to differ between two descriptions of one logical tensor 
 element type, quantization scheme, alignment, placement. Which of those work today is the
 [conversion matrix](../impl/transcode-matrix.md); this page covers the affine layout
 family — row-major, column-major and strided. The layouts with no stride vector have their
-own page: [Tiled, Morton and Hilbert Layouts](tiled-and-space-filling-layouts.md).
+own page: [Tiled, Morton and Hilbert Layouts](tiled-and-space-filling-layouts.md), and
+tensors whose elements are smaller than a byte have
+[Packed Tensors](packed-sub-byte-tensors.md).
 
 ## Plan first, then move bytes
 
@@ -277,7 +279,7 @@ today:
 |---|---|
 | A sparse, block-paged or composite layout | Unsupported: in the crate's scope, not implemented yet |
 | A tiled layout with strided outer or inner strides, a recursive tiling whose tiles do not divide, or a Morton layout with unequal `morton_bits` | Unsupported: the specification does not determine the buffer size — see [Tiled, Morton and Hilbert Layouts](tiled-and-space-filling-layouts.md) |
-| A sub-byte element type (`int4`, `bool`, `float6_*`) | Unsupported: moving one element is a bit-field edit, which is the packing conversion |
+| A sub-byte element type (`int4`, `bool`, `float6_*`) | Supported — an element is a bit field, so see [Packed Tensors](packed-sub-byte-tensors.md) |
 | A quantized source | Unsupported: the scheme's metadata buffers belong to the quantization conversions |
 | A target whose strides map two logical indices to one element, such as `[1, 1]` over shape `[2, 2]` | Refused as `AliasingTarget`: writing the tensor through it would lose a value (see below) |
 | A target that is injective but not *provably* so, such as `[2, 3, 4]` over shape `[2, 2, 2]` | Refused as `TargetNotProvablyDistinct`: a limitation of the test, not a property of the layout (see below) |
