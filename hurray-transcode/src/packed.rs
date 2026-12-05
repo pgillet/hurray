@@ -20,12 +20,12 @@ use crate::dest::DestinationBytes;
 #[inline]
 pub(crate) fn read(src: &[u8], bit: u64, width: SubByteWidth) -> u8 {
     let field = PackedField::at_bit(bit, width);
-    let byte = field.byte as usize;
-    let low = (src[byte] & field.low_mask()) >> field.shift;
-    if field.high_bits == 0 {
+    let byte = field.byte() as usize;
+    let low = (src[byte] & field.low_mask()) >> field.shift();
+    if field.high_bits() == 0 {
         return low;
     }
-    low | ((src[byte + 1] & field.high_mask()) << field.low_bits)
+    low | ((src[byte + 1] & field.high_mask()) << field.low_bits())
 }
 
 /// Writes the low `width` bits of `value` into the element whose field begins `bit` bits
@@ -33,17 +33,17 @@ pub(crate) fn read(src: &[u8], bit: u64, width: SubByteWidth) -> u8 {
 #[inline]
 pub(crate) fn write<D: DestinationBytes>(dst: &mut D, bit: u64, width: SubByteWidth, value: u8) {
     let field = PackedField::at_bit(bit, width);
-    let byte = field.byte as usize;
+    let byte = field.byte() as usize;
     dst.patch_at(
         byte,
         field.low_mask(),
-        (value << field.shift) & field.low_mask(),
+        (value << field.shift()) & field.low_mask(),
     );
-    if field.high_bits != 0 {
+    if field.high_bits() != 0 {
         dst.patch_at(
             byte + 1,
             field.high_mask(),
-            (value >> field.low_bits) & field.high_mask(),
+            (value >> field.low_bits()) & field.high_mask(),
         );
     }
 }

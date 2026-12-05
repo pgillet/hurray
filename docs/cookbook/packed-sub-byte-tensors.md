@@ -24,19 +24,19 @@ let int4 = SubByteWidth::of(ElementType::Int4).expect("int4 is packed");
 
 // Element 0 is the low nibble of byte 0, element 1 the high nibble.
 let field = PackedField::at_bit(0, int4);
-assert_eq!((field.byte, field.shift, field.low_mask()), (0, 0, 0x0F));
+assert_eq!((field.byte(), field.shift(), field.low_mask()), (0, 0, 0x0F));
 let field = PackedField::at_bit(4, int4);
-assert_eq!((field.byte, field.shift, field.low_mask()), (0, 4, 0xF0));
+assert_eq!((field.byte(), field.shift(), field.low_mask()), (0, 4, 0xF0));
 
 // bool packs eight to a byte; element 11 is bit 3 of byte 1.
 let bools = SubByteWidth::of(ElementType::Bool).expect("bool is packed");
 let field = PackedField::at_bit(11, bools);
-assert_eq!((field.byte, field.shift), (1, 3));
+assert_eq!((field.byte(), field.shift()), (1, 3));
 
 // A 6-bit element can straddle two bytes: element 1 is B0[7:6] plus B1[3:0].
 let float6 = SubByteWidth::of(ElementType::Float6E2M3).expect("float6 is packed");
 let field = PackedField::at_bit(6, float6);
-assert_eq!((field.low_bits, field.high_bits), (2, 4));
+assert_eq!((field.low_bits(), field.high_bits()), (2, 4));
 assert_eq!((field.low_mask(), field.high_mask()), (0xC0, 0x0F));
 ```
 
@@ -81,7 +81,7 @@ assert_eq!(bytes, 6);
 let mut data = vec![0u8; bytes as usize];
 for e in 0..12u64 {
     let field = PackedField::at_bit(e * 4, width);
-    data[field.byte as usize] |= (e as u8) << field.shift;
+    data[field.byte() as usize] |= (e as u8) << field.shift();
 }
 
 let handle = BufferHandle::new(
@@ -104,7 +104,7 @@ assert_eq!(report.elements_written(), 12);
 // Column-major: the source's first column, 0, 4, 8, comes first.
 let read = |e: u64| {
     let f = PackedField::at_bit(e * 4, width);
-    (out.as_slice()[f.byte as usize] & f.low_mask()) >> f.shift
+    (out.as_slice()[f.byte() as usize] & f.low_mask()) >> f.shift()
 };
 assert_eq!((read(0), read(1), read(2)), (0, 4, 8));
 # Ok::<(), hurray_transcode::Error>(())
@@ -163,6 +163,14 @@ assert_eq!(out.as_slice(), &[0x45, 0x23, 0x01]);
 # Ok(())
 # }
 ```
+
+One consequence worth knowing for the 6-bit pair: the group grid is anchored at the
+tensor's `byte_offset`, because `element-types.md` puts element `4k` at a group's origin
+counted from there. A **reversed** 6-bit tensor therefore needs a base of its own (the
+reach below element 0, rounded up to a byte) plus whole groups above it, which can exceed
+the contiguous `buffer_size_bytes` — two elements reversed need 4 bytes where two
+contiguous need 3. The plan publishes it either way, so allocate what it asks for rather
+than computing a size yourself.
 
 **Padding elements** — the boundary tiles of a tiled buffer, the unused cells of a Morton
 cube — are left exactly as the caller allocated them, as they are for whole-byte types.
@@ -234,7 +242,7 @@ let buffer = [0b11_10_01_00u8, 0b00_00_00_11];
 
 let value = |e: u64| {
     let f = PackedField::at_bit(e * 2, width);
-    (buffer[f.byte as usize] & f.low_mask()) >> f.shift
+    (buffer[f.byte() as usize] & f.low_mask()) >> f.shift()
 };
 assert_eq!((value(0), value(1), value(2), value(3)), (0, 1, 2, 3));
 assert_eq!(value(4), 3); // first element of the next byte
