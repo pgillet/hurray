@@ -18,6 +18,7 @@ pub mod descriptor;
 pub mod element_type;
 pub mod error;
 pub mod layout;
+pub mod packing;
 pub mod quantization;
 pub mod shape;
 
@@ -38,6 +39,7 @@ pub use layout::{
     BlockTableIndexType, CombineOp, CompositeLayout, CompositionRule, CsfLayout, Distinctness,
     ElementAddress, KvRole, LayoutDescriptor,
 };
+pub use packing::{PackedField, SubByteWidth};
 pub use quantization::{
     validate_axis, validate_buffer_placement, Mxfp, Nf4, PerBlockAffine, PerChannelAffine,
     PerTensorAffine, QuantizationDescriptor, QuantizationSchemeTag, MXFP_CANONICAL_BLOCK_SIZE,
