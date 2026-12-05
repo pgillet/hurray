@@ -1193,9 +1193,10 @@ fn negative_strides_and_six_bit_groups() {
             let count: u64 = dims.iter().product();
             let source_bytes = buffer_size_bytes(elem, count);
             let source = every_encoding(bits, count, source_bytes);
-            let descriptor = descriptor(elem, dims, LayoutDescriptor::RowMajor, source_bytes, 0);
+            let source_descriptor =
+                descriptor(elem, dims, LayoutDescriptor::RowMajor, source_bytes, 0);
             let target = strided(strides.clone());
-            let plan = ready(&descriptor, target.clone());
+            let plan = ready(&source_descriptor, target.clone());
             let destination = plan.destinations(0)[0];
             let out_byte_offset = plan.outputs()[0].byte_offset;
             assert_eq!(
@@ -1257,6 +1258,55 @@ fn negative_strides_and_six_bit_groups() {
                 assert!(
                     out[(bit / 8) as usize] & (1 << (bit % 8)) == 0,
                     "{elem:?} {dims:?} strides {strides:?}: tail bit {bit} is set"
+                );
+            }
+
+            // And back: the descriptor this plan *published* — its own `byte_offset`, its
+            // own buffer size, which for a reversed 6-bit tensor exceeds the contiguous
+            // formula — must be accepted by the source validation path and convert to a
+            // contiguous destination holding what we started with. A published size the
+            // planner would then refuse as a source would be a closed loop that does not
+            // close.
+            let produced = descriptor(
+                elem,
+                dims,
+                target.clone(),
+                destination.byte_size,
+                out_byte_offset,
+            );
+            let back = ready(&produced, LayoutDescriptor::RowMajor);
+            let (back_out, back_initial) = run_into_dirty(&back, &out);
+            let back_expected = oracle(
+                &out,
+                dims,
+                &target,
+                out_byte_offset,
+                &LayoutDescriptor::RowMajor,
+                back.outputs()[0].byte_offset,
+                bits,
+                &back_initial,
+            );
+            assert_eq!(
+                back_out, back_expected,
+                "{elem:?} {dims:?} strides {strides:?} reversed back"
+            );
+            // The contiguous destination is the contiguous size again, and every element
+            // came home.
+            assert_eq!(
+                back.destinations(0)[0].byte_size,
+                buffer_size_bytes(elem, count),
+                "{elem:?} {dims:?} strides {strides:?}: back to the contiguous size"
+            );
+            for (e, index) in indices(dims).iter().enumerate() {
+                assert_eq!(
+                    spec_read(&back_out, back.outputs()[0].byte_offset, e as i64, bits),
+                    spec_read(
+                        &source,
+                        0,
+                        offset_of(&LayoutDescriptor::RowMajor, dims, index),
+                        bits
+                    ),
+                    "{elem:?} {dims:?} strides {strides:?}: element {index:?} did not come home"
                 );
             }
         }

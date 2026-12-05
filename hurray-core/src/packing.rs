@@ -494,6 +494,35 @@ mod tests {
         }
     }
 
+    /// `Serialize` derives and `Deserialize` is written by hand, so the two halves are held
+    /// against each other through a real format: the wire form is the inner integer, and
+    /// what one writes the other reads back.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_width_round_trips_through_a_serialization_format() {
+        for bits in [1u32, 2, 4, 6] {
+            let width = SubByteWidth::new(bits).expect("a packed width");
+            let json = serde_json::to_string(&width).expect("serializable");
+            assert_eq!(
+                json,
+                bits.to_string(),
+                "the wire form is the integer itself"
+            );
+            assert_eq!(
+                serde_json::from_str::<SubByteWidth>(&json).expect("round trip"),
+                width
+            );
+        }
+        // And the validation holds through that format too, not only through a bare
+        // number: a width the format does not have is refused on the way in.
+        for json in ["0", "3", "5", "7", "8", "4294967295"] {
+            assert!(
+                serde_json::from_str::<SubByteWidth>(json).is_err(),
+                "{json} was accepted"
+            );
+        }
+    }
+
     /// `at_bit` accepts any offset and splits it honestly. The rule that only a 6-bit
     /// element crosses a byte holds for the offsets a tensor's packing produces — a
     /// multiple of the width, since a sub-byte `byte_offset` is a byte boundary — and this
