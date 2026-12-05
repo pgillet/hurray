@@ -15,11 +15,30 @@
 pub(crate) trait DestinationBytes {
     /// Copies `bytes` into the destination starting at `offset`.
     fn write_at(&mut self, offset: usize, bytes: &[u8]);
+
+    /// Replaces the `mask` bits of the byte at `offset` with those of `bits`, leaving every
+    /// other bit of that byte as it was.
+    ///
+    /// A packed element is a bit field, so writing one is a read-modify-write of the byte
+    /// it shares with its neighbours. That is why the read belongs *here*, in the
+    /// destination, rather than in the engine: each implementation reads and writes
+    /// through its own access path, and the parallel one must do so through its pointer.
+    ///
+    /// Two work items read-modify-writing one byte would race whatever the bits each
+    /// touches, so a plan that produces a packed destination has exactly **one** work item
+    /// (see [`crate::remap::Remap::new`]). That is the invariant this method rests on, and
+    /// it is established in the partition rather than assumed here.
+    fn patch_at(&mut self, offset: usize, mask: u8, bits: u8);
 }
 
 impl DestinationBytes for &mut [u8] {
     #[inline]
     fn write_at(&mut self, offset: usize, bytes: &[u8]) {
         self[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    #[inline]
+    fn patch_at(&mut self, offset: usize, mask: u8, bits: u8) {
+        self[offset] = (self[offset] & !mask) | (bits & mask);
     }
 }

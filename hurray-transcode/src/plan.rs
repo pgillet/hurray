@@ -14,7 +14,8 @@ use hurray_core::{BufferHandle, DeviceTag, LayoutDescriptor, SyncMode};
 
 use hurray_core::layout::addressing::HilbertCoder;
 
-use crate::remap::{destination_geometry, element_bytes, source_geometry, Addressing, Remap};
+use crate::remap::{destination_geometry, source_geometry, Addressing, Remap};
+use crate::width::ElementWidth;
 use crate::{Error, Result};
 
 /// The buffers of one input tensor, in its descriptor's buffer-table order.
@@ -164,6 +165,10 @@ impl RunReport {
     }
 
     /// Bytes written.
+    ///
+    /// For a **packed** element type this is the volume the moved elements amount to —
+    /// `⌈elements × bits / 8⌉` — and not a count of distinct bytes touched: eight `bool`
+    /// elements share one byte, which is one byte of volume and eight bit-field writes.
     ///
     /// # Examples
     ///
@@ -459,11 +464,13 @@ impl ReadyPlan {
 /// [`Error::UnresolvedShape`] for a dynamic dimension, [`Error::NonHostBuffer`] for device
 /// memory, [`Error::SourceBufferTooSmall`] for a descriptor whose buffer cannot hold the
 /// tensor it describes — padding included, for a tiled or Morton layout — and
-/// [`Error::UnsupportedConversion`] for a pair this version does not implement: a sub-byte
-/// element type, a quantized source, a sparse, block-paged or composite layout, or one of
-/// the four dense variants whose buffer size the specification does not determine (a
-/// strided tile grid, strided intra-tile strides, a recursive tiling whose tile shape does
-/// not divide its parent's, and unequal `morton_bits`).
+/// [`Error::UnsupportedConversion`] for a pair this version does not implement: a
+/// quantized source, a sparse, block-paged or composite layout, or one of the four dense
+/// variants whose buffer size the specification does not determine (a strided tile grid,
+/// strided intra-tile strides, a recursive tiling whose tile shape does not divide its
+/// parent's, and unequal `morton_bits`); and [`Error::BeyondHostLimit`] for a layout whose
+/// span this host cannot address — eight times sooner for a packed element type, whose
+/// addresses are bits.
 ///
 /// # Examples
 ///
@@ -517,14 +524,17 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         });
     }
 
-    let elem_bytes = element_bytes(source.element_type, source.extension_type.as_ref())?;
+    // One element's width, and with it the unit every address in this plan is in: bytes
+    // for a whole-byte element type, bits for a packed one. A layout conversion does not
+    // change the element type, so one width governs both sides.
+    let width = ElementWidth::from_type(source.element_type, source.extension_type.as_ref())?;
 
     // Both layouts must be valid for this shape before their strides mean anything.
     source.layout.validate_against_shape(shape)?;
     target.layout.validate_against_shape(shape)?;
 
-    let source_side = layout_plan(&source.layout, source, target, elem_bytes)?;
-    let target_side = layout_plan(&target.layout, source, target, elem_bytes)?;
+    let source_side = layout_plan(&source.layout, source, target, width)?;
+    let target_side = layout_plan(&target.layout, source, target, width)?;
 
     // Two descriptions imply the same bytes exactly when they address every index
     // identically. The comparison belongs here because this crate owns the arithmetic
@@ -540,14 +550,14 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         shape.dims(),
         source_side.addressing,
         source.byte_offset,
-        elem_bytes,
+        width,
         source_side.buffer_elements,
     )?;
-    if src_geometry.extent() > handle.byte_size() {
+    if src_geometry.byte_extent() > handle.byte_size() {
         return Err(Error::SourceBufferTooSmall {
             tensor: 0,
             buffer: 0,
-            needed: src_geometry.extent(),
+            needed: src_geometry.byte_extent(),
             declared: handle.byte_size(),
         });
     }
@@ -565,10 +575,10 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
             shape.dims(),
             target_side.addressing.clone(),
             source.byte_offset,
-            elem_bytes,
+            width,
             target_side.buffer_elements,
         )?;
-        if as_target.extent() <= handle.byte_size() {
+        if as_target.byte_extent() <= handle.byte_size() {
             let output = output_descriptor(source, target, handle, source.byte_offset)?;
             return Ok(Planned::Ready(ReadyPlan {
                 inputs: vec![source.clone()],
@@ -589,10 +599,10 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     let dst_geometry = destination_geometry(
         shape.dims(),
         target_side.addressing,
-        elem_bytes,
+        width,
         target_side.buffer_elements,
     )?;
-    let dst_byte_size = dst_geometry.extent();
+    let dst_byte_size = dst_geometry.byte_extent();
     let dst_byte_offset = dst_geometry.byte_offset();
     // The alignment is carried from the source: this version converts the layout and
     // nothing else, and re-placing a buffer at a different alignment is its own
@@ -612,7 +622,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         shape,
         source_side.strides,
         target_side.strides,
-        elem_bytes,
+        width,
         src_geometry,
         dst_geometry,
     )?;
@@ -669,7 +679,7 @@ fn layout_plan(
     layout: &LayoutDescriptor,
     source: &TensorDescriptor,
     target: &Target,
-    elem_bytes: u64,
+    width: ElementWidth,
 ) -> Result<LayoutSide> {
     let shape = &source.shape;
     let refuse = |reason: &'static str| Error::UnsupportedConversion {
@@ -684,7 +694,7 @@ fn layout_plan(
     // vector that is merely wider than this host can address.
     if let Some(strides) = layout.dense_element_strides(shape)? {
         return Ok(LayoutSide {
-            addressing: Addressing::affine(&strides, elem_bytes)?,
+            addressing: Addressing::affine(&strides, width.scale())?,
             strides: Some(strides),
             buffer_elements: None,
         });
@@ -706,14 +716,14 @@ fn layout_plan(
     };
     if let Some(tables) = layout.separable_axis_offsets(shape)? {
         return Ok(LayoutSide {
-            addressing: Addressing::separable(tables, elem_bytes)?,
+            addressing: Addressing::separable(tables, width.scale())?,
             strides: None,
             buffer_elements: Some(buffer_elements),
         });
     }
     if let LayoutDescriptor::Hilbert(h) = layout {
         return Ok(LayoutSide {
-            addressing: Addressing::hilbert(HilbertCoder::new(h, shape)?, elem_bytes)?,
+            addressing: Addressing::hilbert(HilbertCoder::new(h, shape)?, width.scale())?,
             strides: None,
             buffer_elements: Some(buffer_elements),
         });
