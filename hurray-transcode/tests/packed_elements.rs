@@ -1105,3 +1105,160 @@ fn an_empty_packed_tensor_at_a_nonzero_offset_has_no_extent() {
         .expect("the run");
     assert_eq!(report.elements_written(), 0);
 }
+
+/// What a packed run reports is the **volume** it moved, `⌈elements × bits / 8⌉`, and not
+/// the storage its destination needed: the two differ for the 6-bit pair, whose buffer
+/// rounds up to whole three-byte groups. A partial group is where a report that used the
+/// buffer rule would overstate the move.
+#[test]
+fn a_packed_run_reports_volume_and_not_allocated_storage() {
+    for (elem, bits, count, volume) in [
+        // 6-bit: one element is one byte of volume, inside a three-byte group.
+        (ElementType::Float6E2M3, 6u32, 1u64, 1u64),
+        (ElementType::Float6E2M3, 6, 2, 2),
+        (ElementType::Float6E2M3, 6, 3, 3),
+        (ElementType::Float6E2M3, 6, 4, 3),
+        (ElementType::Float6E2M3, 6, 5, 4),
+        (ElementType::Float6E3M2, 6, 7, 6),
+        // The power-of-two widths round to a byte, so volume and storage agree.
+        (ElementType::Int4, 4, 5, 3),
+        (ElementType::Int4, 4, 7, 4),
+        (ElementType::Bool, 1, 9, 2),
+        (ElementType::Int2, 2, 3, 1),
+    ] {
+        let dims = [count];
+        let source_bytes = buffer_size_bytes(elem, count);
+        let source = every_encoding(bits, count, source_bytes);
+        let descriptor = descriptor(elem, &dims, LayoutDescriptor::RowMajor, source_bytes, 0);
+        // A reversal moves every element, so the report covers the whole tensor.
+        let plan = ready(&descriptor, strided(vec![-1]));
+        let destination = plan.destinations(0)[0];
+        let mut out =
+            AlignedDestination::for_destination(destination).expect("an aligned destination");
+        let report = plan
+            .run(&[&[&source]], &mut [&mut [out.as_mut_slice()]])
+            .expect("the run");
+        assert_eq!(
+            report.elements_written(),
+            count,
+            "{elem:?} × {count} elements"
+        );
+        assert_eq!(report.bytes_written(), volume, "{elem:?} × {count} volume");
+        // The volume never exceeds the storage, and for a 6-bit partial group it is
+        // strictly less — which is the distinction this test exists for.
+        assert!(
+            report.bytes_written() <= destination.byte_size,
+            "{elem:?} × {count}: volume {} above storage {}",
+            report.bytes_written(),
+            destination.byte_size
+        );
+    }
+}
+
+// ── Negative strides against 6-bit packing groups ─────────────────────────────
+
+/// The combination worth its own tests: signed addressing, a byte-aligned base, a physical
+/// extent and group-relative padding at once.
+///
+/// What the sizes below follow from: the group grid is anchored at the tensor's
+/// `byte_offset`, because `element-types.md` places element `4k` at the group's origin
+/// counted from there. So the base is the reversed layout's reach rounded **up to a byte**
+/// (a descriptor's `byte_offset` is a byte count), and the storage above it completes whole
+/// groups from the base. A reversed 6-bit tensor can therefore need *more* than its
+/// contiguous `buffer_size_bytes` — two elements reversed need 4 bytes where two contiguous
+/// need 3 — and that is the minimum consistent with the group anchoring, not slack: element
+/// 0 sits at bit 8, so its group runs to bit 32.
+#[test]
+fn negative_strides_and_six_bit_groups() {
+    // (dims, target strides, expected destination bytes, expected output byte_offset)
+    let cases: [(&[u64], Vec<i64>, u64, u64); 6] = [
+        // One axis reversed. The reach below the base is (count - 1) × 6 bits, rounded up
+        // to a byte; one group of 3 bytes sits above it for the single element at the base.
+        (&[2], vec![-1], 4, 1),
+        (&[3], vec![-1], 5, 2),
+        (&[4], vec![-1], 6, 3),
+        (&[5], vec![-1], 6, 3),
+        // Two axes, the outer one reversed: reach 10 elements = 60 bits → base 8 bytes,
+        // and 5 elements above it = 30 bits → two groups = 6 bytes.
+        (&[3, 5], vec![-5, 1], 14, 8),
+        // The inner axis reversed instead: reach 4 elements = 24 bits → base 3 bytes, and
+        // 11 elements above it = 66 bits → three groups = 9 bytes.
+        (&[3, 5], vec![5, -1], 12, 3),
+    ];
+    for (elem, bits) in [
+        (ElementType::Float6E2M3, 6u32),
+        (ElementType::Float6E3M2, 6),
+    ] {
+        for (dims, strides, bytes, byte_offset) in &cases {
+            let count: u64 = dims.iter().product();
+            let source_bytes = buffer_size_bytes(elem, count);
+            let source = every_encoding(bits, count, source_bytes);
+            let descriptor = descriptor(elem, dims, LayoutDescriptor::RowMajor, source_bytes, 0);
+            let target = strided(strides.clone());
+            let plan = ready(&descriptor, target.clone());
+            let destination = plan.destinations(0)[0];
+            let out_byte_offset = plan.outputs()[0].byte_offset;
+            assert_eq!(
+                (destination.byte_size, out_byte_offset),
+                (*bytes, *byte_offset),
+                "{elem:?} {dims:?} strides {strides:?}"
+            );
+
+            // Every byte, against the specification's own placement.
+            let (out, initial) = run_into_dirty(&plan, &source);
+            let expected = oracle(
+                &source,
+                dims,
+                &LayoutDescriptor::RowMajor,
+                0,
+                &target,
+                out_byte_offset,
+                bits,
+                &initial,
+            );
+            assert_eq!(out, expected, "{elem:?} {dims:?} strides {strides:?}");
+
+            // The three regions of the buffer, each with its own rule: slack below the
+            // lowest element is preserved, every element is present, and the tail above
+            // the highest element is zero.
+            let lowest = indices(dims)
+                .iter()
+                .map(|index| offset_of(&target, dims, index))
+                .min()
+                .expect("a non-empty tensor");
+            let lowest_bit = (out_byte_offset as i64 * 8 + lowest * i64::from(bits)) as u64;
+            for bit in 0..lowest_bit {
+                let mask = 1u8 << (bit % 8);
+                assert_eq!(
+                    out[(bit / 8) as usize] & mask,
+                    initial[(bit / 8) as usize] & mask,
+                    "{elem:?} {dims:?} strides {strides:?}: slack bit {bit} was written"
+                );
+            }
+            for index in indices(dims) {
+                assert_eq!(
+                    spec_read(
+                        &out,
+                        out_byte_offset,
+                        offset_of(&target, dims, &index),
+                        bits
+                    ),
+                    spec_read(
+                        &source,
+                        0,
+                        offset_of(&LayoutDescriptor::RowMajor, dims, &index),
+                        bits
+                    ),
+                    "{elem:?} {dims:?} strides {strides:?}: element {index:?}"
+                );
+            }
+            let stored_end = stored_end_bits(&target, dims, out_byte_offset, bits);
+            for bit in stored_end..(destination.byte_size * 8) {
+                assert!(
+                    out[(bit / 8) as usize] & (1 << (bit % 8)) == 0,
+                    "{elem:?} {dims:?} strides {strides:?}: tail bit {bit} is set"
+                );
+            }
+        }
+    }
+}

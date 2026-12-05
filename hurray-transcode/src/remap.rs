@@ -1011,11 +1011,14 @@ impl Remap {
         if items.end >= self.item_count {
             packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
         }
-        RunReport::new(
-            elements,
-            self.width
-                .byte_span(elements.saturating_mul(self.width.scale())),
-        )
+        // The volume moved, `⌈elements × bits / 8⌉`, and **not** `ElementWidth::byte_span`:
+        // that is the buffer rule, which rounds up to whole packing groups, and a report of
+        // what a run moved is not a report of what its destination had to allocate. The two
+        // differ for the 6-bit pair — one element is 1 byte of volume in a 3-byte group —
+        // which is exactly where a reviewer caught the implementation disagreeing with its
+        // own documentation.
+        let bits = elements.saturating_mul(self.width.scale());
+        RunReport::new(elements, bits.div_ceil(8))
     }
 
     /// The half-open range of cover elements work items `items` covers, or `None` when

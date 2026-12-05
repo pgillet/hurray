@@ -52,23 +52,24 @@ fn descriptor(
 /// begins at bit `e × width`, and [`PackedField`] says which bits of which byte that is.
 fn put(buffer: &mut [u8], e: u64, width: SubByteWidth, value: u8) {
     let field = PackedField::at_bit(e * u64::from(width.bits()), width);
-    let byte = field.byte as usize;
-    buffer[byte] = (buffer[byte] & !field.low_mask()) | ((value << field.shift) & field.low_mask());
-    if field.high_bits > 0 {
+    let byte = field.byte() as usize;
+    buffer[byte] =
+        (buffer[byte] & !field.low_mask()) | ((value << field.shift()) & field.low_mask());
+    if field.high_bits() > 0 {
         let high = field.high_mask();
-        buffer[byte + 1] = (buffer[byte + 1] & !high) | ((value >> field.low_bits) & high);
+        buffer[byte + 1] = (buffer[byte + 1] & !high) | ((value >> field.low_bits()) & high);
     }
 }
 
 /// Reads the `e`-th element back.
 fn get(buffer: &[u8], e: u64, width: SubByteWidth) -> u8 {
     let field = PackedField::at_bit(e * u64::from(width.bits()), width);
-    let byte = field.byte as usize;
-    let low = (buffer[byte] & field.low_mask()) >> field.shift;
-    if field.high_bits == 0 {
+    let byte = field.byte() as usize;
+    let low = (buffer[byte] & field.low_mask()) >> field.shift();
+    if field.high_bits() == 0 {
         low
     } else {
-        low | ((buffer[byte + 1] & field.high_mask()) << field.low_bits)
+        low | ((buffer[byte + 1] & field.high_mask()) << field.low_bits())
     }
 }
 
@@ -163,11 +164,11 @@ fn main() -> hurray_transcode::Result<()> {
         let field = PackedField::at_bit(e * 6, width);
         println!(
             "  element {e}: {} bits in byte {} at bit {}{}",
-            field.low_bits,
-            field.byte,
-            field.shift,
-            if field.high_bits > 0 {
-                format!(", {} more in byte {}", field.high_bits, field.byte + 1)
+            field.low_bits(),
+            field.byte(),
+            field.shift(),
+            if field.high_bits() > 0 {
+                format!(", {} more in byte {}", field.high_bits(), field.byte() + 1)
             } else {
                 String::new()
             }
