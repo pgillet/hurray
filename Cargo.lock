@@ -420,6 +420,7 @@ dependencies = [
  "criterion",
  "half",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
