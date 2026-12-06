@@ -246,20 +246,27 @@ pub enum Error {
         dims: Vec<u64>,
     },
 
-    /// A layout addresses bytes before the start of its own buffer: its `byte_offset` is
+    /// A layout addresses bytes before the start of its own buffer: the `byte_offset` is
     /// smaller than the distance its negative strides reach below the base.
     ///
     /// `docs/spec/layouts/strided.md § Element Address` requires `byte_offset` to be set
-    /// so that every element is addressable within the buffer, so this is an invalid
-    /// source descriptor rather than an unsupported conversion.
+    /// so that every element is addressable within the buffer. The offset is either one a
+    /// **source descriptor declares** — in which case that descriptor is invalid rather
+    /// than its conversion unsupported — or one a **target requested** for a destination,
+    /// in which case the request is refused and a higher offset is the remedy. A base the
+    /// plan derives itself never reaches below its buffer.
     #[error(
-        "at byte_offset {byte_offset} the layout reaches {below}, below the start of the \
-         buffer: every element must be addressable within it"
+        "a layout placed at byte_offset {byte_offset} reaches down to byte {below}, below \
+         the start of the buffer: every element must be addressable within it"
     )]
     LayoutReachesBelowBuffer {
-        /// The declared `byte_offset`.
+        /// The `byte_offset` the tensor was placed at, in **bytes** — a source's declared
+        /// offset, or the one a [`crate::Target`] requested.
         byte_offset: u64,
-        /// The lowest byte the layout addresses, relative to the buffer's start. Negative.
+        /// The lowest byte the layout addresses, relative to the buffer's start, and so
+        /// negative. In **bytes** whatever the element type: a packed layout's addresses
+        /// are bit offsets, and this is the floor of their conversion, so a layout
+        /// reaching one bit below the buffer reports `-1`.
         below: i128,
     },
 

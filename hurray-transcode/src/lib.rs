@@ -62,12 +62,20 @@
 //!
 //! A target also states **where the output goes**, independently of its layout: a buffer
 //! [`alignment`](Target::alignment) and the tensor's [`byte_offset`](Target::byte_offset)
-//! within that buffer. Both are re-placement rather than reinterpretation — the bytes are
-//! the same bytes at a different address — so a request the source already satisfies is
-//! answered by aliasing its buffer and moving nothing, and anything else is a copy into a
-//! destination the caller allocates at the published alignment. That is what packs several
-//! tensors into one buffer at chosen offsets, rebases a tensor to offset 0, and promotes a
-//! 64-byte buffer to the page alignment a GPU or an RDMA transport wants.
+//! within that buffer. Both are re-placement rather than reinterpretation — every element
+//! keeps its layout position and its exact encoding, at a different address — so a request
+//! the source already satisfies is answered by aliasing its buffer and moving nothing, and
+//! anything else is a copy into a destination the caller allocates at the published
+//! alignment. That is what packs several tensors into one buffer at chosen offsets, rebases
+//! a tensor to offset 0, and promotes a 64-byte buffer to the page alignment a GPU or an
+//! RDMA transport wants.
+//!
+//! What re-placement preserves is the **elements**, which is not quite the same as the
+//! bytes: a destination's bytes that belong to no element are not carried across. The
+//! unused tail bits of a packed tensor's final group are cleared rather than copied, and a
+//! padded layout's padding keeps whatever the caller allocated. A tensor that fills whole
+//! bytes and whole packing groups in an unpadded layout *is* byte-identical, but a
+//! conversion is not the way to reproduce a buffer's checksum.
 //!
 //! Four layout variants are refused because the specification does not determine their
 //! buffer size: a tiled layout with strided outer or inner strides, a recursive tiling

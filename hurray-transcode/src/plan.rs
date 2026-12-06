@@ -35,10 +35,21 @@ pub type TensorDestinations<'d, 'b> = &'d mut [&'b mut [u8]];
 /// unrepresentable: there is no field here for a shape, a rank or a version, so a reshape
 /// cannot be requested through this type at all (ADR-044 § 1, § 14f).
 ///
-/// Every field is optional, and absent means *the source's*: a target states what should
-/// change, so a caller re-placing a buffer never restates a layout it is not touching —
-/// which would also be a layout it could restate wrongly, turning a re-placement into a
-/// silent layout conversion.
+/// Every field is optional, so that a caller re-placing a buffer never restates a layout
+/// it is not touching — which would also be a layout it could restate wrongly, turning a
+/// re-placement into a silent layout conversion. What an absent field means is **not
+/// uniform**, and the difference is deliberate:
+///
+/// | Absent field | What the plan uses |
+/// |---|---|
+/// | `layout` | the source's layout |
+/// | `alignment` | the source buffer's declared alignment |
+/// | `byte_offset` | **the plan's own choice**: the source's offset when the output aliases its buffer, and otherwise the lowest offset the layout permits |
+///
+/// A layout and an alignment are *declarations* a conversion can carry across unchanged.
+/// A `byte_offset` is a position in a buffer that may not exist yet, so there is nothing
+/// to carry: a produced buffer is sized by the plan, and placing the tensor anywhere but
+/// as low as the layout allows would make the caller allocate slack it never asked for.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Target {
@@ -107,6 +118,17 @@ impl Target {
     /// happens to be aligned more strongly than its handle admits: the remedy for a buffer
     /// whose declaration understates it is to declare it accurately.
     ///
+    /// # It aligns the buffer, not the tensor
+    ///
+    /// `buffer-protocol.md § Minimum Alignment` is about a buffer's **base address**, and
+    /// element `[0, …, 0]` sits `byte_offset` bytes above that base. So
+    /// `Target::alignment(4096).with_byte_offset(64)` produces a page-aligned *buffer*
+    /// whose first element is 64 bytes into it, and a consumer handing an element pointer
+    /// to a GPU or an RDMA API is page-aligned only if the offset is a multiple of the
+    /// alignment — which `Target::byte_offset(0)`, or any such multiple, is. Nothing in
+    /// the format lets a descriptor state an alignment for the data rather than for the
+    /// buffer, so this is the only place it can be said.
+    ///
     /// # Errors
     ///
     /// Planning refuses an `alignment` that is not a power of two
@@ -143,6 +165,26 @@ impl Target {
     /// into a destination the caller allocates, so a tensor cannot be shifted *within* one
     /// buffer: the input is a `&[u8]` and the destination a `&mut [u8]`, and they may not
     /// be the same memory.
+    ///
+    /// # Three things a shared buffer is the caller's to get right
+    ///
+    /// A plan knows one conversion, so filling one allocation from several of them leaves
+    /// three obligations outside what any single plan can check:
+    ///
+    /// - **Disjointness.** Two plans do not know about each other, and neither refuses an
+    ///   offset that puts its tensor on top of another's. Each `byte_size` the plans
+    ///   publish is the extent of *that* tensor from the start of the buffer, so the
+    ///   caller's own arithmetic is what keeps the regions apart.
+    /// - **Materialisation.** A request the source already satisfies is answered by an
+    ///   alias, which writes **nothing** — so `Target::byte_offset(0)` on a tensor already
+    ///   at 0 does not copy it into the shared allocation. Check
+    ///   [`ReadyPlan::buffer_plans`] rather than assuming the bytes will arrive. This crate
+    ///   has no way to demand a copy of a conversion that needs none.
+    /// - **The published handles.** Each output descriptor's buffer handle is sized for its
+    ///   own tensor, not for the allocation they share, so the handles differ and none of
+    ///   them describes the whole. A caller publishing the shared buffer rebuilds each
+    ///   descriptor with a handle of the allocation's real size; one publishing each tensor
+    ///   separately uses the handles as they stand.
     ///
     /// Without a requested offset the plan places the tensor itself: at the source's own
     /// offset when the output aliases its buffer, and otherwise at the lowest offset the

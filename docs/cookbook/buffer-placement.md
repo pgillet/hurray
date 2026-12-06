@@ -5,10 +5,11 @@ producer wants three tensors in one allocation, each at its own offset. A tensor
 sitting 128 bytes into someone else's buffer and the next stage wants it at the start of
 its own.
 
-None of these changes how the tensor is addressed — same layout, same element type, same
-bytes in the same order. What changes is **where those bytes live**, and that is a
-conversion in its own right: `alignment` and `byte_offset` are descriptor fields like any
-other, and two descriptors of one logical value may differ in them (ADR-044 § 14e).
+None of these changes how the tensor is addressed — same layout, same element type, every
+element at the same position with the same encoding. What changes is **where the buffer
+lives and where the tensor sits in it**, and that is a conversion in its own right:
+`alignment` and `byte_offset` are descriptor fields like any other, and two descriptors of
+one logical value may differ in them (ADR-044 § 14e).
 
 [Converting a Tensor's Layout](transcoding-layouts.md) covers the layout half. A target can
 ask for either, or both:
@@ -28,7 +29,17 @@ let both = Target::layout(LayoutDescriptor::ColMajor)
 assert_eq!(both.requested_byte_offset(), Some(64));
 ```
 
-Every field of a `Target` is optional, and an absent one means *the source's*.
+Every field of a `Target` is optional, and what an absent one means is **not uniform**:
+
+| Absent field | What the plan uses |
+|---|---|
+| `layout` | the source's layout |
+| `alignment` | the source buffer's declared alignment |
+| `byte_offset` | **the plan's own choice** — see [Where the tensor starts](#where-the-tensor-starts) |
+
+A layout and an alignment are declarations a conversion carries across unchanged. A
+`byte_offset` is a position in a buffer that may not exist yet, so there is nothing to
+carry.
 
 ## Alignment is a lower bound
 
@@ -105,6 +116,14 @@ A run **refuses** a destination whose base address does not meet the alignment t
 published (`Error::DestinationMisaligned`), which is why
 `AlignedDestination::for_destination` exists: a `Vec<u8>` is aligned for `u8` and nothing
 more.
+
+One distinction to keep: `buffer-protocol.md § Minimum Alignment` aligns a buffer's **base
+address**, and element `[0, …, 0]` sits `byte_offset` bytes above that base. So
+`Target::alignment(4096).with_byte_offset(64)` gives a page-aligned *buffer* whose first
+element is 64 bytes into it — if what you are about to hand a GPU or an RDMA API is the
+*element* pointer, ask for an offset of 0, or a multiple of the alignment. The format has
+no field for aligning the data rather than the buffer, so this is a property of the
+request, not something a descriptor can state.
 
 ## Where the tensor starts
 
@@ -224,23 +243,53 @@ assert!(shared.as_slice()[12..64].iter().all(|&b| b == 0xEE));
 Each output descriptor names its own `byte_offset`, so the result is two self-describing
 tensors sharing one buffer — which is what a file writer or a staging allocator wants.
 
+A plan knows one conversion, though, so three things here are the caller's and not the
+plan's:
+
+- **Disjointness.** Neither plan knows about the other, and neither refuses an offset that
+  puts its tensor on top of the other's. Each published `byte_size` is the extent of *that*
+  tensor measured from the start of the buffer — 12 for the first, 76 for the second — so
+  it is the caller's arithmetic that keeps the regions apart.
+- **Materialisation.** A request the source already satisfies is answered by an alias,
+  which writes nothing. `Target::byte_offset(0)` on a tensor *already* at offset 0 is
+  exactly that case, so it will not copy the tensor into the shared allocation: check
+  `buffer_plans` for a `Produce` rather than assuming the bytes arrive. There is no way to
+  demand a copy of a conversion that needs none — tracked as
+  [#306](https://github.com/pgillet/hurray/issues/306).
+- **The published handles.** Each output's buffer handle is sized for its own tensor, not
+  for the allocation they share: the first declares 12 bytes and the second 76, and neither
+  describes the whole. Publishing the shared buffer as one buffer means rebuilding each
+  descriptor with a handle of the allocation's real size; publishing each tensor on its own
+  — to a file, or down a stream — uses the handles as they stand, since each is a truthful
+  description of the bytes that tensor occupies.
+
 What this does **not** do is shift a tensor within one buffer: a run takes its input as
 `&[u8]` and its destination as `&mut [u8]`, and those may not be the same memory. An
 in-place shift is a different operation, and not one this crate performs.
 
 ## What placement leaves alone
 
-- **The bytes.** Re-placement is exact: the element type, the layout and the statistics
-  section are carried through unchanged (ADR-044 § 7).
+- **Every element.** Re-placement is exact: each element keeps its position in the layout
+  and its exact encoding, and the element type, the layout and the statistics section are
+  carried through unchanged (ADR-044 § 7).
+- **Not every byte, though.** A destination's bytes that belong to no element are not
+  carried across. The unused tail bits of a packed tensor's final group are **cleared**
+  rather than copied, as `element-types.md` requires, and a padded layout's padding keeps
+  whatever the caller allocated. A tensor filling whole bytes and whole packing groups in
+  an unpadded layout *is* byte-identical after a re-placement — but a conversion is not the
+  way to reproduce a buffer's checksum.
 - **A packed element's bit position.** `metadata.md § byte_offset` puts element
   `[0, …, 0]` at bit 0 of the byte the offset names, and a `byte_offset` is a whole number
   of bytes, so moving an `int4` or `float6` tensor to another offset carries its packed
-  bytes across unchanged — provided it fills whole packing groups. A partial group's tail
-  bits hold no element, and the conversion clears them rather than copying whatever was
-  there (see [Packed Tensors](packed-sub-byte-tensors.md)).
-- **The cost.** A re-placement is a contiguous copy on both sides, and runs at roughly the
-  speed of one `memcpy` of the same bytes — 0.24 ms against 0.22 ms for 4 MiB on the
-  author's machine, where the transpose of the same tensor is 37 ms.
+  bytes across unchanged, tail excepted (see
+  [Packed Tensors](packed-sub-byte-tensors.md)).
+- **The cost, where the copy is contiguous.** A re-placement that keeps a dense unpadded
+  layout runs at roughly the speed of one `memcpy` of the same bytes — 0.24 ms against
+  0.22 ms for 4 MiB on the author's machine, where the transpose of the same tensor is
+  37 ms. That is a property of *that* pair, not of placement in general: re-placing a
+  reversed, padded or tiled tensor walks the same per-run engine as any other conversion of
+  that layout, and the plan is what to ask for the size, never an assumption about the
+  speed.
 - **The device.** Moving a buffer between host and device memory, or into pinned host
   memory, is staging rather than placement: it changes `device_tag` or `memory_class`, and
   it is not implemented yet (ADR-044 § 11).
