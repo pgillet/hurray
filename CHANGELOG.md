@@ -15,6 +15,42 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: buffer alignment and `byte_offset` re-placement**
+  ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 5, § 14e). A `Target`
+  now states **where** the output goes as well as how it is addressed:
+  `Target::alignment(…)` asks for a buffer alignment and `Target::byte_offset(…)` for the
+  tensor's offset within its buffer, each composable with the others through
+  `with_layout` / `with_alignment` / `with_byte_offset`. That covers promoting a 64-byte
+  buffer to the page alignment a GPU or an RDMA transport wants, rebasing a tensor to the
+  start of its own buffer, and packing several tensors into one allocation at chosen
+  offsets — each output descriptor naming its own offset, so the result is several
+  self-describing tensors sharing a buffer.
+
+  An **alignment is a lower bound**, and a plan reads declarations rather than addresses:
+  a source buffer whose declared alignment already meets the request is aliased and
+  nothing moves, while anything else is a copy into a destination the caller allocates at
+  exactly the published alignment — even if the source's memory happens to be aligned more
+  strongly than its handle admits, since a consumer relying on the output's declaration has
+  to be right. A **`byte_offset`** behaves the other way: it must match exactly for an
+  alias, there being no sense in which one offset covers another. Without a requested
+  offset the plan places the tensor at the source's own offset when the output aliases its
+  buffer, and otherwise at the lowest offset the layout permits, which is 0 unless a
+  negative stride puts element `[0, …, 0]` above the tensor's lowest address.
+
+  A requested offset the layout cannot sit above is refused with
+  `Error::LayoutReachesBelowBuffer` before anything is allocated; one above the minimum is
+  slack below the tensor, which belongs to no element and is left exactly as the caller
+  allocated it. An alignment no conforming buffer could declare — not a power of two, or
+  below the 64-byte minimum — is refused too, including where the source would have
+  satisfied it, because a request becomes the output's own declaration. A packed tensor
+  keeps its encoding across a move: `metadata.md § byte_offset` puts element `[0, …, 0]` at
+  bit 0 of the byte the offset names, and an offset is a whole number of bytes.
+
+  Re-placement is a contiguous copy on both sides and runs at roughly `memcpy` speed —
+  0.24 ms against 0.22 ms for one `memcpy` of 4 MiB, where the transpose of the same tensor
+  is 37 ms. Shifting a tensor *within* one buffer is not expressible and is not performed:
+  a run's input is a `&[u8]` and its destination a `&mut [u8]`.
+
 - **`hurray-transcode`: layout conversion of packed (sub-byte) tensors**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 14). Every element type
   now moves, not only the whole-byte ones: `bool`, `int2`/`uint2`,
@@ -197,6 +233,24 @@ workspace share one version and are released together.
   format's own addressing arithmetic is exactly what ADR-044 § 2 forbids.
 
 ### Changed
+
+- **`hurray_transcode::Target::requested_layout` returns an `Option`**, every field of a
+  `Target` now being optional with "absent" meaning *the source's*. A caller asking only
+  for a re-placement would otherwise have to restate a layout it is not changing — and a
+  layout it can restate wrongly, turning a re-placement into a silent layout conversion.
+  `Target::layout(…)` is unchanged.
+- **`Error::LayoutReachesBelowBuffer` reports bytes for a packed tensor too.** Its two
+  numbers came from the plan's address unit, which is *bits* for a packed element type, so
+  an `int4` layout reaching four bytes below its buffer reported `-32` beside a
+  `byte_offset` that was also a bit count. Both are now bytes, with the reach floored, so
+  one bit below the buffer reads as one byte below it. The message is reworded to suit a
+  requested placement as well as a declared one.
+- **An empty tensor's buffer reaches its own `byte_offset`.** The byte extent of a tensor
+  with no elements was 0 whatever its base, which `metadata.md § byte_offset` does not
+  allow: an offset MUST be within its buffer whether or not an element follows it. A plan
+  asked to place an empty tensor at offset 128 now publishes a 128-byte destination rather
+  than an output descriptor no conforming reader should accept, and a *source* declaring an
+  offset outside its own buffer is refused with `Error::SourceBufferTooSmall`.
 
 - **`strided.md` defines aliasing for every stride vector, not only the zero one**
   (ADR-045 § 4). The spec named the broadcast — a zero stride — and said nothing about a

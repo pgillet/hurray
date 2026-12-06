@@ -98,8 +98,8 @@ chunk's output offset is the exclusive prefix sum of the per-chunk counts (§ 6)
 
 | Conversion | Status | Since | Governed by |
 |---|---|---|---|
-| alignment re-placement | `deferred` | — | § 14 — a layout conversion carries the source buffer's alignment through unchanged. |
-| `byte_offset` rebasing (to offset 0, or packing tensors into one buffer) | `deferred` | — | § 14e — a layout conversion places the output's `byte_offset` as its own strides require, which is 0 unless a stride is negative. |
+| alignment re-placement | `supported` | 0.3.0 | § 5, `buffer-protocol.md § Minimum Alignment`. `Target::alignment`. An alignment is a **lower bound**: a source buffer whose *declared* alignment already meets it is aliased and nothing moves; anything else is a copy into a destination the caller allocates at exactly the published alignment. A request that is not a power of two, or is below the 64-byte minimum, is refused at plan time — including where the source would have satisfied it, since a request becomes the output's own declaration. |
+| `byte_offset` rebasing (to offset 0, or packing tensors into one buffer) | `supported` | 0.3.0 | § 14e, `metadata.md § byte_offset`. `Target::byte_offset`. Without a request the plan places the tensor at the source's own offset when the output aliases its buffer, and otherwise at the lowest offset the layout permits (0 unless a stride is negative). A requested offset below that is refused with `Error::LayoutReachesBelowBuffer`; one above it is slack below the tensor, left exactly as the caller allocated it. A packed tensor keeps its encoding, a `byte_offset` being a whole number of bytes. A shift *within* one buffer is not expressible: a run's input is a `&[u8]` and its destination a `&mut [u8]`. |
 | host → device, device → host, pinned-host staging | `deferred` (feature-gated, CI compile-tested only) | — | § 11 |
 | on-device repacking (a device kernel that changes layout in place) | `refused` | — | A per-vendor repacking kernel is a kernel; the crate's name is the first argument against it (§ 11). Device → device is explicit composition: device → host, convert, host → device. |
 

@@ -10,10 +10,11 @@ exactly, or with a precision loss the target representation itself declares. It 
 compute library and cannot become one — a matmul changes the value, and a reshape moves no
 byte at all.
 
-This version converts between the layouts with an affine stride form — row-major,
-column-major and strided, including reversed axes and broadcasts — for whole-byte element
-types. Every other conversion in the crate's scope is refused by name rather than
-mishandled.
+This version converts between all six **dense** layouts — row-major, column-major,
+strided, tiled, Morton and Hilbert, including reversed axes and broadcasts — for every
+element type, packed sub-byte types included. It also re-places a buffer: its alignment,
+and the tensor's `byte_offset` within it. Every other conversion in the crate's scope is
+refused by name rather than mishandled.
 
 - **Plan before you move** — a plan is built from descriptors alone and publishes the
   output descriptor and buffer sizes before any byte moves, so a conversion can be refused
