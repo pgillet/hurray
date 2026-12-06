@@ -61,8 +61,9 @@ workspace share one version and are released together.
 
   Filling one allocation from several plans leaves three obligations with the caller, since
   a plan knows one conversion: the regions must be kept disjoint, the published handles are
-  each sized for their own tensor rather than for the allocation they share, and a request
-  the source already satisfies is answered by an **alias** that writes nothing — so
+  each sized for their own tensor's extent from the start of the buffer, so none is
+  guaranteed to describe the allocation they share, and a request the source already
+  satisfies is answered by an **alias** that writes nothing — so
   `buffer_plans` has to be read rather than assumed
   ([#306](https://github.com/pgillet/hurray/issues/306) is whether a copy should be
   demandable). Shifting a tensor *within* one buffer is not expressible and is not

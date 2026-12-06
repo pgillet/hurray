@@ -181,10 +181,12 @@ impl Target {
     ///   [`ReadyPlan::buffer_plans`] rather than assuming the bytes will arrive. This crate
     ///   has no way to demand a copy of a conversion that needs none.
     /// - **The published handles.** Each output descriptor's buffer handle is sized for its
-    ///   own tensor, not for the allocation they share, so the handles differ and none of
-    ///   them describes the whole. A caller publishing the shared buffer rebuilds each
-    ///   descriptor with a handle of the allocation's real size; one publishing each tensor
-    ///   separately uses the handles as they stand.
+    ///   own tensor's extent from the start of the buffer, so the handles differ and none is
+    ///   *guaranteed* to describe the allocation they share — only the topmost tensor's
+    ///   does, and only where the allocation is exactly that extent. A caller publishing the
+    ///   shared buffer as one buffer rebuilds each descriptor with a handle of the
+    ///   allocation's real size; one publishing each tensor separately uses the handles as
+    ///   they stand, each being a truthful description of the bytes its own tensor occupies.
     ///
     /// Without a requested offset the plan places the tensor itself: at the source's own
     /// offset when the output aliases its buffer, and otherwise at the lowest offset the

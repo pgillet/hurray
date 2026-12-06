@@ -256,9 +256,11 @@ plan's:
   `buffer_plans` for a `Produce` rather than assuming the bytes arrive. There is no way to
   demand a copy of a conversion that needs none — tracked as
   [#306](https://github.com/pgillet/hurray/issues/306).
-- **The published handles.** Each output's buffer handle is sized for its own tensor, not
-  for the allocation they share: the first declares 12 bytes and the second 76, and neither
-  describes the whole. Publishing the shared buffer as one buffer means rebuilding each
+- **The published handles.** Each output's buffer handle is sized for its own tensor's
+  extent from the start of the buffer: the first declares 12 bytes and the second 76. Only
+  the topmost tensor's coincides with the allocation, and only because the allocation here
+  is exactly its extent — no handle is *guaranteed* to describe the shared buffer, and the
+  first plainly does not. Publishing the shared buffer as one buffer means rebuilding each
   descriptor with a handle of the allocation's real size; publishing each tensor on its own
   — to a file, or down a stream — uses the handles as they stand, since each is a truthful
   description of the bytes that tensor occupies.
