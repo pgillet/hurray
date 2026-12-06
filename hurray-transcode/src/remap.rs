@@ -422,18 +422,30 @@ pub(crate) fn source_geometry(
     geometry(dims, addressing, base, width, buffer_elements)
 }
 
-/// The geometry of a tensor this plan is placing — a destination, whose base is derived
-/// rather than declared.
+/// The geometry of a tensor this plan is placing — a destination, whose base the plan
+/// chooses unless the caller asked for one.
 ///
-/// The base is the layout's own negative reach: a negative stride reverses an axis, so
-/// element `[0, …, 0]` is not the lowest address the tensor touches, and the plan must put
-/// it that far into the buffer. For non-negative strides the base is 0.
+/// `byte_offset` is the placement the target requested, if any. Without one the base is
+/// the layout's own negative reach: a negative stride reverses an axis, so element
+/// `[0, …, 0]` is not the lowest address the tensor touches, and the plan must put it that
+/// far into the buffer. For non-negative strides the base is then 0.
+///
+/// A requested offset is used as given, and it is not separately validated against that
+/// reach: an offset too low for the layout leaves the lowest address below the buffer, and
+/// [`geometry`] already refuses exactly that with [`Error::LayoutReachesBelowBuffer`]. An
+/// offset above the minimum is slack below the tensor, which belongs to no element.
 pub(crate) fn destination_geometry(
     dims: &[u64],
     addressing: Addressing,
     width: ElementWidth,
     buffer_elements: Option<u64>,
+    byte_offset: Option<u64>,
 ) -> Result<Geometry> {
+    if let Some(byte_offset) = byte_offset {
+        // A requested placement is a declared one: the two differ in who chose it, not in
+        // how it is read, so the scaling and its refusals are the source's.
+        return source_geometry(dims, addressing, byte_offset, width, buffer_elements);
+    }
     // Measured from a base of 0 first, purely to learn how far below it the layout reaches.
     let reach = if dims.contains(&0) {
         0
@@ -1266,6 +1278,7 @@ mod tests {
             dst_addressing,
             width,
             Some(affine_elements(&dims, &dst)),
+            None,
         )
         .unwrap();
         Remap::new(&shape, Some(src), Some(dst), width, source, destination).unwrap()
@@ -1294,6 +1307,7 @@ mod tests {
             addressing_of(target, &shape, scale),
             width,
             elements(target),
+            None,
         )
         .unwrap();
         Remap::new(
@@ -1329,6 +1343,7 @@ mod tests {
             dst_addressing,
             width,
             Some(target.buffer_element_count(&shape).unwrap().unwrap()),
+            None,
         )
         .unwrap();
         Remap::new(&shape, Some(src), None, width, source, destination).unwrap()
