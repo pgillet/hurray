@@ -46,10 +46,27 @@ workspace share one version and are released together.
   keeps its encoding across a move: `metadata.md § byte_offset` puts element `[0, …, 0]` at
   bit 0 of the byte the offset names, and an offset is a whole number of bytes.
 
-  Re-placement is a contiguous copy on both sides and runs at roughly `memcpy` speed —
-  0.24 ms against 0.22 ms for one `memcpy` of 4 MiB, where the transpose of the same tensor
-  is 37 ms. Shifting a tensor *within* one buffer is not expressible and is not performed:
-  a run's input is a `&[u8]` and its destination a `&mut [u8]`.
+  What re-placement preserves is every **element** — its position in the layout and its
+  exact encoding — which is not quite every byte: a packed tensor's final group has its
+  unused tail bits cleared rather than copied, and a padded layout's padding keeps whatever
+  the caller allocated. A tensor filling whole bytes and whole packing groups in an
+  unpadded layout is byte-identical, but a conversion is not a way to reproduce a buffer's
+  checksum. The requested alignment is the **buffer's** base address, not the tensor's
+  first element, which sits `byte_offset` bytes above it.
+
+  Where the copy is contiguous it runs at roughly `memcpy` speed — 0.24 ms against 0.22 ms
+  for one `memcpy` of 4 MiB, where the transpose of the same tensor is 37 ms. That is a
+  property of a dense unpadded pair and not of placement in general: a reversed, padded or
+  tiled tensor walks the same per-run engine as any other conversion of that layout.
+
+  Filling one allocation from several plans leaves three obligations with the caller, since
+  a plan knows one conversion: the regions must be kept disjoint, the published handles are
+  each sized for their own tensor rather than for the allocation they share, and a request
+  the source already satisfies is answered by an **alias** that writes nothing — so
+  `buffer_plans` has to be read rather than assumed
+  ([#306](https://github.com/pgillet/hurray/issues/306) is whether a copy should be
+  demandable). Shifting a tensor *within* one buffer is not expressible and is not
+  performed: a run's input is a `&[u8]` and its destination a `&mut [u8]`.
 
 - **`hurray-transcode`: layout conversion of packed (sub-byte) tensors**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 14). Every element type
@@ -235,10 +252,14 @@ workspace share one version and are released together.
 ### Changed
 
 - **`hurray_transcode::Target::requested_layout` returns an `Option`**, every field of a
-  `Target` now being optional with "absent" meaning *the source's*. A caller asking only
-  for a re-placement would otherwise have to restate a layout it is not changing — and a
-  layout it can restate wrongly, turning a re-placement into a silent layout conversion.
-  `Target::layout(…)` is unchanged.
+  `Target` now being optional. A caller asking only for a re-placement would otherwise have
+  to restate a layout it is not changing — and a layout it can restate wrongly, turning a
+  re-placement into a silent layout conversion. `Target::layout(…)` is unchanged. What an
+  absent field means is deliberately **not uniform**: a layout and an alignment are
+  declarations carried across from the source, while an absent `byte_offset` is the plan's
+  own choice (the source's offset when the output aliases its buffer, otherwise the lowest
+  the layout permits), because a position in a buffer the plan is about to size is not
+  something there is anything to carry.
 - **`Error::LayoutReachesBelowBuffer` reports bytes for a packed tensor too.** Its two
   numbers came from the plan's address unit, which is *bits* for a packed element type, so
   an `int4` layout reaching four bytes below its buffer reported `-32` beside a
