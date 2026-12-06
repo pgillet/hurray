@@ -623,12 +623,14 @@ fn a_reversed_packed_tensor_is_relocated_and_its_values_survive() {
     );
 }
 
-/// A partial packing group placed at an **odd** byte offset: the group grid is anchored at
-/// the tensor's `byte_offset`, so an offset that is not a multiple of the group size must
-/// still put element `4g + p` at bit `24g + 6p` from the base — and the tail bits above the
-/// last element are cleared rather than carrying the source's.
+/// A partial packing group placed at every byte offset its phase can take relative to the
+/// **group grid**. A 6-bit group is three bytes, so an offset that is a multiple of three
+/// leaves the grid where the buffer would have put it anyway and proves nothing: the
+/// interesting offsets are the ones that do not divide, and the rule under test is that the
+/// grid is anchored at the tensor's `byte_offset` rather than at the buffer's origin
+/// (`element-types.md § 6-bit packing`, `metadata.md § byte_offset`).
 #[test]
-fn a_partial_packing_group_is_placed_at_an_odd_offset() {
+fn a_partial_packing_group_is_placed_at_every_offset_phase() {
     let bits = 6; // float6: four elements per three bytes
     let value = |e: u64| ((e * 7 + 1) & 0x3F) as u8;
     let mut data = vec![0xFFu8; 6]; // the tail starts out set, so a copy would show
@@ -644,30 +646,38 @@ fn a_partial_packing_group_is_placed_at_an_odd_offset() {
         MIN_BUFFER_ALIGNMENT,
     );
 
-    let r = ready(&source, &Target::byte_offset(3));
-    assert_eq!(
-        r.destinations(0)[0].byte_size,
-        9,
-        "three bytes of slack below two three-byte groups"
-    );
-    let (out, _) = convert_into_dirty(&r, &data);
+    for offset in 1..=5u64 {
+        let r = ready(&source, &Target::byte_offset(offset));
+        assert_eq!(
+            r.destinations(0)[0].byte_size,
+            offset + 6,
+            "offset {offset}: the slack below two three-byte groups"
+        );
+        let (out, _) = convert_into_dirty(&r, &data);
 
-    for e in 0..5u64 {
+        let base = offset * 8;
+        for e in 0..5u64 {
+            assert_eq!(
+                get_bits(&out, base + e * u64::from(bits), bits),
+                value(e),
+                "element {e} at offset {offset}"
+            );
+        }
         assert_eq!(
-            get_bits(&out, 24 + e * u64::from(bits), bits),
-            value(e),
-            "element {e} at an odd base"
+            &out[..offset as usize],
+            &vec![0xEE; offset as usize][..],
+            "offset {offset}: the slack below the tensor"
         );
-    }
-    assert_eq!(&out[..3], &[0xEE; 3], "the slack below the tensor");
-    // Five elements end 30 bits above the base, at absolute bit 54; the rest of the second
-    // group belongs to no element and `element-types.md` requires it zeroed.
-    for at in 54..72u64 {
-        assert_eq!(
-            get_bits(&out, at, 1),
-            0,
-            "bit {at} is tail, and the source had it set"
-        );
+        // Five elements end 30 bits above the base; the rest of the second group belongs to
+        // no element, and `element-types.md` requires it zeroed — up to 18 bits, crossing
+        // bytes, so this is also where a tail write that stopped at a byte would show.
+        for at in base + 30..base + 48 {
+            assert_eq!(
+                get_bits(&out, at, 1),
+                0,
+                "offset {offset}: bit {at} is tail, and the source had it set"
+            );
+        }
     }
 }
 
@@ -751,9 +761,15 @@ fn two_tensors_are_packed_into_one_allocation() {
     assert_eq!(
         first.outputs()[0].buffers[0].byte_size(),
         12,
-        "each handle is sized for its own tensor, not for the allocation they share"
+        "each handle is sized for its own tensor's extent from the start of the buffer, \
+         so the lower tensor's does not describe the allocation at all"
     );
-    assert_eq!(second.outputs()[0].buffers[0].byte_size(), 70);
+    assert_eq!(
+        second.outputs()[0].buffers[0].byte_size(),
+        70,
+        "only the topmost tensor's coincides with it, and only because the allocation is \
+         exactly its extent"
+    );
 
     let mut shared = AlignedDestination::zeroed(70, PAGE_ALIGNMENT).unwrap();
     shared.as_mut_slice().fill(0xEE);
