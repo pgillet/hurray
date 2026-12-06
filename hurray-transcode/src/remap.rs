@@ -371,12 +371,14 @@ impl Geometry {
     /// rounds the *span* up to whole packing groups, and those groups are relative to the
     /// tensor's `byte_offset` rather than to the buffer's start.
     pub(crate) fn byte_extent(&self) -> u64 {
-        // An empty tensor addresses nothing and needs no buffer. Its `extent` is 0 while
-        // its base — a declared `byte_offset` — need not be, so there is no span to
-        // convert and the subtraction below would not be meaningful for it. Every
-        // non-empty tensor has `extent ≥ base + one element`.
+        // An empty tensor addresses nothing, so it has no span to convert and the
+        // subtraction below would not be meaningful for it — its `extent` is 0 while its
+        // base need not be. What it still has is a base, and `metadata.md § byte_offset`
+        // requires a `byte_offset` to be within its buffer whether or not any element
+        // follows it, so the buffer reaches the base and stops there. Every non-empty
+        // tensor has `extent ≥ base + one element`.
         if self.extent == 0 {
-            return 0;
+            return self.width.byte_offset(self.base as u64);
         }
         let base = self.base as u64;
         self.width.byte_offset(base) + self.width.byte_span(self.extent - base)
@@ -518,11 +520,17 @@ fn geometry(
     if lowest < 0 {
         // For a source this is an invalid descriptor: `strided.md § Element Address`
         // requires `byte_offset` to put element [0, …, 0] far enough into the buffer that
-        // every element is addressable. For a destination it cannot happen, because the
-        // base is derived from the reach.
+        // every element is addressable. For a destination it is a placement the target
+        // asked for and the layout cannot be put at; a base the plan derives itself never
+        // reaches below the buffer.
+        //
+        // Both numbers are reported in bytes whatever the plan's address unit: a packed
+        // layout addresses bits, and a bit count labelled `byte_offset` would be read as
+        // a different placement entirely. The reach is floored, so one bit below the
+        // buffer is reported as one byte below it.
         return Err(Error::LayoutReachesBelowBuffer {
-            byte_offset: u64::try_from(base).unwrap_or(u64::MAX),
-            below: lowest,
+            byte_offset: width.byte_offset(u64::try_from(base).unwrap_or(u64::MAX)),
+            below: lowest.div_euclid(i128::from(width.units_per_byte())),
         });
     }
     // The buffer runs from the lowest address reached to that point plus the layout's own

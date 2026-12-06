@@ -253,8 +253,8 @@ pub enum Error {
     /// so that every element is addressable within the buffer, so this is an invalid
     /// source descriptor rather than an unsupported conversion.
     #[error(
-        "layout reaches {below} bytes from the start of the buffer, below its own \
-         byte_offset of {byte_offset}: every element must be addressable within the buffer"
+        "at byte_offset {byte_offset} the layout reaches {below}, below the start of the \
+         buffer: every element must be addressable within it"
     )]
     LayoutReachesBelowBuffer {
         /// The declared `byte_offset`.
