@@ -60,6 +60,15 @@
 //! padding exactly as the caller allocated it — the specification leaves those values
 //! undefined and forbids a reader from addressing them.
 //!
+//! A target also states **where the output goes**, independently of its layout: a buffer
+//! [`alignment`](Target::alignment) and the tensor's [`byte_offset`](Target::byte_offset)
+//! within that buffer. Both are re-placement rather than reinterpretation — the bytes are
+//! the same bytes at a different address — so a request the source already satisfies is
+//! answered by aliasing its buffer and moving nothing, and anything else is a copy into a
+//! destination the caller allocates at the published alignment. That is what packs several
+//! tensors into one buffer at chosen offsets, rebases a tensor to offset 0, and promotes a
+//! 64-byte buffer to the page alignment a GPU or an RDMA transport wants.
+//!
 //! Four layout variants are refused because the specification does not determine their
 //! buffer size: a tiled layout with strided outer or inner strides, a recursive tiling
 //! whose tile shape does not divide its parent's, and a Morton layout with unequal

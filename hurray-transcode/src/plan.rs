@@ -34,10 +34,17 @@ pub type TensorDestinations<'d, 'b> = &'d mut [&'b mut [u8]];
 /// two descriptions of the same logical value — which is also what makes corollary 1
 /// unrepresentable: there is no field here for a shape, a rank or a version, so a reshape
 /// cannot be requested through this type at all (ADR-044 § 1, § 14f).
+///
+/// Every field is optional, and absent means *the source's*: a target states what should
+/// change, so a caller re-placing a buffer never restates a layout it is not touching —
+/// which would also be a layout it could restate wrongly, turning a re-placement into a
+/// silent layout conversion.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Target {
-    layout: LayoutDescriptor,
+    layout: Option<LayoutDescriptor>,
+    alignment: Option<u32>,
+    byte_offset: Option<u64>,
 }
 
 impl Target {
@@ -77,13 +84,145 @@ impl Target {
     /// use hurray_transcode::Target;
     ///
     /// let target = Target::layout(LayoutDescriptor::ColMajor);
-    /// assert_eq!(target.requested_layout(), &LayoutDescriptor::ColMajor);
+    /// assert_eq!(target.requested_layout(), Some(&LayoutDescriptor::ColMajor));
     /// ```
     pub fn layout(layout: LayoutDescriptor) -> Self {
-        Self { layout }
+        Self {
+            layout: Some(layout),
+            alignment: None,
+            byte_offset: None,
+        }
     }
 
-    /// The requested layout.
+    /// A target that re-places the tensor's buffer at `alignment` and changes nothing else.
+    ///
+    /// # Alignment is a lower bound
+    ///
+    /// A plan reads declarations, never addresses, so the question it can answer is
+    /// whether the source buffer's *declared* alignment already meets the request. When it
+    /// does, the output aliases the source buffer and nothing is copied (ADR-044 § 5), and
+    /// the output declares the alignment that buffer actually has — which may be stronger
+    /// than the one asked for. When it does not, the conversion is a copy into a buffer the
+    /// caller allocates at exactly the requested alignment, even if the source's memory
+    /// happens to be aligned more strongly than its handle admits: the remedy for a buffer
+    /// whose declaration understates it is to declare it accurately.
+    ///
+    /// # Errors
+    ///
+    /// Planning refuses an `alignment` that is not a power of two
+    /// ([`hurray_core::Error::AlignmentNotPowerOfTwo`]) or is below
+    /// [`hurray_core::MIN_BUFFER_ALIGNMENT`]
+    /// ([`hurray_core::Error::AlignmentBelowMinimum`]) — the floor
+    /// `buffer-protocol.md § Minimum Alignment` puts under every non-empty buffer, and so
+    /// under every alignment a conforming producer already provides.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::PAGE_ALIGNMENT;
+    /// use hurray_transcode::Target;
+    ///
+    /// // What a producer handing a buffer to a GPU or an RDMA transport asks for.
+    /// let target = Target::alignment(PAGE_ALIGNMENT);
+    /// assert_eq!(target.requested_alignment(), Some(4096));
+    /// assert_eq!(target.requested_layout(), None); // the source's layout is kept
+    /// ```
+    pub fn alignment(alignment: u32) -> Self {
+        Self {
+            layout: None,
+            alignment: Some(alignment),
+            byte_offset: None,
+        }
+    }
+
+    /// A target that places the tensor at `byte_offset` in its buffer and changes nothing
+    /// else.
+    ///
+    /// This is how several tensors are packed into one buffer at chosen offsets, and how
+    /// one sitting at an offset is rebased to 0 (ADR-044 § 14e). Each conversion writes
+    /// into a destination the caller allocates, so a tensor cannot be shifted *within* one
+    /// buffer: the input is a `&[u8]` and the destination a `&mut [u8]`, and they may not
+    /// be the same memory.
+    ///
+    /// Without a requested offset the plan places the tensor itself: at the source's own
+    /// offset when the output aliases its buffer, and otherwise at the lowest offset the
+    /// layout permits — which is 0 unless a stride is negative, since a reversed axis puts
+    /// element `[0, …, 0]` above the tensor's lowest address rather than at it.
+    ///
+    /// # Errors
+    ///
+    /// Planning refuses an offset too low for the layout to fit above it with
+    /// [`Error::LayoutReachesBelowBuffer`]. An offset *above* the minimum is accepted: the
+    /// bytes below the tensor belong to no element, and the run leaves them exactly as the
+    /// caller allocated them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_transcode::Target;
+    ///
+    /// let target = Target::byte_offset(0); // rebase to the start of the buffer
+    /// assert_eq!(target.requested_byte_offset(), Some(0));
+    /// ```
+    pub fn byte_offset(byte_offset: u64) -> Self {
+        Self {
+            layout: None,
+            alignment: None,
+            byte_offset: Some(byte_offset),
+        }
+    }
+
+    /// The same target, also changing the layout. See [`Target::layout`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{LayoutDescriptor, PAGE_ALIGNMENT};
+    /// use hurray_transcode::Target;
+    ///
+    /// let target = Target::alignment(PAGE_ALIGNMENT).with_layout(LayoutDescriptor::ColMajor);
+    /// assert_eq!(target.requested_layout(), Some(&LayoutDescriptor::ColMajor));
+    /// ```
+    pub fn with_layout(mut self, layout: LayoutDescriptor) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /// The same target, also re-placing the buffer at `alignment`. See
+    /// [`Target::alignment`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{LayoutDescriptor, PAGE_ALIGNMENT};
+    /// use hurray_transcode::Target;
+    ///
+    /// let target = Target::layout(LayoutDescriptor::ColMajor).with_alignment(PAGE_ALIGNMENT);
+    /// assert_eq!(target.requested_alignment(), Some(PAGE_ALIGNMENT));
+    /// ```
+    pub fn with_alignment(mut self, alignment: u32) -> Self {
+        self.alignment = Some(alignment);
+        self
+    }
+
+    /// The same target, also placing the tensor at `byte_offset`. See
+    /// [`Target::byte_offset`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::LayoutDescriptor;
+    /// use hurray_transcode::Target;
+    ///
+    /// let target = Target::layout(LayoutDescriptor::RowMajor).with_byte_offset(128);
+    /// assert_eq!(target.requested_byte_offset(), Some(128));
+    /// ```
+    pub fn with_byte_offset(mut self, byte_offset: u64) -> Self {
+        self.byte_offset = Some(byte_offset);
+        self
+    }
+
+    /// The requested layout, or `None` to keep the source's.
     ///
     /// # Examples
     ///
@@ -92,10 +231,39 @@ impl Target {
     /// use hurray_transcode::Target;
     ///
     /// let target = Target::layout(LayoutDescriptor::Strided(StridedLayout::new(vec![1, 3])));
-    /// assert_eq!(target.requested_layout().tag(), 0x03);
+    /// assert_eq!(target.requested_layout().map(LayoutDescriptor::tag), Some(0x03));
+    /// assert_eq!(Target::byte_offset(0).requested_layout(), None);
     /// ```
-    pub fn requested_layout(&self) -> &LayoutDescriptor {
-        &self.layout
+    pub fn requested_layout(&self) -> Option<&LayoutDescriptor> {
+        self.layout.as_ref()
+    }
+
+    /// The requested buffer alignment, or `None` to keep the source's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::LayoutDescriptor;
+    /// use hurray_transcode::Target;
+    ///
+    /// assert_eq!(Target::layout(LayoutDescriptor::ColMajor).requested_alignment(), None);
+    /// ```
+    pub fn requested_alignment(&self) -> Option<u32> {
+        self.alignment
+    }
+
+    /// The requested `byte_offset`, or `None` to let the plan place the tensor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::LayoutDescriptor;
+    /// use hurray_transcode::Target;
+    ///
+    /// assert_eq!(Target::layout(LayoutDescriptor::ColMajor).requested_byte_offset(), None);
+    /// ```
+    pub fn requested_byte_offset(&self) -> Option<u64> {
+        self.byte_offset
     }
 }
 
@@ -472,6 +640,11 @@ impl ReadyPlan {
 /// span this host cannot address — eight times sooner for a packed element type, whose
 /// addresses are bits.
 ///
+/// A requested placement adds two: [`Error::LayoutReachesBelowBuffer`] for a `byte_offset`
+/// too low for the layout to fit above it, and [`Error::Core`] carrying
+/// `AlignmentNotPowerOfTwo` or `AlignmentBelowMinimum` for an alignment no conforming
+/// buffer could declare.
+///
 /// # Examples
 ///
 /// ```
@@ -497,13 +670,34 @@ impl ReadyPlan {
 /// ```
 pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     let shape = &source.shape;
+    // An absent field asks for the source's, so the layout is resolved before anything
+    // reads it — including the refusals below, which name the pair they refused.
+    let target_layout = target.layout.as_ref().unwrap_or(&source.layout);
     if let Some(dim) = shape.dims().iter().position(|&d| d == hurray_core::DYNAMIC) {
         return Err(Error::UnresolvedShape { dim: dim as u32 });
+    }
+    if let Some(alignment) = target.alignment {
+        // Validated here rather than where the output handle is built, because an
+        // all-alias plan builds no handle and a nonsense request must not pass merely
+        // because the source buffer happens to satisfy it. The floor applies whatever the
+        // tensor: `buffer-protocol.md § Minimum Alignment` exempts only an *empty*
+        // buffer, and asking for less than every conforming buffer already provides buys
+        // nothing worth a second rule.
+        if !alignment.is_power_of_two() {
+            return Err(hurray_core::Error::AlignmentNotPowerOfTwo { alignment }.into());
+        }
+        if alignment < hurray_core::MIN_BUFFER_ALIGNMENT {
+            return Err(hurray_core::Error::AlignmentBelowMinimum {
+                alignment,
+                minimum: hurray_core::MIN_BUFFER_ALIGNMENT,
+            }
+            .into());
+        }
     }
     if source.quantization.is_some() {
         return Err(Error::UnsupportedConversion {
             from: "a quantized tensor".to_string(),
-            to: format!("layout 0x{:02X}", target.layout.tag()),
+            to: format!("layout 0x{:02X}", target_layout.tag()),
             reason: "a quantization scheme's metadata buffers are the quantization \
                      pass's business; dequantize first",
         });
@@ -511,7 +705,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     if source.buffers.len() != 1 {
         return Err(Error::UnsupportedConversion {
             from: format!("a {}-buffer tensor", source.buffers.len()),
-            to: format!("layout 0x{:02X}", target.layout.tag()),
+            to: format!("layout 0x{:02X}", target_layout.tag()),
             reason: "multi-buffer layouts are converted by the sparse and indirect passes",
         });
     }
@@ -531,17 +725,27 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
 
     // Both layouts must be valid for this shape before their strides mean anything.
     source.layout.validate_against_shape(shape)?;
-    target.layout.validate_against_shape(shape)?;
+    target_layout.validate_against_shape(shape)?;
 
-    let source_side = layout_plan(&source.layout, source, target, width)?;
-    let target_side = layout_plan(&target.layout, source, target, width)?;
+    let source_side = layout_plan(&source.layout, source, target_layout, width)?;
+    let target_side = layout_plan(target_layout, source, target_layout, width)?;
 
     // Two descriptions imply the same bytes exactly when they address every index
     // identically. The comparison belongs here because this crate owns the arithmetic
     // that decides it — pushing it onto every caller is what § 5 refuses.
-    let aliases = source_side
-        .addressing
-        .addresses_identically(&target_side.addressing);
+    //
+    // Placement joins the comparison because an alias is the source buffer: it keeps that
+    // buffer's base address, and with it the tensor's own `byte_offset`, so a target
+    // asking for either to change cannot be answered by sharing. An alignment request is
+    // satisfied by a *stronger* declaration — both are powers of two, so `>=` is
+    // divisibility — while an offset must match exactly, there being no sense in which
+    // one offset covers another.
+    let keeps_placement = target.byte_offset.is_none_or(|o| o == source.byte_offset)
+        && target.alignment.is_none_or(|a| handle.alignment() >= a);
+    let aliases = keeps_placement
+        && source_side
+            .addressing
+            .addresses_identically(&target_side.addressing);
 
     // The source's byte geometry, validated: every address its layout reaches is proved
     // representable and inside its own buffer here, before a run reads a byte. This is
@@ -579,7 +783,11 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
             target_side.buffer_elements,
         )?;
         if as_target.byte_extent() <= handle.byte_size() {
-            let output = output_descriptor(source, target, handle, source.byte_offset)?;
+            // The handle is carried through as it stands, alignment included: an alias is
+            // that very buffer, so the output must declare what the buffer has rather
+            // than what the request asked for — and a request this plan aliased for is
+            // one the declaration already meets.
+            let output = output_descriptor(source, target_layout, handle, source.byte_offset)?;
             return Ok(Planned::Ready(ReadyPlan {
                 inputs: vec![source.clone()],
                 outputs: vec![output],
@@ -593,21 +801,24 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         }
     }
 
-    // The destination's geometry, by the same checked arithmetic. It also chooses the
-    // output's `byte_offset`: a negative stride reverses an axis, so element [0, …, 0] is
-    // not the lowest address the tensor reads, and the base has to sit that far in.
+    // The destination's geometry, by the same checked arithmetic. It also settles the
+    // output's `byte_offset`: the target's, if it asked for one, and otherwise the lowest
+    // the layout permits — a negative stride reverses an axis, so element [0, …, 0] is not
+    // the lowest address the tensor reads, and the base has to sit that far in.
     let dst_geometry = destination_geometry(
         shape.dims(),
         target_side.addressing,
         width,
         target_side.buffer_elements,
+        target.byte_offset,
     )?;
     let dst_byte_size = dst_geometry.byte_extent();
     let dst_byte_offset = dst_geometry.byte_offset();
-    // The alignment is carried from the source: this version converts the layout and
-    // nothing else, and re-placing a buffer at a different alignment is its own
-    // conversion (ADR-044 § 14).
-    let alignment = handle.alignment();
+    // The requested alignment exactly, or the source's when none was asked for. Exactly,
+    // rather than the stronger of the two: the caller allocates this buffer, and a plan
+    // that quietly demanded more than was asked for would make a conforming request
+    // unsatisfiable (ADR-044 § 5).
+    let alignment = target.alignment.unwrap_or(handle.alignment());
     // The caller allocates this buffer, so the plan cannot know its memory class:
     // carrying the source's would make the output descriptor claim pinned or unified
     // memory for an ordinary allocation. Standard is the honest default, and asking for
@@ -626,7 +837,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         src_geometry,
         dst_geometry,
     )?;
-    let output = output_descriptor(source, target, out_handle, dst_byte_offset)?;
+    let output = output_descriptor(source, target_layout, out_handle, dst_byte_offset)?;
     let ready = ReadyPlan {
         inputs: vec![source.clone()],
         outputs: vec![output],
@@ -678,13 +889,13 @@ struct LayoutSide {
 fn layout_plan(
     layout: &LayoutDescriptor,
     source: &TensorDescriptor,
-    target: &Target,
+    target_layout: &LayoutDescriptor,
     width: ElementWidth,
 ) -> Result<LayoutSide> {
     let shape = &source.shape;
     let refuse = |reason: &'static str| Error::UnsupportedConversion {
         from: format!("layout 0x{:02X}", source.layout.tag()),
-        to: format!("layout 0x{:02X}", target.layout.tag()),
+        to: format!("layout 0x{:02X}", target_layout.tag()),
         reason,
     };
 
@@ -744,7 +955,7 @@ fn layout_plan(
 /// exactly the truth value it had.
 fn output_descriptor(
     source: &TensorDescriptor,
-    target: &Target,
+    target_layout: &LayoutDescriptor,
     buffer: BufferHandle,
     byte_offset: u64,
 ) -> Result<TensorDescriptor> {
@@ -754,7 +965,7 @@ fn output_descriptor(
         source.element_type,
         source.shape.clone(),
         byte_offset,
-        target.layout.clone(),
+        target_layout.clone(),
         vec![buffer],
         None,
         source.shard.clone(),
