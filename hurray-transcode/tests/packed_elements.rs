@@ -1164,10 +1164,13 @@ fn a_packed_run_reports_volume_and_not_allocated_storage() {
 /// describes a contiguous tensor, cannot locate the tail here and
 /// `memory-layout.md § Sub-Byte Types § Padding bits` states it over addresses instead.
 ///
-/// The three regions this test separates, because each has a different rule: the tail above
-/// the last stored bit MUST be zero, an interior hole is unspecified padding and is left
-/// exactly as the caller allocated it, and every addressed element is present. A conversion
-/// that cleared the holes as well would pass a "tail is zero" assertion and still be wrong.
+/// The three regions this test separates, because each has a different rule and a different
+/// source: every addressed element is present, the tail above the last stored bit MUST be
+/// zero (`element-types.md`, through § Padding bits), and an interior hole keeps exactly
+/// what the caller allocated — which is **this crate's** contract, ADR-044 § 5, not the
+/// format's: the format leaves those bits unspecified, and preserving them is what lets a
+/// tensor be placed into a buffer that already holds another. A conversion that cleared the
+/// holes would pass a "tail is zero" assertion and still break that.
 #[test]
 fn a_skipping_stride_clears_its_tail_and_keeps_its_holes() {
     // (dims, target strides, expected destination bytes, expected output byte_offset)

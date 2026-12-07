@@ -267,13 +267,16 @@ workspace share one version and are released together.
   where the target has one and the largest finite magnitude where it does not; subnormals
   never flushed; signed zero preserved between float types; a NaN becoming the target's
   **one** canonical quiet NaN, neither payload nor **sign** preserved, with the bit pattern
-  tabulated per type; and a conversion **refused** rather than clamped when the target
-  represents that non-finite value at all (so `float8_e4m3`, which has a NaN and no
+  tabulated per type; and a conversion **refused** rather than clamped when the target does
+  **not** represent that non-finite value (so `float8_e4m3`, which has a NaN and no
   infinity, takes a NaN and refuses an infinity). Dequantization produces the `float32`
   value its scheme specifies and a wider target widens that result rather than recomputing
   it. The rules constrain the observable result, not the technique — and the result they
   constrain is every addressed element's value, not a whole buffer, since bits belonging to
-  no element are unspecified.
+  no element are unspecified — byte-identity across runs is stated over identical source
+  data, parameters and *initial destination contents*, and whether a producer preserves
+  those bits or overwrites them is left to it (`hurray-transcode` preserves them, which
+  ADR-044 § 5 now states as this crate's contract rather than the format's).
 
   Which conversions those rules govern is now a table rather than an implication, with the
   three that look like conversions and are not: **float to integer** is quantization with a
