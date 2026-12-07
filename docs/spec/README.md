@@ -32,7 +32,7 @@ descriptor whose major version field exceeds the reader's supported major versio
 
 | Section | Description |
 |---------|-------------|
-| [Element Types](element-types.md) | Numeric element type system: type tags, bit widths, encoding, sub-byte packing |
+| [Element Types](element-types.md) | Numeric element type system: type tags, bit widths, encoding, sub-byte packing, conversion arithmetic |
 | [Data Model](data-model.md) | Element type system, shape and dimension model |
 | [Quantization](quantization.md) | Quantization scheme registry: descriptor header, scheme tag space, partial-block policy, buffer placement rules |
 | [Per-Tensor Affine](quantization/per-tensor-affine.md) | Per-tensor affine quantization — scheme tag `0x01` (Tier 1) |
@@ -40,7 +40,7 @@ descriptor whose major version field exceeds the reader's supported major versio
 | [Per-Block Affine](quantization/per-block-affine.md) | Per-block affine quantization — scheme tag `0x03` (Tier 1) |
 | [NF4 (NormalFloat4)](quantization/nf4.md) | NF4 (NormalFloat4) block quantization — scheme tag `0x04` (Tier 2) |
 | [MXFP (OCP Microscaling)](quantization/mxfp.md) | MXFP (OCP Microscaling) block quantization — scheme tag `0x05` (Tier 2) |
-| [Memory Layout](memory-layout.md) | Layout taxonomy, common fields, element address computation, alignment, sharding, buffer table |
+| [Memory Layout](memory-layout.md) | Layout taxonomy, common fields, element address computation, sub-byte packing grid, alignment, sharding, buffer table |
 | [Row-Major (C Order)](layouts/row-major.md) | Row-major (C order) layout — tag `0x01` |
 | [Column-Major (Fortran Order)](layouts/column-major.md) | Column-major (Fortran order) layout — tag `0x02` |
 | [Strided](layouts/strided.md) | Strided layout with negative/zero stride support — tag `0x03` |
