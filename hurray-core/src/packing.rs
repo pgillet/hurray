@@ -146,16 +146,16 @@ impl SubByteWidth {
     /// [`buffer_size_bytes`][crate::buffer_size_bytes] element for element
     /// (`a_span_of_whole_elements_is_the_buffer_size`).
     ///
-    /// # The two formulas the specification gives for 6-bit types are not equal
+    /// # A span is rounded up to whole groups, never to a partial one
     ///
-    /// `element-types.md` writes the 6-bit buffer size as `⌈N × 6 / 8⌉ = ⌈N / 4⌉ × 3`, and
-    /// those differ for every `N` that is not a multiple of four: one element is 1 byte by
-    /// the left side and 3 by the right. The **group** reading is the one the rest of the
-    /// section requires — elements are addressed at the group level, and an incomplete
-    /// group is still "the final group of 3 bytes" whose unused high bits must be zeroed —
-    /// so it is the one implemented here, and the left side is a defect reported as
-    /// [#299](https://github.com/pgillet/hurray/issues/299). For the power-of-two widths
-    /// the two agree and there is nothing to choose.
+    /// `element-types.md § Buffer Size Calculation` gives the size as `⌈N / P⌉ × G` for `P`
+    /// elements per group of `G` bytes, so a 6-bit span of one element is 3 bytes and not
+    /// 1: an incomplete group is still "the final group of 3 bytes" whose unused high bits
+    /// must be zeroed, so the group has to be there. The section used to write that size as
+    /// `⌈N × 6 / 8⌉ = ⌈N / 4⌉ × 3`, whose two sides differ for every `N` that is not a
+    /// multiple of four — a defect this implementation reported and the specification has
+    /// since corrected ([#299](https://github.com/pgillet/hurray/issues/299)). For the
+    /// power-of-two widths the group is one byte and both forms agree.
     ///
     /// # Examples
     ///
