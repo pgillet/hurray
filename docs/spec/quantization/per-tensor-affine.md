@@ -40,9 +40,11 @@ x_real = scale * (q - zero_point)
 The subtraction `q - zero_point` is performed in signed 32-bit integer
 arithmetic. The result is then cast to `float32` and multiplied by `scale` in
 `float32` arithmetic. The real-valued element type produced by dequantization
-is `float32`. A consumer MAY further convert to `float64` or to a
-lower-precision float type; such conversion is out of scope for this
-specification.
+is `float32`. A consumer MAY further convert that result to `float64` or to a
+lower-precision float type; such a conversion is governed by
+`element-types.md` § Conversion Arithmetic — in particular, a wider target
+widens this `float32` result rather than recomputing the multiplication at a
+higher precision.
 
 `zero_point` is subtracted exactly as stored. See `quantization.md`
 § Zero-Point Convention for the normalization a writer MUST apply when

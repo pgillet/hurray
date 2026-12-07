@@ -168,7 +168,7 @@ The complete value map, per OCP MX v1.0 § 5.2, is:
 | `0x4`–`0x7` | positive normals: `(1 + mantissa / 2) * 2^(exponent - bias)` |
 | `0xC`–`0xF` | negative normals |
 
-Maximum representable value: `1.5 * 2^2 = 6.0`. There are no infinity or NaN representations; values outside `[-6.0, 6.0]` MUST be clamped by hardware.
+Maximum representable value: `1.5 * 2^2 = 6.0`. There are no infinity or NaN representations; **finite** values outside `[-6.0, 6.0]` MUST be clamped to the nearer endpoint. A NaN or an infinity has no image in this type at all: a conversion carrying one MUST be refused rather than clamped (see § Conversion Arithmetic § Non-Finite Values).
 
 Implementations MUST preserve all `float4_e2m1` bit patterns exactly during zero-copy interchange.
 
@@ -176,9 +176,9 @@ Implementations MUST preserve all `float4_e2m1` bit patterns exactly during zero
 
 **float6_e2m3 (`0x44`) and float6_e3m2 (`0x45`)**: Both are OCP MX Specification 6-bit floating-point formats. Each element occupies 6 bits.
 
-`float6_e2m3`: 1 sign bit, 2 exponent bits, 3 mantissa bits. Exponent bias is 1. Maximum representable value: `(1 + 7/8) * 2^(3-1) = 3.75`. Zero is represented by all-zero exponent and mantissa (sign-preserving). No infinity or NaN representations; out-of-range values MUST be clamped. Subnormals: exponent all-zero, mantissa non-zero → value = `(mantissa/8) * 2^(1-bias)`. Normative bit-pattern → value mapping per OCP MX v1.0 § 5.3.
+`float6_e2m3`: 1 sign bit, 2 exponent bits, 3 mantissa bits. Exponent bias is 1. Maximum representable value: `(1 + 7/8) * 2^(3-1) = 3.75`. Zero is represented by all-zero exponent and mantissa (sign-preserving). No infinity or NaN representations; **finite** out-of-range values MUST be clamped, and a conversion carrying a NaN or an infinity MUST be refused (see § Conversion Arithmetic § Non-Finite Values). Subnormals: exponent all-zero, mantissa non-zero → value = `(mantissa/8) * 2^(1-bias)`. Normative bit-pattern → value mapping per OCP MX v1.0 § 5.3.
 
-`float6_e3m2`: 1 sign bit, 3 exponent bits, 2 mantissa bits. Exponent bias is 3. Maximum representable value: `(1 + 3/4) * 2^(7-3) = 28.0`. Zero is represented by all-zero exponent and mantissa (sign-preserving). No infinity or NaN representations; out-of-range values MUST be clamped. Subnormals: exponent all-zero, mantissa non-zero → value = `(mantissa/4) * 2^(1-bias)`. Normative bit-pattern → value mapping per OCP MX v1.0 § 5.4.
+`float6_e3m2`: 1 sign bit, 3 exponent bits, 2 mantissa bits. Exponent bias is 3. Maximum representable value: `(1 + 3/4) * 2^(7-3) = 28.0`. Zero is represented by all-zero exponent and mantissa (sign-preserving). No infinity or NaN representations; **finite** out-of-range values MUST be clamped, and a conversion carrying a NaN or an infinity MUST be refused (see § Conversion Arithmetic § Non-Finite Values). Subnormals: exponent all-zero, mantissa non-zero → value = `(mantissa/4) * 2^(1-bias)`. Normative bit-pattern → value mapping per OCP MX v1.0 § 5.4.
 
 #### 6-bit packing
 
@@ -193,7 +193,7 @@ Four 6-bit elements are packed into 3 bytes using **LSB-first** order across byt
 
 When the total number of elements is not a multiple of 4, the unused high-order bits in the final group of 3 bytes MUST be set to `0x0`.
 
-Buffer size in bytes for `N` elements: `ceil(N * 6 / 8)` = `ceil(N / 4) * 3`.
+Buffer size in bytes for `N` contiguous elements: `ceil(N / 4) * 3` — a whole number of 3-byte groups. See § Buffer Size Calculation, which also states why `ceil(N * 6 / 8)` is not an equivalent expression.
 
 **Worked example.** Four 6-bit elements with bit patterns `0b000001`, `0b000010`, `0b000100`, `0b001000` (logical indices `0`, `1`, `2`, `3`) pack into bytes `B0`, `B1`, `B2` as follows.
 
@@ -338,17 +338,146 @@ For whole-byte types with bit width `W >= 8`, the minimum buffer size in bytes f
 buffer_size = N * (W / 8)
 ```
 
-For sub-byte types with bit width `B < 8`, the general minimum buffer size in bytes for a contiguous tensor with `N` total elements is:
+For sub-byte types with bit width `B < 8`, elements are packed in **groups**: `P` consecutive logical elements occupy `G` whole bytes, and a buffer MUST contain a whole number of groups. The minimum buffer size in bytes for a contiguous tensor with `N` total elements is:
 
 ```text
-buffer_size = ceil(N * B / 8)
+buffer_size = ceil(N / P) * G
 ```
 
-where `ceil` denotes the ceiling function (rounding up to the next integer).
+where `ceil` denotes the ceiling function (rounding up to the next integer) and `P` and `G` are fixed by the bit width:
 
-For sub-byte bit widths `B ∈ {1, 2, 4}` (i.e. `bool`, `int2`/`uint2`, `int4`/`uint4`/`float4_e2m1`), `8 / B` is an integer packing factor `P` and the formula reduces to the equivalent expression `ceil(N / P)`. For `B = 6` (`float6_e2m3` and `float6_e3m2`), the general form `ceil(N * 6 / 8) = ceil(N / 4) * 3` MUST be used, because four 6-bit elements pack into three bytes rather than into a whole number of elements per byte; see § Sub-Byte Floating-Point Types § 6-bit packing.
+| Bit width `B` | Types | `P` (elements per group) | `G` (bytes per group) |
+|---------------|-------|--------------------------|------------------------|
+| 1 | `bool` | 8 | 1 |
+| 2 | `int2`, `uint2` | 4 | 1 |
+| 4 | `int4`, `uint4`, `float4_e2m1` | 2 | 1 |
+| 6 | `float6_e2m3`, `float6_e3m2` | 4 | 3 |
 
-These formulas apply to contiguous (dense) layouts. For strided layouts, the buffer size depends on the strides; see `memory-layout.md`.
+An extension type declaring a sub-byte `bit_width` uses the row for that width; `metadata.md` § Extension Type Section permits `bit_width ∈ {1, 2, 4}`, so `G` is always 1 for one.
+
+For `B ∈ {1, 2, 4}` the group is a single byte, `P = 8 / B`, and the result is equal to `ceil(N * B / 8)`. For `B = 6` it is **not**: `ceil(N / 4) * 3` is normative and `ceil(N * 6 / 8)` MUST NOT be used, because it yields a partial group — the two expressions differ whenever `N mod 4` is 1 or 2 (for `N = 1` they give 3 and 1 respectively). Four 6-bit elements pack into three bytes rather than into a whole number of elements per byte; see § Sub-Byte Floating-Point Types § 6-bit packing.
+
+These formulas apply to contiguous (dense) layouts. For strided layouts, the buffer size depends on the strides — and for a packed type on where the group grid is anchored; see `memory-layout.md` § Element Address Computation and § Buffer Size for Packed Strided Layouts.
+
+## Conversion Arithmetic
+
+The sections above pin the bit patterns an element type stores. This section pins the
+**arithmetic of a conversion between representations**, which is a separate question: an
+unpinned rounding mode lets two conforming implementations produce different bytes for the
+same request, and a round-trip test cannot detect it, because a pair of symmetric errors
+cancels.
+
+These rules apply to every conversion that decodes values and re-encodes them:
+
+- a narrowing or widening floating-point cast;
+- an integer or `bool` cast;
+- the quantize and dequantize directions of every scheme in `quantization.md`;
+- the combination an overlay composite's `combine_op` performs (`layouts/composite.md`
+  § Composition Semantics).
+
+They do **not** apply to zero-copy interchange, which transports bit patterns without
+decoding them; the "MUST preserve all bit patterns exactly" requirements above continue to
+govern that case.
+
+**These rules constrain the observable result, not the technique.** An implementation MAY
+evaluate a conversion at a higher internal precision, vectorise it, or use a lookup table,
+provided every value it writes is identical to the value these rules specify.
+
+### Rounding
+
+A conversion whose target cannot represent the source value exactly MUST round to nearest,
+with ties to even. This governs every narrowing floating-point cast and the division by a
+scale in the quantize direction.
+
+### Overflow
+
+A **finite** source magnitude above the target's largest finite magnitude MUST produce:
+
+- the target's **infinity** of the source's sign, for a target that has one — `float16`,
+  `bfloat16`, `float32`, `float64`, `float8_e5m2`;
+- the target's **largest finite magnitude** of the source's sign, for a target that has no
+  infinity — `float8_e4m3`, `float4_e2m1`, `float6_e2m3`, `float6_e3m2`.
+
+The second case is the clamping already required of the sub-byte floating-point types,
+applied to the whole family that lacks an infinity.
+
+For an **integer** target, a source value outside the target's representable range MUST
+NOT be wrapped and MUST NOT be saturated: the conversion MUST be refused. Unlike a
+floating-point type, an integer type declares no out-of-range behaviour of its own, so
+either choice would be a loss belonging to the conversion rather than to the target — and
+an implementation cannot know which the caller intended. A conversion to an integer target
+is therefore admissible only once the source values are established to fit, which makes a
+widening integer cast (and `bool` to an integer type, mapping false to 0 and true to 1 as
+§ Boolean Type's bit values define) unconditionally exact and a narrowing one conditional
+on the data.
+
+### Subnormals and Signed Zero
+
+Subnormals MUST NOT be flushed to zero, in either direction. A source subnormal that the
+target represents exactly MUST be preserved exactly; one below the target's smallest
+subnormal MUST be rounded under § Rounding, which MAY yield a zero of the source's sign.
+
+Between floating-point types, signed zero MUST be preserved in both directions: a
+negative source value that rounds to zero MUST produce a negative zero. (No integer type
+and no quantization scheme's storage represents a signed zero, so the requirement does not
+reach them; a dequantized zero's sign is whatever the specified arithmetic produces.)
+
+### Non-Finite Values
+
+Each non-finite value is governed by whether the target represents **that** value, not by
+whether it represents non-finite values in general:
+
+- a **NaN** source MUST produce the target's **canonical quiet NaN** where the target has
+  one, and its payload bits MUST NOT be preserved — a payload cannot generally survive a
+  mantissa narrowing, and a partially preserved payload is worse than none
+  (`float8_e4m3`'s canonical NaN is `0x7F` or `0xFF`, per § Float8 Variants). Where the
+  target has no NaN, the conversion MUST be refused.
+- an **infinity** source MUST produce the target's infinity of the same sign where the
+  target has one. Where the target has no infinity, the conversion MUST be refused — this
+  includes a target that has a NaN but no infinity (`float8_e4m3`), because a NaN is not
+  an infinity and substituting one is as much a change of value as clamping is.
+
+A conversion MUST NOT substitute a finite value for a non-finite one. § Overflow's clamp
+applies to finite source values only: clamping an infinity to the target's largest finite
+magnitude, or to any other number, introduces a loss that belongs to the conversion path
+rather than to the target representation, and would let two tensors with identical
+descriptors carry different fidelity depending on how they were produced.
+
+The targets that represent neither value, and therefore accept no non-finite source at
+all, are `float4_e2m1`, `float6_e2m3`, `float6_e3m2`, and the storage of every
+quantization scheme in `quantization.md`: an affine scheme's storage is an integer type,
+NF4's grid is a table of finite values, and MXFP's shared exponent scales a finite storage
+value. For the same reason there is no scale to derive from data containing a non-finite
+value — the derived range would not be finite — so quantizing such data is refused rather
+than clamped.
+
+### Dequantization and Wider Targets
+
+Dequantization MUST produce the `float32` value its scheme specifies (`quantization.md`
+and the per-scheme sections under `quantization/`). A consumer that wants a wider
+floating-point type MUST **widen that `float32` result**, and MUST NOT recompute the
+dequantization at a higher precision. Recomputation is more accurate and is therefore a
+different value; an interchange format defines one logical value per descriptor.
+
+### Reproducibility
+
+A conversion MUST produce the same result on every platform, and the same result however
+the work is partitioned across threads. In particular, no fused multiply-add contraction,
+extended-precision accumulation, or reassociation may be observable in the value written.
+
+A consequence for an overlay composite, where this is the one place the format defines a
+computed value: the base and its corrections are added in the head's `type_tag`, in
+emission order, with each addition rounded under § Rounding. Accumulating in a wider type
+and narrowing once at the end is more accurate, and therefore produces a different value
+than the one `layouts/composite.md` defines.
+
+> **Note (non-normative):** None of the above is selectable. No descriptor field names a
+> rounding mode or a saturation policy, and none is proposed: a caller that wants
+> stochastic rounding, a different clamp, or a framework's bit-for-bit cast behaviour is
+> asking for a quantization library rather than for this format. These rules are written
+> against IEEE 754 and the OCP specifications, not against any implementation's output, so
+> a framework that flushes subnormals or canonicalises NaN differently will disagree in
+> exactly those cases.
 
 ## Interaction with Other Sections
 
