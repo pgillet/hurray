@@ -146,7 +146,11 @@ strides are expressed in **logical elements**, and the addressing below applies.
 format defines exactly one packing order per bit width and carries no descriptor field
 that could select another, so a packed extension type is packed and addressed exactly as a
 built-in type of the same bit width (`element-types.md` § Sub-Byte Integer Types § 4-bit
-packing, § 2-bit packing, § Boolean Type).
+packing, § 2-bit packing, § Boolean Type). There is always such a width to follow:
+`metadata.md` § Extension Type Section permits an extension type's sub-byte `bit_width` to
+be only 1, 2 or 4, and requires a reader to reject every other sub-byte width — 3, 5, 6
+and 7 included — so no extension type can declare a width the format has no packing order
+for. The 6-bit pair is reachable only as a built-in type.
 
 **The packing grid is anchored at `byte_offset`.** Let `B` be the element's bit width and
 
@@ -205,11 +209,34 @@ stride is negative, and the bits a stride of magnitude greater than 1 skips betw
 addressed elements — are **unspecified padding**. A writer is not required to zero them, and a
 reader MUST NOT depend on their value. This holds for every sub-byte bit width.
 
-The one exception is unchanged: the unused high-order bits of the **final packing group**
-MUST be set to `0x0` wherever `element-types.md` requires it — the unused high-order bits
-of the final byte for `bool`, 2-bit and 4-bit element counts that do not fill it, and the
-unused high-order bits of the final group of 3 bytes for a 6-bit count that is not a
-multiple of 4.
+The one exception is the **tail of the final packing group**, which MUST be set to `0x0`.
+`element-types.md` states that requirement over an element count — the unused high-order
+bits of the final byte for a `bool`, 2-bit or 4-bit count that does not fill it, and of the
+final group of 3 bytes for a 6-bit count that is not a multiple of 4 — which describes a
+**contiguous** tensor. An element count does not locate the tail of any other layout: a
+tensor of 4 `float6_e2m3` elements with stride 2 has a count divisible by 4 and still ends
+part-way through a group, and a tensor of 2 such elements with stride `-1` at
+`byte_offset = 1` has its last *addressed* element below its anchor while its final group
+lies above it.
+
+Stated over addresses, which does locate it: let `stored_end` be one past the last bit the
+layout stores, counted from the start of the buffer —
+
+- `anchor_bit + (offset_max + 1) * B` for a layout with no padding;
+- `anchor_bit +` the layout's own buffer size in bits for a layout with padding, whose
+  boundary tiles or unused curve cells are storage no index reaches
+  (`layouts/tiled.md` § Boundary Padding, `layouts/morton.md` § Buffer Size).
+
+Then the bits from `stored_end` up to the end of its final packing group,
+
+```text
+group_end = anchor_bit + ceil((stored_end - anchor_bit) / (P * B)) * 8 * G
+```
+
+MUST be `0x0`. For a contiguous tensor this is exactly `element-types.md`'s requirement.
+Everything else that belongs to no addressed element stays unspecified: the leading slack
+below the anchor, the interior holes a stride of magnitude above 1 leaves between
+elements, and a padded layout's own padding cells.
 
 > **Note (non-normative):** Sub-byte types are almost always used with contiguous
 > layouts. Strided sub-byte tensors are supported for completeness but require
