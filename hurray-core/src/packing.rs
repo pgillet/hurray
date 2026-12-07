@@ -152,9 +152,10 @@ impl SubByteWidth {
     /// elements per group of `G` bytes, so a 6-bit span of one element is 3 bytes and not
     /// 1: an incomplete group is still "the final group of 3 bytes" whose unused high bits
     /// must be zeroed, so the group has to be there. The section used to write that size as
-    /// `⌈N × 6 / 8⌉ = ⌈N / 4⌉ × 3`, whose two sides differ for every `N` that is not a
-    /// multiple of four — a defect this implementation reported and the specification has
-    /// since corrected ([#299](https://github.com/pgillet/hurray/issues/299)). For the
+    /// `⌈N × 6 / 8⌉ = ⌈N / 4⌉ × 3`, whose two sides differ whenever `N mod 4` is 1 or 2
+    /// (they agree for 0 and, coincidentally, for 3) — a defect this implementation
+    /// reported and the specification has since corrected
+    /// ([#299](https://github.com/pgillet/hurray/issues/299)). For the
     /// power-of-two widths the group is one byte and both forms agree.
     ///
     /// # Examples
@@ -465,6 +466,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `element-types.md § Buffer Size Calculation` is `⌈N / P⌉ × G`, and for the 6-bit
+    /// pair the per-element form `⌈N × 6 / 8⌉` is **not** an equivalent expression: it
+    /// differs whenever `N mod 4` is 1 or 2, agreeing only for 0 and 3. The section used
+    /// to assert the two were equal (#299), so this states the group form independently —
+    /// as a group count times three — and asserts the difference is real, which is what
+    /// stops the per-element form from being reintroduced as a simplification.
+    #[test]
+    fn the_six_bit_size_is_the_group_form_for_every_residue() {
+        let mut disagreements = 0;
+        for n in 0..41u64 {
+            // Counted, not computed with the same `div_ceil` the implementation uses:
+            // one group begins at every fourth element, and each is three bytes.
+            let groups = (0..n).step_by(4).count() as u64;
+            let group_form = groups * 3;
+            for ty in [ElementType::Float6E2M3, ElementType::Float6E3M2] {
+                assert_eq!(crate::buffer_size_bytes(ty, n), group_form, "{ty:?} × {n}");
+            }
+            // A whole group is present even for one element, which is what the final
+            // group's zeroing requirement needs: three bytes, not one.
+            let per_element_form = (n * 6).div_ceil(8);
+            match n % 4 {
+                0 | 3 => assert_eq!(per_element_form, group_form, "N = {n}"),
+                _ => {
+                    assert!(per_element_form < group_form, "N = {n}");
+                    disagreements += 1;
+                }
+            }
+        }
+        assert_eq!(disagreements, 20, "two residues of four, over 0..41");
     }
 
     /// The invariant `SubByteWidth` exists for must survive the wire, not only the

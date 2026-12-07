@@ -115,7 +115,7 @@ Packing rule: logical element at index `i` within a group of 8 is stored in bit 
 - A bit value of `0x1` represents **true**.
 - A bit value of `0x0` represents **false**.
 
-When the total number of boolean elements is not a multiple of 8, the remaining high-order bits in the final byte MUST be set to `0x0`.
+When the total number of boolean elements in a contiguous tensor is not a multiple of 8, the remaining high-order bits in the final byte MUST be set to `0x0`. For any other layout the same tail is located by address rather than by count; see `memory-layout.md` § Sub-Byte Types § Padding bits.
 
 **Example:** A 1-D boolean tensor with shape `[5]` and values `[true, false, true, true, false]` is stored as a single byte: `0x0D` (binary `00001101`). Bits 5, 6, and 7 are padding and MUST be zero.
 
@@ -191,7 +191,7 @@ Four 6-bit elements are packed into 3 bytes using **LSB-first** order across byt
 | `4k+2` | bits [7:4] of `B1`, bits [1:0] of `B2` |
 | `4k+3` | bits [7:2] of `B2` |
 
-When the total number of elements is not a multiple of 4, the unused high-order bits in the final group of 3 bytes MUST be set to `0x0`.
+When the total number of elements in a contiguous tensor is not a multiple of 4, the unused high-order bits in the final group of 3 bytes MUST be set to `0x0`. For any other layout, see `memory-layout.md` § Sub-Byte Types § Padding bits.
 
 Buffer size in bytes for `N` contiguous elements: `ceil(N / 4) * 3` — a whole number of 3-byte groups. See § Buffer Size Calculation, which also states why `ceil(N * 6 / 8)` is not an equivalent expression.
 
@@ -251,7 +251,7 @@ Two 4-bit elements are packed per byte. The element at even logical index `2k` o
 
 **`uint4`** values are unsigned. The valid bit patterns are `0x0` through `0xF`, representing values 0 through 15.
 
-When the total number of 4-bit elements is odd, the high nibble of the final byte MUST be set to `0x0`.
+When the total number of 4-bit elements in a contiguous tensor is odd, the high nibble of the final byte MUST be set to `0x0`. For any other layout, see `memory-layout.md` § Sub-Byte Types § Padding bits.
 
 **Example:** A 1-D `uint4` tensor with shape `[3]` and values `[5, 12, 3]` is stored as two bytes. Byte 0: element 0 in low nibble, element 1 in high nibble = `0xC5`. Byte 1: element 2 in low nibble, padding in high nibble = `0x03`.
 
@@ -270,7 +270,7 @@ Four 2-bit elements are packed per byte. The element at logical index `4k + j` (
 
 **`uint2`** values are unsigned. The valid bit patterns are `0b00` (0), `0b01` (1), `0b10` (2), `0b11` (3).
 
-When the total number of 2-bit elements is not a multiple of 4, the unused high-order bits in the final byte MUST be set to `0x0`.
+When the total number of 2-bit elements in a contiguous tensor is not a multiple of 4, the unused high-order bits in the final byte MUST be set to `0x0`. For any other layout, see `memory-layout.md` § Sub-Byte Types § Padding bits.
 
 **Example:** A 1-D `uint2` tensor with shape `[3]` and values `[3, 1, 2]` is stored as one byte. Element 0 in bits [1:0] = `0b11`, element 1 in bits [3:2] = `0b01`, element 2 in bits [5:4] = `0b10`, padding in bits [7:6] = `0b00`. Result: `0x27` (binary `00100111`).
 
@@ -367,15 +367,43 @@ unpinned rounding mode lets two conforming implementations produce different byt
 same request, and a round-trip test cannot detect it, because a pair of symmetric errors
 cancels.
 
-These rules apply to every conversion that decodes values and re-encodes them:
+This section defines the arithmetic of a conversion an implementation performs. It does
+**not** require any implementation to offer a particular conversion; which ones a given
+implementation offers is its own documentation's to state.
 
-- a narrowing or widening floating-point cast;
-- an integer or `bool` cast;
-- the quantize and dequantize directions of every scheme in `quantization.md`;
-- the combination an overlay composite's `combine_op` performs (`layouts/composite.md`
-  § Composition Semantics).
+The conversions governed, and the rule for each:
 
-They do **not** apply to zero-copy interchange, which transports bit patterns without
+| Conversion | Rule |
+|------------|------|
+| float → float | § Rounding, § Overflow, § Subnormals and Signed Zero, § Non-Finite Values |
+| integer → integer (either signedness) | Exact where the target represents the value; **refused** otherwise. No rounding arises: an integer value is representable or it is not. |
+| `bool` → integer | Exact: false is 0, true is 1 (§ Boolean Type). |
+| integer → float | § Rounding. Exact while the value's magnitude is below `2^(p+1)` for a target with `p` significand bits, and rounded above it. |
+| quantize / dequantize, every scheme in `quantization.md` | Those sections' formulas, under § Rounding, § Non-Finite Values and § Dequantization and Wider Targets. |
+| an overlay composite's `combine_op` | § Rounding and § Reproducibility, evaluated in the head's `type_tag` (`layouts/composite.md` § Composition Semantics). |
+| `complex64` ↔ `complex128` | The rules for the component type, applied to the real and imaginary parts independently. |
+
+An integer → integer conversion is exact for **every** value, and therefore never refused,
+exactly when the target's range contains the source type's entire range: `int8` → `int32`
+always succeeds, while `int8` → `uint16` succeeds only for a non-negative value and
+`uint8` → `int8` only for a value at most 127. Bit width alone does not decide it, so a
+widening conversion is not automatically exact.
+
+Three operations that look like conversions are **not** governed here, because no
+arithmetic makes them value-preserving:
+
+- **float → integer.** Without a scale this is quantization with a scale of 1, and it
+  belongs to the quantization path (`quantization.md`), where the scale, the rounding and
+  the zero point are all stated. An implementation MUST NOT round a float into an integer
+  target as if it were a cast: `2.5` to `int8`, `127.4` to `int8` and `-0.4` to `uint8`
+  have no answer this section gives.
+- **integer → `bool`.** A predicate, not a representation: it maps many values to one.
+  (`bool` → integer is a conversion, and exact.)
+- **Reinterpreting a signed integer's bits as unsigned** at the same width. `-1` and `255`
+  are not the same number, so this changes the logical value; a *value-preserving*
+  signed-to-unsigned conversion is the integer → integer row above.
+
+None of the rules apply to zero-copy interchange, which transports bit patterns without
 decoding them; the "MUST preserve all bit patterns exactly" requirements above continue to
 govern that case.
 
@@ -391,15 +419,30 @@ scale in the quantize direction.
 
 ### Overflow
 
-A **finite** source magnitude above the target's largest finite magnitude MUST produce:
+Overflow is decided **after** rounding, not by comparing the source magnitude against the
+target's largest finite value. § Rounding is applied first, as if the target's exponent
+range were unbounded; let `emax` be the target's largest exponent, so that `2^(emax+1)` is
+the first magnitude its format cannot reach. A **finite** source value whose rounded
+magnitude is at least `2^(emax+1)` overflows, and MUST produce:
 
 - the target's **infinity** of the source's sign, for a target that has one — `float16`,
   `bfloat16`, `float32`, `float64`, `float8_e5m2`;
 - the target's **largest finite magnitude** of the source's sign, for a target that has no
-  infinity — `float8_e4m3`, `float4_e2m1`, `float6_e2m3`, `float6_e3m2`.
+  infinity — `float8_e4m3`, `float4_e2m1`, `float6_e2m3`, `float6_e3m2`. This is the
+  clamping already required of the sub-byte floating-point types, applied to the whole
+  family that lacks an infinity.
 
-The second case is the clamping already required of the sub-byte floating-point types,
-applied to the whole family that lacks an infinity.
+A finite source value above the target's largest finite magnitude but below that threshold
+does **not** overflow: it rounds to the largest finite magnitude under § Rounding, which is
+the nearest value the target has.
+
+> **Note (non-normative):** The distinction is the whole of IEEE 754's overflow rule and is
+> easy to state backwards. Converting to `float16`, whose largest finite value is 65504 and
+> whose `2^(emax+1)` is 65536, the threshold is the midpoint 65520: 65505 and 65519 both
+> round to **65504**, while 65520 and anything above round to **infinity** — ties to even
+> taking 65520 upward, 65536 having the even significand. A rule written as "above 65504
+> becomes infinity" would require an infinity for 65505, which no ordinary hardware cast
+> produces.
 
 For an **integer** target, a source value outside the target's representable range MUST
 NOT be wrapped and MUST NOT be saturated: the conversion MUST be refused. Unlike a
@@ -428,10 +471,25 @@ Each non-finite value is governed by whether the target represents **that** valu
 whether it represents non-finite values in general:
 
 - a **NaN** source MUST produce the target's **canonical quiet NaN** where the target has
-  one, and its payload bits MUST NOT be preserved — a payload cannot generally survive a
-  mantissa narrowing, and a partially preserved payload is worse than none
-  (`float8_e4m3`'s canonical NaN is `0x7F` or `0xFF`, per § Float8 Variants). Where the
-  target has no NaN, the conversion MUST be refused.
+  one, which is one bit pattern and not a family: neither the payload bits nor the **sign**
+  of the source NaN is preserved. A payload cannot generally survive a mantissa narrowing,
+  and a partially preserved payload is worse than none; a NaN's sign carries no more
+  meaning than its payload, IEEE 754 leaves the sign of a NaN result unspecified, and a
+  canonical content digest over a logical value must not depend on either. Where the target
+  has no NaN, the conversion MUST be refused.
+
+  | Target | Canonical quiet NaN |
+  |--------|---------------------|
+  | `float64` | `0x7FF8000000000000` |
+  | `float32` | `0x7FC00000` |
+  | `float16` | `0x7E00` |
+  | `bfloat16` | `0x7FC0` |
+  | `float8_e5m2` | `0x7E` |
+  | `float8_e4m3` | `0x7F` |
+  | `complex64`, `complex128` | the component type's pattern, in the affected component |
+
+  `float8_e8m0` is a scale type whose only NaN pattern, `0xFF`, MUST NOT appear as a data
+  value (§ Float8 Variants), so it is a target with no NaN.
 - an **infinity** source MUST produce the target's infinity of the same sign where the
   target has one. Where the target has no infinity, the conversion MUST be refused — this
   includes a target that has a NaN but no infinity (`float8_e4m3`), because a NaN is not
@@ -461,9 +519,19 @@ different value; an interchange format defines one logical value per descriptor.
 
 ### Reproducibility
 
-A conversion MUST produce the same result on every platform, and the same result however
-the work is partitioned across threads. In particular, no fused multiply-add contraction,
-extended-precision accumulation, or reassociation may be observable in the value written.
+A conversion MUST produce, for every addressed element, the same value on every platform
+and the same value however the work is partitioned across threads. In particular, no fused
+multiply-add contraction, extended-precision accumulation, or reassociation may be
+observable in a value written.
+
+This is a requirement about **values and their encodings**, which is what interoperability
+rests on, and it is deliberately not a claim about whole buffers: bits that belong to no
+addressed element are unspecified (`memory-layout.md` § Sub-Byte Types § Padding bits for
+the packed case, and the per-layout sections for a padded layout's own cells), and a
+conversion leaves them as it found them. Two runs therefore produce byte-identical buffers
+when — and only when — their destinations started out identical, which is the form the
+invariant takes for an implementation comparing a parallel run against a serial one over
+one destination.
 
 A consequence for an overlay composite, where this is the one place the format defines a
 computed value: the base and its corrections are added in the head's `type_tag`, in

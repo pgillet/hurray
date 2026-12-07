@@ -261,17 +261,30 @@ workspace share one version and are released together.
   two implementations now agree where they previously could not.
 
   `element-types.md` gains a **§ Conversion Arithmetic**: round-to-nearest-ties-to-even for
-  every narrowing float cast and for the quantize direction's divide, overflow to an
-  infinity where the target has one and to the largest finite magnitude where it does not,
-  subnormals never flushed, signed zero preserved, a NaN becoming the target's canonical
-  quiet NaN with its payload dropped, and a conversion **refused** rather than clamped when
-  the target represents no non-finite value at all (`float4_e2m1`, the `float6` pair, and
-  every quantization scheme's storage). Dequantization produces the `float32` value its
-  scheme specifies and a wider target widens that result rather than recomputing it. The
-  rules constrain the observable result, not the technique. The clamping rules of the
-  sub-byte float types are correspondingly qualified as applying to **finite** values, and
-  `per-tensor-affine.md` no longer declares conversion away from the dequantized `float32`
-  out of scope.
+  every narrowing float cast and for the quantize direction's divide; **overflow decided
+  after rounding**, at IEEE 754's threshold of `2^(emax+1)` rather than at the target's
+  largest finite value (65505 to `float16` is 65504, not an infinity), producing an infinity
+  where the target has one and the largest finite magnitude where it does not; subnormals
+  never flushed; signed zero preserved between float types; a NaN becoming the target's
+  **one** canonical quiet NaN, neither payload nor **sign** preserved, with the bit pattern
+  tabulated per type; and a conversion **refused** rather than clamped when the target
+  represents that non-finite value at all (so `float8_e4m3`, which has a NaN and no
+  infinity, takes a NaN and refuses an infinity). Dequantization produces the `float32`
+  value its scheme specifies and a wider target widens that result rather than recomputing
+  it. The rules constrain the observable result, not the technique — and the result they
+  constrain is every addressed element's value, not a whole buffer, since bits belonging to
+  no element are unspecified.
+
+  Which conversions those rules govern is now a table rather than an implication, with the
+  three that look like conversions and are not: **float to integer** is quantization with a
+  scale and belongs to `quantization.md` (so `2.5` to `int8` has no answer here), **integer
+  to `bool`** is a predicate, and reinterpreting a signed integer's bits as unsigned changes
+  the value. An integer conversion rounds nothing — it is exact or refused — and is exact
+  for every value exactly when the target's range contains the source type's whole range,
+  so `int8` to `uint16` is conditional on the data despite being wider. The clamping rules
+  of the sub-byte float types are correspondingly qualified as applying to **finite**
+  values, and `per-tensor-affine.md` no longer declares conversion away from the dequantized
+  `float32` out of scope.
 
   The 6-bit buffer size was written as `⌈N × 6 / 8⌉ = ⌈N / 4⌉ × 3`, whose two sides differ
   whenever `N mod 4` is 1 or 2. The **group** form is normative and the per-element form
@@ -283,7 +296,11 @@ workspace share one version and are released together.
   buffer is `byte_offset + ⌈(offset_max + 1) / P⌉ × G` bytes and a reversed two-element
   `float6` tensor needs four of them. Bits belonging to no addressed element are
   unspecified padding — a writer need not clear them and a reader MUST NOT depend on them —
-  except the final packing group's unused high bits, which MUST still be zero.
+  except the tail of the final packing group, which MUST still be zero and is now located
+  **by address** rather than by element count: a count locates it only for a contiguous
+  tensor, and four `float6` elements with stride 2 have a count divisible by four while
+  ending part-way through a group. `element-types.md`'s count-based statements are marked
+  as the contiguous case.
 - **`hurray_transcode::Target::requested_layout` returns an `Option`**, every field of a
   `Target` now being optional. A caller asking only for a re-placement would otherwise have
   to restate a layout it is not changing — and a layout it can restate wrongly, turning a

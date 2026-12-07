@@ -1155,6 +1155,115 @@ fn a_packed_run_reports_volume_and_not_allocated_storage() {
     }
 }
 
+// ── A stride that skips: interior holes and a partial final group ─────────────
+
+/// A stride of magnitude above 1 leaves **holes** between its addressed elements, and the
+/// element *count* then says nothing about where the buffer's own tail begins. Four 6-bit
+/// elements with stride 2 are a count divisible by 4 whose last addressed element still
+/// sits part-way through a group — so `element-types.md`'s count-based padding rule, which
+/// describes a contiguous tensor, cannot locate the tail here and
+/// `memory-layout.md § Sub-Byte Types § Padding bits` states it over addresses instead.
+///
+/// The three regions this test separates, because each has a different rule: the tail above
+/// the last stored bit MUST be zero, an interior hole is unspecified padding and is left
+/// exactly as the caller allocated it, and every addressed element is present. A conversion
+/// that cleared the holes as well would pass a "tail is zero" assertion and still be wrong.
+#[test]
+fn a_skipping_stride_clears_its_tail_and_keeps_its_holes() {
+    // (dims, target strides, expected destination bytes, expected output byte_offset)
+    //
+    // 6-bit, dims [4] stride 2: offsets 0, 2, 4, 6 — stored end 7 × 6 = 42 bits, which
+    // completes two 3-byte groups (48 bits), so 6 bytes with 6 tail bits to clear.
+    // 6-bit, dims [3] stride 3: offsets 0, 3, 6 — the same 42 bits from three elements.
+    // 6-bit, dims [3] stride -2: offsets 0, -2, -4 — reach 24 bits below the base, so a
+    // 3-byte base, and one element above it completes one group: 6 bytes at offset 3.
+    // 4-bit, dims [4] stride 2: offsets 0, 2, 4, 6 — stored end 28 bits, 4 bytes, and the
+    // tail is the high nibble of the last byte.
+    // (element type, bit width, dims, target strides, destination bytes, output offset)
+    type Case = (ElementType, u32, &'static [u64], Vec<i64>, u64, u64);
+    let cases: [Case; 5] = [
+        (ElementType::Float6E2M3, 6, &[4], vec![2], 6, 0),
+        (ElementType::Float6E3M2, 6, &[3], vec![3], 6, 0),
+        (ElementType::Float6E2M3, 6, &[3], vec![-2], 6, 3),
+        (ElementType::Int4, 4, &[4], vec![2], 4, 0),
+        (ElementType::Bool, 1, &[4], vec![3], 2, 0),
+    ];
+    for (elem, bits, dims, strides, bytes, byte_offset) in &cases {
+        let label = format!("{elem:?} {dims:?} strides {strides:?}");
+        let count: u64 = dims.iter().product();
+        let source_bytes = buffer_size_bytes(*elem, count);
+        let source = every_encoding(*bits, count, source_bytes);
+        let source_descriptor =
+            descriptor(*elem, dims, LayoutDescriptor::RowMajor, source_bytes, 0);
+        let target = strided(strides.clone());
+        let plan = ready(&source_descriptor, target.clone());
+        let destination = plan.destinations(0)[0];
+        let out_byte_offset = plan.outputs()[0].byte_offset;
+        assert_eq!(
+            (destination.byte_size, out_byte_offset),
+            (*bytes, *byte_offset),
+            "{label}"
+        );
+
+        let (out, initial) = run_into_dirty(&plan, &source);
+
+        // Every addressed element arrived, read back by the specification's placement.
+        let offsets: Vec<i64> = indices(dims)
+            .iter()
+            .map(|index| offset_of(&target, dims, index))
+            .collect();
+        for (index, &offset) in indices(dims).iter().zip(offsets.iter()) {
+            assert_eq!(
+                spec_read(&out, out_byte_offset, offset, *bits),
+                spec_read(
+                    &source,
+                    0,
+                    offset_of(&LayoutDescriptor::RowMajor, dims, index),
+                    *bits
+                ),
+                "{label}: element {index:?}"
+            );
+        }
+
+        // The bits an addressed element owns, so the two assertions below can speak about
+        // the bits none of them does.
+        let mut owned = vec![false; (destination.byte_size * 8) as usize];
+        for &offset in &offsets {
+            let start = (out_byte_offset as i64 * 8 + offset * i64::from(*bits)) as u64;
+            for bit in start..start + u64::from(*bits) {
+                owned[bit as usize] = true;
+            }
+        }
+
+        // The tail above the last stored bit: zero, to the end of the final group.
+        let stored_end = stored_end_bits(&target, dims, out_byte_offset, *bits);
+        for bit in stored_end..destination.byte_size * 8 {
+            assert!(
+                out[(bit / 8) as usize] & (1 << (bit % 8)) == 0,
+                "{label}: tail bit {bit} is set"
+            );
+        }
+
+        // Every other bit no element owns — the holes the stride skips, and any slack below
+        // the lowest element — is exactly what the caller allocated. This is the half a
+        // tail-only assertion misses: a hole is unspecified padding, not storage to clear.
+        let mut holes = 0;
+        for bit in 0..stored_end {
+            if owned[bit as usize] {
+                continue;
+            }
+            holes += 1;
+            let mask = 1u8 << (bit % 8);
+            assert_eq!(
+                out[(bit / 8) as usize] & mask,
+                initial[(bit / 8) as usize] & mask,
+                "{label}: hole bit {bit} was written"
+            );
+        }
+        assert!(holes > 0, "{label}: no hole, so the test proves nothing");
+    }
+}
+
 // ── Negative strides against 6-bit packing groups ─────────────────────────────
 
 /// The combination worth its own tests: signed addressing, a byte-aligned base, a physical
