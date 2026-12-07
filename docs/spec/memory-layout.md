@@ -108,8 +108,12 @@ the dimension's size is not statically known and MUST be resolved before use.
 - **`byte_offset`** (`uint64`): offset in bytes from the start of buffer 0 to the
   element at logical index `[0, 0, ..., 0]`. MUST be ≤ the buffer's byte size.
 
-For sub-byte types (`bool`, `int4`, `uint4`, `int2`, `uint2`), `byte_offset` MUST
-point to a byte boundary.
+For **sub-byte element types** — every type whose bit width is less than 8, which is
+`bool`, `int2`, `uint2`, `int4`, `uint4`, `float4_e2m1`, `float6_e2m3`, `float6_e3m2`, and
+any extension type declaring `bit_width < 8` (`metadata.md` § Extension Type Section) —
+`byte_offset` MUST point to a byte boundary. The element at logical index `[0, 0, ..., 0]`
+therefore begins at bit position 0 of that byte, and that byte anchors the type's packing
+grid; see § Element Address Computation § Sub-Byte Types.
 
 For **sparse layouts** (COO, CSR, CSC, CSF, and future sparse tags) and **indirect
 layouts** (block-paged, and future indirect tags), the concept of a "first element at
@@ -135,37 +139,116 @@ byte_address = byte_offset + offset * (bit_width / 8)
 
 ### Sub-Byte Types
 
-For sub-byte types (`bool`, `int4`, `uint4`, `int2`, `uint2`), strides are expressed
-in **logical elements**. Given a linear element offset `offset`:
+For every **sub-byte element type** — every type whose bit width is less than 8, which is
+`bool`, `int2`, `uint2`, `int4`, `uint4`, `float4_e2m1`, `float6_e2m3`, `float6_e3m2`, and
+any extension type declaring `bit_width < 8` (`metadata.md` § Extension Type Section) —
+strides are expressed in **logical elements**, and the addressing below applies. The
+format defines exactly one packing order per bit width and carries no descriptor field
+that could select another, so a packed extension type is packed and addressed exactly as a
+built-in type of the same bit width (`element-types.md` § Sub-Byte Integer Types § 4-bit
+packing, § 2-bit packing, § Boolean Type).
 
-- **Packing factor** `P`: elements per byte (8 for `bool`, 2 for 4-bit, 4 for 2-bit).
-- **Bit width** `B`: bits per element (1, 4, or 2).
-- **Byte index**: `byte_offset + floor(offset / P)`.
-- **Bit position within byte**: `(offset mod P) * B` (counting from LSB).
+**The packing grid is anchored at `byte_offset`.** Let `B` be the element's bit width and
 
-For strided layouts with sub-byte types, strides are in logical elements; the
-implementation MUST compute the linear element offset using the strides, then apply
-the packing formula above.
+```text
+anchor_bit = byte_offset * 8
+```
+
+which is exact, because § byte_offset requires a sub-byte tensor's `byte_offset` to point
+at a byte boundary. The element at linear element offset `offset` — computed from the
+strides by the layout's own addressing formula — occupies the `B` bits
+
+```text
+[anchor_bit + offset * B, anchor_bit + offset * B + B)
+```
+
+counting bits from the start of the buffer, LSB-first within each byte. For a bit width
+that divides 8, this is equivalent to the packing-factor form: with `P = 8 / B` elements
+per byte, the element lies in byte `byte_offset + floor(offset / P)` at bit position
+`(offset mod P) * B` from that byte's LSB.
+
+`offset` **MAY be negative**, because a negative stride makes element `[0, 0, ..., 0]`
+something other than the lowest address the tensor occupies (`layouts/strided.md`). The
+division and the modulo above are therefore floored (toward negative infinity) rather than
+truncated, so that `offset = -1` with `P = 2` denotes the high nibble of the byte below
+`byte_offset`, not the low nibble above it.
+
+An implementation MUST NOT re-anchor the grid, for any stride sign: in particular, a
+layout with a negative stride is **not** anchored at the lowest address it occupies.
+`byte_offset` is the only anchor the descriptor names — it is defined as the address of
+element `[0, 0, ..., 0]` — and two implementations that chose differently would write
+different bytes for the same logical tensor and could not read each other's buffers.
+
+#### 6-bit types
+
+The 6-bit types (`float6_e2m3`, `float6_e3m2`) pack 4 elements into 3 bytes, so their bit
+width does not divide 8 and the per-byte packing-factor form above does not apply to them:
+there is no fixed bit position within a byte. The general bit-address form does apply, and
+is how a 6-bit element is located:
+
+- the element at linear offset `offset` occupies bits
+  `[anchor_bit + offset * 6, anchor_bit + offset * 6 + 6)`;
+- equivalently, it is element `offset mod 4` of **group** `floor(offset / 4)` — both
+  floored, as above — where group `g` is the 3 bytes beginning at
+  `byte_offset + g * 3`, and the bit layout within a group is normative in
+  `element-types.md` § Sub-Byte Floating-Point Types § 6-bit packing.
+
+An element's field MAY cross a byte boundary, so a reader MUST assemble it from the bytes
+the range above spans, and a writer MUST leave the bits of that range's bytes which belong
+to other elements unchanged.
+
+#### Padding bits
+
+Bits inside the buffer that belong to no addressed element — for example the bits below
+the lowest addressed element, where `byte_offset` leaves room beneath the tensor or a
+stride is negative, and the bits a stride of magnitude greater than 1 skips between
+addressed elements — are **unspecified padding**. A writer is not required to zero them, and a
+reader MUST NOT depend on their value. This holds for every sub-byte bit width.
+
+The one exception is unchanged: the unused high-order bits of the **final packing group**
+MUST be set to `0x0` wherever `element-types.md` requires it — the unused high-order bits
+of the final byte for `bool`, 2-bit and 4-bit element counts that do not fill it, and the
+unused high-order bits of the final group of 3 bytes for a 6-bit count that is not a
+multiple of 4.
 
 > **Note (non-normative):** Sub-byte types are almost always used with contiguous
 > layouts. Strided sub-byte tensors are supported for completeness but require
 > bit-level manipulation per element. Writers SHOULD prefer contiguous layouts for
 > sub-byte data.
 
-> **Note (non-normative):** The 6-bit types (`float6_e2m3`, `float6_e3m2`) pack 4
-> elements per 3 bytes (see `element-types.md` § Buffer Size Calculation). However,
-> because their bit width (6) does not divide evenly into 8 bits, the standard
-> sub-byte bit-addressing model (where bit position within a byte is well-defined)
-> does not apply cleanly. Elements are always addressed at the group level (3 bytes
-> per group of 4 elements); individual element extraction within a group is defined
-> by the bit layout in `element-types.md` § Encoding but is not generalised here.
+#### Buffer Size for Packed Strided Layouts
 
-Accordingly, 6-bit types (`float6_e2m3`, `float6_e3m2`) MUST be accessed at the group
-level — one group is 4 elements packed into 3 bytes — and an implementation MUST NOT apply
-the single-element byte/bit-addressing model of § Sub-Byte Types to them. Single-element
-extraction within a group is defined normatively by `element-types.md` § Encoding and is
-intentionally not generalised into a layout addressing formula here; that encoding is
-sufficient for implementors.
+`element-types.md` § Buffer Size Calculation gives the buffer size of a **contiguous**
+packed tensor, `ceil(N / P) * G` bytes for `P` elements per group of `G` bytes. For any
+other layout the size follows from the grid anchored above. Element `[0, 0, ..., 0]` is at
+offset 0 and, for a tensor with at least one element, is always addressed — so the highest
+addressed offset `offset_max` is never negative, and the buffer size in bytes MUST be at
+least:
+
+```text
+buffer_size = byte_offset + ceil((offset_max + 1) / P) * G
+```
+
+Whole groups are counted **upward from the anchor**, which is what leaves the final group
+present for the zeroing requirement above; the slack below the anchor is counted by
+`byte_offset` itself, in bytes. A padded layout (`layouts/tiled.md`, `layouts/morton.md`)
+needs its own buffer size, which is larger; this is a lower bound.
+
+The layout MUST NOT reach below its buffer either: writing `offset_min` for the lowest
+addressed offset, the bit `anchor_bit + offset_min * B` MUST NOT be negative. A reader MUST
+reject a descriptor that violates either constraint.
+
+A tensor with **zero elements** addresses nothing, so neither bound applies to it: its
+buffer MUST still reach its `byte_offset`, which `metadata.md` § byte_offset requires to be
+within buffer 0 whether or not an element follows it, and needs nothing beyond it.
+
+> **Note (non-normative):** For a contiguous tensor `byte_offset` is 0 and
+> `offset_max = N - 1`, so this reduces to `ceil(N / P) * G` and the two statements agree.
+> Where they differ is a reversed axis: two `float6_e2m3` elements with stride `-1` at
+> `byte_offset = 1` need 4 bytes, not 3 — element `[0]` sits at bit 8 and its group runs to
+> bit 32, while element `[1]` sits at bits 2 to 8, below the anchor. Anchoring at the
+> lowest addressed element instead would save that byte, which is not a reason to introduce
+> a second addressing convention.
 
 ---
 
@@ -176,7 +259,8 @@ sufficient for implementors.
 - For tiled layouts, each tile's data SHOULD start at a naturally aligned boundary.
   Writers SHOULD insert inter-tile padding when needed; tile stride values MUST
   account for any padding.
-- For sub-byte types, `byte_offset` MUST be byte-aligned.
+- For sub-byte element types (any type whose bit width is less than 8, extension types
+  included), `byte_offset` MUST be byte-aligned.
 - Page-aligned buffers (typically 4096 bytes) SHOULD be used when the tensor is shared
   across processes or with GPU devices. See `buffer-protocol.md`.
 

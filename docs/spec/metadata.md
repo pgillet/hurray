@@ -110,8 +110,11 @@ For a scalar tensor (`rank = 0`), this field is absent (zero bytes).
 element at logical index `[0, 0, ..., 0]`. MUST be less than or equal to the byte
 size of buffer 0.
 
-For sub-byte types (`bool`, `int4`, `uint4`, `int2`, `uint2`), `byte_offset` MUST
-point to a byte boundary. The first element begins at bit 0 of that byte.
+For sub-byte element types — every type whose bit width is less than 8, extension types
+declaring `bit_width < 8` included (see § Extension Type Section) — `byte_offset` MUST
+point to a byte boundary. The first element begins at bit 0 of that byte, which anchors
+the type's packing grid for every layout; see `memory-layout.md` § Element Address
+Computation § Sub-Byte Types.
 
 ---
 
