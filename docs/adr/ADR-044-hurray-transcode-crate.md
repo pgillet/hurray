@@ -410,12 +410,33 @@ inline in its own task; a caller that wants the cores calls
 as a possibility instead of being foreclosed by a dependency.
 
 Two notes on partitioning, because the easy cases hide a hard one. Layout permutations,
-casts, packing and quantization partition by output region trivially. Sparse → dense
+casts and quantization partition by output region trivially. Sparse → dense
 partitions by output region, and CSR/CSC/CSF by row or fiber, cleanly. **Dense → sparse
 does not partition without the survey**: each chunk's output offset is the exclusive prefix
 sum of the per-chunk counts, so the survey that sizes the output is also what makes the run
 parallel. One mechanism, two jobs — which is the argument for admitting it in § 4 rather
 than hiding it.
+
+> **Amended 2026-12-07 ([#301](https://github.com/pgillet/hurray/issues/301)):**
+> **packing was in the "partition trivially" list above, and does not belong there.** The
+> invariant is byte-identical output, so the unit a worker must exclusively own is every
+> **destination byte it may modify** — not every destination element. For a whole-byte
+> element type the two coincide. For a packed destination they do not: two logically
+> distinct elements share a byte, writing one is a read-modify-write of that byte, and two
+> items that touch one byte race even when the bits each writes are disjoint. Cross-byte
+> fields (a 6-bit element spans two bytes) and the final group's tail clearing are part of
+> the same obligation. A partition of the logical cover does not control which bytes an
+> item touches, because the destination's addressing is not the cover's order — a
+> column-major destination scatters one item's elements across the whole buffer.
+>
+> Pass 2b therefore gives a plan that **produces** a packed destination exactly **one**
+> work item, reported as such by `work_item_count()`, rather than adding a lock, an atomic,
+> or a second write path. An all-alias plan is unaffected: it carries no work at all (§ 5).
+> [#296](https://github.com/pgillet/hurray/issues/296) is where a real partition becomes
+> possible — planned traversal order is what lets the cut fall on destination byte
+> boundaries instead of on cover indices. The invariant itself is untouched, and this ADR
+> stays Accepted: what was overstated is only how easily a packed conversion is cut into
+> items.
 
 **Finding, routed below:** `rayon` is today an *unconditional* dependency of
 `hurray-core` and appears nowhere in `hurray-core/src`. This crate is where that dependency
