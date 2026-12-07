@@ -252,6 +252,38 @@ workspace share one version and are released together.
 
 ### Changed
 
+- **Specification: the arithmetic of a conversion is pinned, and the packed addressing
+  rules say what they only implied**
+  ([#278](https://github.com/pgillet/hurray/issues/278),
+  [#299](https://github.com/pgillet/hurray/issues/299),
+  [#300](https://github.com/pgillet/hurray/issues/300)). No wire format changes and no
+  crate behaviour changes; what changes is what an implementation is *required* to do, so
+  two implementations now agree where they previously could not.
+
+  `element-types.md` gains a **§ Conversion Arithmetic**: round-to-nearest-ties-to-even for
+  every narrowing float cast and for the quantize direction's divide, overflow to an
+  infinity where the target has one and to the largest finite magnitude where it does not,
+  subnormals never flushed, signed zero preserved, a NaN becoming the target's canonical
+  quiet NaN with its payload dropped, and a conversion **refused** rather than clamped when
+  the target represents no non-finite value at all (`float4_e2m1`, the `float6` pair, and
+  every quantization scheme's storage). Dequantization produces the `float32` value its
+  scheme specifies and a wider target widens that result rather than recomputing it. The
+  rules constrain the observable result, not the technique. The clamping rules of the
+  sub-byte float types are correspondingly qualified as applying to **finite** values, and
+  `per-tensor-affine.md` no longer declares conversion away from the dequantized `float32`
+  out of scope.
+
+  The 6-bit buffer size was written as `⌈N × 6 / 8⌉ = ⌈N / 4⌉ × 3`, whose two sides differ
+  whenever `N mod 4` is 1 or 2. The **group** form is normative and the per-element form
+  MUST NOT be used; § Buffer Size Calculation now states one formula, `⌈N / P⌉ × G`, for
+  every packed width. `memory-layout.md` states the sub-byte rules by **bit width** rather
+  than by a list that omitted `float4_e2m1` and packed extension types, and settles what a
+  negative stride does to a packing grid: the grid is anchored at `byte_offset` whatever
+  the stride signs, never re-anchored at the lowest addressed element, so a packed strided
+  buffer is `byte_offset + ⌈(offset_max + 1) / P⌉ × G` bytes and a reversed two-element
+  `float6` tensor needs four of them. Bits belonging to no addressed element are
+  unspecified padding — a writer need not clear them and a reader MUST NOT depend on them —
+  except the final packing group's unused high bits, which MUST still be zero.
 - **`hurray_transcode::Target::requested_layout` returns an `Option`**, every field of a
   `Target` now being optional. A caller asking only for a re-placement would otherwise have
   to restate a layout it is not changing — and a layout it can restate wrongly, turning a
