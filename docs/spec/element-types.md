@@ -449,10 +449,12 @@ NOT be wrapped and MUST NOT be saturated: the conversion MUST be refused. Unlike
 floating-point type, an integer type declares no out-of-range behaviour of its own, so
 either choice would be a loss belonging to the conversion rather than to the target — and
 an implementation cannot know which the caller intended. A conversion to an integer target
-is therefore admissible only once the source values are established to fit, which makes a
-widening integer cast (and `bool` to an integer type, mapping false to 0 and true to 1 as
-§ Boolean Type's bit values define) unconditionally exact and a narrowing one conditional
-on the data.
+is therefore admissible only once the source values are established to fit. It is
+**unconditionally** exact when the target's representable range contains the source type's
+entire representable range, and otherwise conditional on the source values — bit width
+alone does not decide it, as § Conversion Arithmetic's table states. (`bool` to an integer
+type is unconditionally exact, mapping false to 0 and true to 1 as § Boolean Type's bit
+values define.)
 
 ### Subnormals and Signed Zero
 
@@ -527,11 +529,27 @@ observable in a value written.
 This is a requirement about **values and their encodings**, which is what interoperability
 rests on, and it is deliberately not a claim about whole buffers: bits that belong to no
 addressed element are unspecified (`memory-layout.md` § Sub-Byte Types § Padding bits for
-the packed case, and the per-layout sections for a padded layout's own cells), and a
-conversion leaves them as it found them. Two runs therefore produce byte-identical buffers
-when — and only when — their destinations started out identical, which is the form the
-invariant takes for an implementation comparing a parallel run against a serial one over
-one destination.
+the packed case, and the per-layout sections for a padded layout's own cells). Stated over
+buffers, the requirement is therefore conditional on how they start:
+
+> Given identical source data, identical conversion parameters and identical initial
+> destination contents, two runs MUST produce byte-identical destination buffers,
+> regardless of platform or work partitioning.
+
+Identical initial contents are a **sufficient** condition and not a necessary one: two
+destinations that begin differently may still end identical, because a conversion that
+writes every byte of them overwrites the difference.
+
+Whether a producer **preserves** the bits belonging to no addressed element or overwrites
+them is not constrained here. Either produces a conforming tensor, since no reader may
+depend on those bits.
+
+> **Note (non-normative):** Preserving them is nonetheless a capability rather than an
+> accident. A buffer may hold several tensors at different `byte_offset`s
+> (`metadata.md § byte_offset`), and one tensor's unaddressed bits are then another
+> tensor's elements — so a producer that clears what it does not address cannot be used to
+> place a tensor beside an existing one. An implementation offering that is making a
+> promise this section does not: `hurray-transcode` does, and states it in ADR-044 § 5.
 
 A consequence for an overlay composite, where this is the one place the format defines a
 computed value: the base and its corrections are added in the head's `type_tag`, in

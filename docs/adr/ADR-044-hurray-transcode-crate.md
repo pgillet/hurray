@@ -382,6 +382,23 @@ the right default are concrete:
 All runs are **out-of-place**. The single in-place operation in the crate is the byte swap
 of § 12, which is in-place *only*.
 
+> **Amended 2026-12-07 (review of #307):** **a run writes only what it addresses.** Every
+> bit of the destination that belongs to no addressed element — the leading slack below a
+> tensor's `byte_offset`, the holes a stride of magnitude above 1 leaves between elements,
+> and a padded layout's own boundary cells — is left exactly as the caller allocated it.
+> The one exception is the tail of a packed destination's final group, which
+> `element-types.md` requires to be cleared.
+>
+> This is **this crate's contract and not the format's**. The format leaves those bits
+> unspecified (`element-types.md` § Conversion Arithmetic § Reproducibility), so an
+> implementation that cleared them would still produce conforming tensors; what it could
+> not do is place a tensor into a buffer that already holds another, since one tensor's
+> unaddressed bits are another's elements. § 5's premise — the caller allocates, and
+> therefore owns, the destination — is what makes preservation the right default here: a
+> crate handed memory it did not allocate has no business deciding what the rest of it
+> means. The shared-buffer recipe of the placement pass depends on it, and
+> `hurray-transcode`'s tests assert it region by region.
+
 ### 6. A sync core; parallelism is opt-in at the edge
 
 The crate is **synchronous, and its default build cannot spawn a thread.** `rayon` is an

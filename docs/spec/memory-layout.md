@@ -219,21 +219,33 @@ part-way through a group, and a tensor of 2 such elements with stride `-1` at
 `byte_offset = 1` has its last *addressed* element below its anchor while its final group
 lies above it.
 
-Stated over addresses, which does locate it: let `stored_end` be one past the last bit the
-layout stores, counted from the start of the buffer —
+Stated over addresses, which does locate it. Let `stored_extent` be the number of element
+**slots** the layout stores, counted from the slot of element `[0, ..., 0]`:
 
-- `anchor_bit + (offset_max + 1) * B` for a layout with no padding;
-- `anchor_bit +` the layout's own buffer size in bits for a layout with padding, whose
-  boundary tiles or unused curve cells are storage no index reaches
-  (`layouts/tiled.md` § Boundary Padding, `layouts/morton.md` § Buffer Size).
+- `offset_max + 1` for a layout with no padding, which stores exactly the span it
+  addresses;
+- the layout's own stored slot count for a layout with padding, whose boundary tiles or
+  unused curve cells are storage no index reaches (`layouts/tiled.md` § Boundary Padding,
+  `layouts/morton.md` § Buffer Size).
 
-Then the bits from `stored_end` up to the end of its final packing group,
+`stored_extent` counts **element slots, before any rounding to whole packing groups** —
+taking a padded layout's byte-rounded buffer size instead would make the interval below
+empty and the tail would never be cleared. Then
 
 ```text
-group_end = anchor_bit + ceil((stored_end - anchor_bit) / (P * B)) * 8 * G
+stored_end = anchor_bit + stored_extent * B
+group_end  = anchor_bit + ceil(stored_extent / P) * 8 * G
 ```
 
-MUST be `0x0`. For a contiguous tensor this is exactly `element-types.md`'s requirement.
+and the bits from `stored_end` to `group_end` MUST be `0x0`. For a contiguous tensor this
+is exactly `element-types.md`'s requirement. A tensor with **zero elements** stores no slot
+and has no final packing group, so nothing is required to be cleared for it.
+
+> **Note (non-normative):** The two bounds differ only where the stored slots stop
+> part-way through a group. Nine 6-bit slots are 54 bits and occupy three groups, so the
+> buffer is 9 bytes and bits 54 to 72 — the three unused slots of the third group — MUST be
+> zero. Taking the 9 bytes as the stored extent would put `stored_end` at 72 and clear
+> nothing.
 Everything else that belongs to no addressed element stays unspecified: the leading slack
 below the anchor, the interior holes a stride of magnitude above 1 leaves between
 elements, and a padded layout's own padding cells.
