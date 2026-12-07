@@ -458,7 +458,9 @@ pub(crate) fn destination_geometry(
     // boundary, so a base of (say) 12 bits is not expressible as a descriptor at all.
     // Rounding up leaves at most 7 bits of slack below the lowest element, which belong to
     // no element and are left exactly as the caller allocated them — leading slack is not
-    // trailing padding, and nothing in the format asks for it to be cleared.
+    // trailing padding: `memory-layout.md § Sub-Byte Types § Padding bits` makes bits
+    // belonging to no addressed element unspecified, and excepts only the final group's
+    // tail, which is cleared.
     // `-reach` is non-negative, so rounding up is plain arithmetic: `i128::div_ceil` is
     // still unstable.
     let units_per_byte = i128::from(width.units_per_byte());
