@@ -1,0 +1,697 @@
+//! Element-type conversion: float to float, across every width the format defines.
+//!
+//! The arithmetic under test is `element-types.md § Conversion Arithmetic`, and these
+//! tests are written against **it** rather than against the implementation's own idea of
+//! it. Two habits keep that honest:
+//!
+//! - **Decoding is independent.** The expectations below read a destination through
+//!   decoders written here from IEEE 754 and the OCP MX tables — a `float16` assembled
+//!   from its three fields, the sixteen `float4_e2m1` values listed out — so a wrong
+//!   encoder cannot agree with a wrong decoder and call it a pass.
+//! - **The interesting cases are bit patterns, not numbers.** A canonical NaN, a negative
+//!   zero, the largest finite value and the overflow threshold are asserted as the raw
+//!   bytes the specification names, because those are what a peer implementation reads.
+//!
+//! Round-trip assertions appear only where the conversion is *exact* — a widening cast —
+//! and never as the sole evidence that a narrowing one is right.
+
+use hurray_core::descriptor::TensorDescriptor;
+use hurray_core::descriptor::{ExtensionTypeDescriptor, Statistics, StatisticsMask};
+use hurray_core::layout::StridedLayout;
+use hurray_core::{
+    buffer_size_bytes, BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+    MIN_BUFFER_ALIGNMENT,
+};
+use hurray_transcode::{
+    plan, AlignedDestination, BufferPlan, Error, Planned, ReadyPlan, SurveyQuestion, Target,
+};
+
+// ── Independent decoders ──────────────────────────────────────────────────────
+
+/// IEEE 754 binary16, from its three fields. Bias 15, ten mantissa bits.
+fn f16_value(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = ((bits >> 10) & 0x1F) as i32;
+    let mantissa = f64::from(bits & 0x03FF);
+    let magnitude = match exponent {
+        0 => mantissa / 1024.0 * 2f64.powi(-14),
+        31 if mantissa == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        _ => (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15),
+    };
+    sign * magnitude
+}
+
+/// OCP MXFP4's sixteen values, listed rather than computed (OCP MX v1.0 § 5.2).
+fn f4e2m1_value(bits: u8) -> f64 {
+    const MAGNITUDES: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let magnitude = MAGNITUDES[(bits & 0x07) as usize];
+    if bits & 0x08 != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// OFP8 `float8_e4m3`: bias 7, three mantissa bits, no infinity, and `S.1111.111` the
+/// only NaN.
+fn f8e4m3_value(bits: u8) -> f64 {
+    let sign = if bits & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = ((bits >> 3) & 0x0F) as i32;
+    let mantissa = f64::from(bits & 0x07);
+    if exponent == 15 && mantissa == 7.0 {
+        return f64::NAN;
+    }
+    let magnitude = if exponent == 0 {
+        mantissa / 8.0 * 2f64.powi(-6)
+    } else {
+        (1.0 + mantissa / 8.0) * 2f64.powi(exponent - 7)
+    };
+    sign * magnitude
+}
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────
+
+/// A row-major tensor of `ty` over `dims`, with a buffer sized by core's own rule.
+fn tensor(ty: ElementType, dims: Vec<u64>) -> TensorDescriptor {
+    with_statistics(ty, dims, None)
+}
+
+/// The same, carrying a statistics section.
+fn with_statistics(
+    ty: ElementType,
+    dims: Vec<u64>,
+    statistics: Option<Statistics>,
+) -> TensorDescriptor {
+    let shape = Shape::new(dims).unwrap();
+    let byte_size = buffer_size_bytes(ty, shape.element_count().unwrap());
+    let handle = BufferHandle::new(
+        byte_size,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .unwrap();
+    TensorDescriptor::new(
+        1,
+        0,
+        ty,
+        shape,
+        0,
+        LayoutDescriptor::RowMajor,
+        vec![handle],
+        None,
+        None,
+        statistics,
+        None,
+    )
+    .unwrap()
+}
+
+/// Plans a conversion that needs no survey, and runs it into a fresh destination.
+fn convert(source: &TensorDescriptor, target: &Target, bytes: &[u8]) -> (Vec<u8>, ReadyPlan) {
+    let Planned::Ready(ready) = plan(source, target).expect("a plannable conversion") else {
+        panic!("this conversion is decidable from the descriptors alone");
+    };
+    (run(&ready, bytes), ready)
+}
+
+fn run(ready: &ReadyPlan, bytes: &[u8]) -> Vec<u8> {
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    ready
+        .run(&[&[bytes]], &mut [&mut [out.as_mut_slice()]])
+        .expect("a validated destination");
+    out.as_slice().to_vec()
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn f16_words(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+// ── Widening: exact, and therefore round-trippable ────────────────────────────
+
+#[test]
+fn a_widening_cast_preserves_every_value() {
+    // Every float16 bit pattern, widened to float32 and read back through an independent
+    // float16 decoder.
+    let source = tensor(ElementType::Float16, vec![0x10000]);
+    let bytes: Vec<u8> = (0..=0xFFFFu32)
+        .flat_map(|bits| (bits as u16).to_le_bytes())
+        .collect();
+    let (out, ready) = convert(&source, &Target::element_type(ElementType::Float32), &bytes);
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Float32);
+    assert_eq!(ready.destinations(0)[0].byte_size, 0x10000 * 4);
+    for (bits, chunk) in out.chunks_exact(4).enumerate() {
+        let got = f64::from(f32::from_le_bytes(chunk.try_into().unwrap()));
+        let want = f16_value(bits as u16);
+        if want.is_nan() {
+            // A NaN keeps nothing but its NaN-ness: float32's canonical quiet NaN.
+            assert_eq!(chunk, 0x7FC00000u32.to_le_bytes(), "bits {bits:#06x}");
+        } else {
+            assert_eq!(got, want, "float16 bits {bits:#06x}");
+            assert_eq!(
+                got.is_sign_negative(),
+                want.is_sign_negative(),
+                "signed zero at bits {bits:#06x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_widening_cast_carries_the_statistics_and_a_narrowing_one_drops_them() {
+    let source = with_statistics(
+        ElementType::Float16,
+        vec![4],
+        Some(Statistics {
+            computed_mask: StatisticsMask(StatisticsMask::VALUE_RANGE_VALID),
+            nnz: 0,
+            sparsity_ratio: 0.0,
+            value_min: -2.0,
+            value_max: 2.0,
+            value_abs_max: 2.0,
+            value_mean: 0.0,
+            value_stddev: 0.0,
+            nm_n: 0,
+            nm_m: 0,
+            has_nan: false,
+            has_inf: false,
+        }),
+    );
+    assert!(source.flags().has_statistics());
+
+    // float16 → float32 is exact: every advisory field keeps the truth value it had.
+    let Planned::Ready(widened) =
+        plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("a widening cast needs no survey")
+    };
+    assert_eq!(
+        widened.outputs()[0]
+            .statistics
+            .as_ref()
+            .map(|s| s.value_max),
+        Some(2.0)
+    );
+
+    // float16 → bfloat16 keeps three mantissa bits fewer: the range can shift, so the
+    // section goes (ADR-044 § 7).
+    let Planned::Ready(narrowed) =
+        plan(&source, &Target::element_type(ElementType::BFloat16)).unwrap()
+    else {
+        panic!("bfloat16 has both non-finite values")
+    };
+    assert!(narrowed.outputs()[0].statistics.is_none());
+    assert!(!narrowed.outputs()[0].flags().has_statistics());
+}
+
+// ── Narrowing: the specification's rounding, overflow and non-finite rules ─────
+
+#[test]
+fn overflow_is_decided_after_rounding() {
+    // § Overflow's own worked example, as bytes: float16's largest finite value is
+    // 0x7BFF (65504) and its threshold is the midpoint 65520.
+    let source = tensor(ElementType::Float32, vec![6]);
+    let bytes = f32_bytes(&[65504.0, 65505.0, 65519.0, 65520.0, 65536.0, -65520.0]);
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float16), &bytes);
+    assert_eq!(
+        f16_words(&out),
+        [0x7BFF, 0x7BFF, 0x7BFF, 0x7C00, 0x7C00, 0xFC00],
+        "65519 rounds to the largest finite value; 65520 is the tie that reaches infinity"
+    );
+}
+
+#[test]
+fn rounding_is_ties_to_even() {
+    // float16's quantum at 1.0 is 2^-10. A tie lands on the even mantissa, either way.
+    let quantum = 2f32.powi(-10);
+    let source = tensor(ElementType::Float32, vec![4]);
+    let bytes = f32_bytes(&[
+        1.0 + quantum * 0.5, // tie → 1.0 (mantissa 0, even)
+        1.0 + quantum * 1.5, // tie → 1 + 2 quanta (mantissa 2, even)
+        1.0 + quantum * 0.4,
+        1.0 + quantum * 0.6,
+    ]);
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float16), &bytes);
+    let values: Vec<f64> = f16_words(&out).into_iter().map(f16_value).collect();
+    let quantum = f64::from(quantum);
+    assert_eq!(values, [1.0, 1.0 + quantum * 2.0, 1.0, 1.0 + quantum]);
+}
+
+#[test]
+fn subnormals_are_never_flushed_and_signed_zero_survives() {
+    let smallest = 2f32.powi(-24); // float16's smallest subnormal
+    let source = tensor(ElementType::Float32, vec![6]);
+    let bytes = f32_bytes(&[
+        smallest,
+        smallest * 0.6,
+        smallest * 0.5, // tie → zero, which is even
+        -smallest * 0.5,
+        -0.0,
+        -1e-30,
+    ]);
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float16), &bytes);
+    assert_eq!(
+        f16_words(&out),
+        [0x0001, 0x0001, 0x0000, 0x8000, 0x8000, 0x8000],
+        "a rounded-away negative value keeps its sign"
+    );
+}
+
+#[test]
+fn a_nan_loses_its_payload_and_its_sign() {
+    let source = tensor(ElementType::Float32, vec![4]);
+    let mut bytes = Vec::new();
+    for pattern in [0x7FC0_0000u32, 0xFFC0_0000, 0x7F80_0001, 0x7FFF_FFFF] {
+        bytes.extend_from_slice(&pattern.to_le_bytes());
+    }
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float16), &bytes);
+    // § Non-Finite Values' table: one pattern, not a family — and a signalling NaN and a
+    // negative one reach the same one.
+    assert_eq!(f16_words(&out), [0x7E00; 4]);
+}
+
+#[test]
+fn an_infinity_keeps_its_sign_where_the_target_has_one() {
+    let source = tensor(ElementType::Float32, vec![2]);
+    let bytes = f32_bytes(&[f32::INFINITY, f32::NEG_INFINITY]);
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float16), &bytes);
+    assert_eq!(f16_words(&out), [0x7C00, 0xFC00]);
+}
+
+// ── Targets missing a non-finite value: survey-gated, never clamped ───────────
+
+#[test]
+fn a_target_without_an_infinity_asks_the_data_first() {
+    let source = tensor(ElementType::Float32, vec![3]);
+    let target = Target::element_type(ElementType::Float8E4M3);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("float8_e4m3 has no infinity, so the data must be consulted")
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::NonFiniteValues {
+            nan: false,
+            infinity: true
+        }],
+        "the target has a NaN, so only an infinity is refused"
+    );
+    // The output descriptor is known already: this is admissibility, not sizing.
+    assert_eq!(survey.outputs()[0].element_type, ElementType::Float8E4M3);
+
+    // Finite data, a NaN included: admissible, and the NaN becomes e4m3's canonical one.
+    let finite = f32_bytes(&[1.5, f32::NAN, -448.0]);
+    let ready = survey.survey(&[&[&finite]]).unwrap();
+    let out = run(&ready, &finite);
+    assert_eq!(out, [0x3C, 0x7F, 0xFE]);
+    assert_eq!(f8e4m3_value(out[0]), 1.5);
+    assert!(f8e4m3_value(out[1]).is_nan());
+    assert_eq!(f8e4m3_value(out[2]), -448.0);
+
+    // One infinity anywhere refuses the whole conversion, naming where it is.
+    let infinite = f32_bytes(&[1.5, 2.0, f32::INFINITY]);
+    let err = survey.survey(&[&[&infinite]]).unwrap_err();
+    assert!(
+        matches!(&err, Error::NonFiniteNotRepresentable { found, index }
+            if *found == "an infinity" && index.as_slice() == [2]),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_finite_value_above_the_largest_saturates_where_there_is_no_infinity() {
+    let source = tensor(ElementType::Float32, vec![4]);
+    let target = Target::element_type(ElementType::Float8E4M3);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("survey-gated")
+    };
+    // 464 is the tie between 448 and the NaN slot; 470 rounds onto the slot; 1e30 is far
+    // past the threshold. All three land on the largest value the format has.
+    let bytes = f32_bytes(&[464.0, 470.0, 1e30, -1e30]);
+    let ready = survey.survey(&[&[&bytes]]).unwrap();
+    let out = run(&ready, &bytes);
+    assert_eq!(out, [0x7E, 0x7E, 0x7E, 0xFE]);
+    assert_eq!(f8e4m3_value(out[2]), 448.0);
+}
+
+#[test]
+fn a_target_with_neither_value_refuses_both() {
+    let source = tensor(ElementType::Float32, vec![2]);
+    let target = Target::element_type(ElementType::Float4E2M1);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("float4_e2m1 has neither a NaN nor an infinity")
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::NonFiniteValues {
+            nan: true,
+            infinity: true
+        }]
+    );
+    let with_nan = f32_bytes(&[1.0, f32::NAN]);
+    let err = survey.survey(&[&[&with_nan]]).unwrap_err();
+    assert!(
+        matches!(&err, Error::NonFiniteNotRepresentable { found, index }
+            if *found == "a NaN" && index.as_slice() == [1]),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_cast_between_two_formats_that_have_neither_needs_no_survey() {
+    // float4_e2m1 → float6_e2m3: no source value is non-finite, so there is nothing to
+    // establish — and the conversion is exact, every MXFP4 value being an MXFP6 value.
+    let source = tensor(ElementType::Float4E2M1, vec![16]);
+    let bytes: Vec<u8> = (0..8u8).map(|k| (2 * k) | ((2 * k + 1) << 4)).collect();
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float6E2M3),
+        &bytes,
+    );
+    assert_eq!(ready.destinations(0)[0].byte_size, 12); // 16 × 6 bits
+                                                        // Decoded through float6_e2m3's own fields: bias 1, three mantissa bits.
+    for element in 0..16usize {
+        let group = element / 4;
+        let position = element % 4;
+        let triple = &out[group * 3..group * 3 + 3];
+        let packed =
+            u32::from(triple[0]) | (u32::from(triple[1]) << 8) | (u32::from(triple[2]) << 16);
+        let bits = ((packed >> (6 * position)) & 0x3F) as u8;
+        let exponent = i32::from((bits >> 3) & 0x03);
+        let mantissa = f64::from(bits & 0x07);
+        let magnitude = if exponent == 0 {
+            mantissa / 8.0
+        } else {
+            (1.0 + mantissa / 8.0) * 2f64.powi(exponent - 1)
+        };
+        let value = if bits & 0x20 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        assert_eq!(value, f4e2m1_value(element as u8), "element {element}");
+    }
+}
+
+// ── Packed destinations and packed sources ────────────────────────────────────
+
+#[test]
+fn a_cast_into_a_packed_destination_clears_the_tail_bits() {
+    // Five elements of four bits: three bytes, and the final high nibble belongs to no
+    // element, so `element-types.md` requires it to be zero.
+    let source = tensor(ElementType::Float32, vec![5]);
+    let bytes = f32_bytes(&[0.5, 1.0, -1.5, 6.0, 0.0]);
+    let target = Target::element_type(ElementType::Float4E2M1);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("survey-gated")
+    };
+    let ready = survey.survey(&[&[&bytes]]).unwrap();
+    assert_eq!(ready.destinations(0)[0].byte_size, 3);
+    // One work item: two elements share a byte, so a second item could not own its writes.
+    assert_eq!(ready.work_item_count(), 1);
+
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    out.as_mut_slice().fill(0xFF);
+    let report = ready
+        .run(&[&[&bytes]], &mut [&mut [out.as_mut_slice()]])
+        .unwrap();
+    assert_eq!(report.elements_written(), 5);
+    let out = out.as_slice();
+    let nibbles: Vec<u8> = (0..5)
+        .map(|e| (out[e / 2] >> (4 * (e % 2))) & 0x0F)
+        .collect();
+    let values: Vec<f64> = nibbles.iter().copied().map(f4e2m1_value).collect();
+    assert_eq!(values, [0.5, 1.0, -1.5, 6.0, 0.0]);
+    assert_eq!(
+        out[2] >> 4,
+        0,
+        "the tail nibble is cleared, not left as allocated"
+    );
+}
+
+#[test]
+fn a_packed_source_may_be_converted_in_several_work_items() {
+    // The disjointness invariant is about what an item *writes*, so a packed source read
+    // by two items is no obstacle — only a packed destination is.
+    // Over 65536 elements, which is what one work item covers for a 4-byte destination.
+    const ELEMENTS: usize = 150_000;
+    let source = tensor(ElementType::Float4E2M1, vec![ELEMENTS as u64]);
+    let bytes: Vec<u8> = (0..ELEMENTS / 2).map(|k| (k % 251) as u8).collect();
+    let (whole, ready) = convert(&source, &Target::element_type(ElementType::Float32), &bytes);
+    assert!(
+        ready.work_item_count() > 1,
+        "a byte-wide destination partitions"
+    );
+    // Driving the items by hand reproduces it byte for byte.
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    let mut total = 0;
+    for item in 0..ready.work_item_count() {
+        let report = ready
+            .run_range(
+                &[&[&bytes]],
+                &mut [&mut [out.as_mut_slice()]],
+                item..item + 1,
+            )
+            .unwrap();
+        total += report.elements_written();
+    }
+    assert_eq!(total, ELEMENTS as u64);
+    assert_eq!(out.as_slice(), whole.as_slice());
+    // And the values are MXFP4's own.
+    for (element, chunk) in whole.chunks_exact(4).enumerate() {
+        let nibble = (bytes[element / 2] >> (4 * (element % 2))) & 0x0F;
+        let got = f64::from(f32::from_le_bytes(chunk.try_into().unwrap()));
+        assert_eq!(got, f4e2m1_value(nibble), "element {element}");
+    }
+}
+
+// ── A cast composes with the other conversions ───────────────────────────────
+
+#[test]
+fn a_cast_and_a_layout_change_are_one_conversion() {
+    // 2×3 float32 row-major → float16 column-major: both at once, in one pass.
+    let source = tensor(ElementType::Float32, vec![2, 3]);
+    let bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let (out, ready) = convert(
+        &source,
+        &Target::layout(LayoutDescriptor::ColMajor).with_element_type(ElementType::Float16),
+        &bytes,
+    );
+    assert_eq!(ready.outputs()[0].layout, LayoutDescriptor::ColMajor);
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Float16);
+    let values: Vec<f64> = f16_words(&out).into_iter().map(f16_value).collect();
+    assert_eq!(values, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+}
+
+#[test]
+fn a_broadcast_collapse_and_a_cast_are_two_questions() {
+    // Three identical rows collapsed onto one, cast into a format with no infinity: the
+    // data must establish both, and the plan says so before reading a byte.
+    let source = tensor(ElementType::Float32, vec![3, 2]);
+    let collapsed = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    let target = Target::layout(collapsed).with_element_type(ElementType::Float8E4M3);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("neither question is decidable from descriptors")
+    };
+    assert_eq!(
+        survey.questions(),
+        [
+            SurveyQuestion::BroadcastRepetition { axes: vec![0] },
+            SurveyQuestion::NonFiniteValues {
+                nan: false,
+                infinity: true
+            }
+        ]
+    );
+    let repeating = f32_bytes(&[1.5, 2.0, 1.5, 2.0, 1.5, 2.0]);
+    let ready = survey.survey(&[&[&repeating]]).unwrap();
+    let out = run(&ready, &repeating);
+    assert_eq!(out.len(), 2);
+    assert_eq!([f8e4m3_value(out[0]), f8e4m3_value(out[1])], [1.5, 2.0]);
+
+    // Either question can refuse on its own.
+    let varying = f32_bytes(&[1.5, 2.0, 1.5, 9.0, 1.5, 2.0]);
+    assert!(matches!(
+        survey.survey(&[&[&varying]]),
+        Err(Error::RepetitionNotHeld { dim: 0, .. })
+    ));
+    let with_infinity = f32_bytes(&[1.5, f32::INFINITY, 1.5, f32::INFINITY, 1.5, f32::INFINITY]);
+    assert!(matches!(
+        survey.survey(&[&[&with_infinity]]),
+        Err(Error::NonFiniteNotRepresentable { .. })
+    ));
+}
+
+#[test]
+fn a_cast_is_never_answered_by_aliasing() {
+    // The same layout and the same placement, so a layout-only target would alias — but
+    // every element has to be rewritten.
+    let source = tensor(ElementType::Float32, vec![4]);
+    let (_, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float64),
+        &f32_bytes(&[1.0, 2.0, 3.0, 4.0]),
+    );
+    assert!(matches!(
+        ready.buffer_plans(0)[0],
+        BufferPlan::Produce { byte_size: 32, .. }
+    ));
+
+    // Asking for the type it already has is not a cast, and still aliases.
+    let Planned::Ready(same) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("nothing to convert")
+    };
+    assert_eq!(
+        same.buffer_plans(0)[0],
+        BufferPlan::Alias {
+            input: 0,
+            buffer: 0
+        }
+    );
+}
+
+#[test]
+fn an_empty_tensor_casts_to_nothing() {
+    let source = tensor(ElementType::Float32, vec![0, 4]);
+    let (out, ready) = convert(&source, &Target::element_type(ElementType::Float16), &[]);
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Float16);
+    assert_eq!(ready.destinations(0)[0].byte_size, 0);
+    assert!(out.is_empty());
+    assert_eq!(ready.work_item_count(), 0);
+
+    // And a survey-gated target needs no survey when there is no value to survey: an
+    // empty tensor cannot hold the infinity float4_e2m1 has no room for.
+    let Planned::Ready(packed) =
+        plan(&source, &Target::element_type(ElementType::Float4E2M1)).unwrap()
+    else {
+        panic!("an empty tensor has nothing for a survey to establish")
+    };
+    assert_eq!(packed.destinations(0)[0].byte_size, 0);
+}
+
+#[test]
+fn complex_converts_component_by_component() {
+    let source = tensor(ElementType::Complex64, vec![2]);
+    let bytes = f32_bytes(&[1.5, -2.5, 0.25, 3.0]);
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Complex128),
+        &bytes,
+    );
+    assert_eq!(ready.destinations(0)[0].byte_size, 32);
+    let parts: Vec<f64> = out
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(parts, [1.5, -2.5, 0.25, 3.0]);
+
+    // And back: the narrowing direction rounds each part on its own.
+    let source = tensor(ElementType::Complex128, vec![1]);
+    let bytes: Vec<u8> = [1.0 + 2f64.powi(-30), -0.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Complex64),
+        &bytes,
+    );
+    assert_eq!(out[..4], 1.0f32.to_le_bytes());
+    assert_eq!(out[4..], (-0.0f32).to_le_bytes());
+}
+
+// ── Refusals, each naming what it refused ────────────────────────────────────
+
+#[test]
+fn the_refused_pairs_say_why() {
+    let float32 = tensor(ElementType::Float32, vec![4]);
+    let cases: [(ElementType, &str); 5] = [
+        (ElementType::Int32, "integer"),
+        (ElementType::Bool, "integer"),
+        (ElementType::Float8E8M0, "scale type"),
+        (ElementType::Float128, "float128"),
+        (ElementType::Complex64, "imaginary"),
+    ];
+    for (target, expected) in cases {
+        let err = plan(&float32, &Target::element_type(target)).unwrap_err();
+        assert!(
+            matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains(expected)),
+            "{target:?}: {err}"
+        );
+    }
+
+    // And from the other side: an integer source is the integer pass's too.
+    let int8 = tensor(ElementType::Int8, vec![4]);
+    let err = plan(&int8, &Target::element_type(ElementType::Float32)).unwrap_err();
+    assert!(
+        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("integer")),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_extension_typed_tensor_moves_but_never_casts() {
+    // 2×2 rather than 1-D: a rank-1 column-major target addresses identically to
+    // row-major, which the plan answers by aliasing, and nothing would be converted.
+    let shape = Shape::new(vec![2, 2]).unwrap();
+    // A private 16-bit integer type: wide enough to size a buffer, opaque as a value.
+    let extension =
+        ExtensionTypeDescriptor::new(16, 1, false, true, 0, 0, 0, 0, false, false).unwrap();
+    let handle = BufferHandle::new(
+        8,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .unwrap();
+    let source = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Extension(0xF1),
+        shape,
+        0,
+        LayoutDescriptor::RowMajor,
+        vec![handle],
+        None,
+        None,
+        None,
+        Some(extension),
+    )
+    .unwrap();
+
+    // Casting it is refused in both directions.
+    let err = plan(&source, &Target::element_type(ElementType::Float32)).unwrap_err();
+    assert!(
+        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("extension")),
+        "{err}"
+    );
+    let float32 = tensor(ElementType::Float32, vec![4]);
+    let err = plan(
+        &float32,
+        &Target::element_type(ElementType::Extension(0xF1)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("extension")),
+        "{err}"
+    );
+
+    // Moving it is not: a layout conversion of the same private type still works.
+    let (_, ready) = convert(
+        &source,
+        &Target::layout(LayoutDescriptor::ColMajor),
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+    );
+    assert_eq!(
+        ready.outputs()[0].element_type,
+        ElementType::Extension(0xF1)
+    );
+}

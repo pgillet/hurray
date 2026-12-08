@@ -457,8 +457,8 @@ fn a_non_affine_source_into_a_broadcast_target_is_surveyed_and_refused() {
             )
         };
         assert!(matches!(
-            survey.question(),
-            SurveyQuestion::BroadcastRepetition { axes } if axes.as_slice() == [0]
+            survey.questions(),
+            [SurveyQuestion::BroadcastRepetition { axes }] if axes.as_slice() == [0]
         ));
         let err = survey.survey(&[&[&stored]]).unwrap_err();
         assert!(

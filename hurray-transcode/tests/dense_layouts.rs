@@ -363,8 +363,8 @@ fn collapsing_an_axis_needs_a_survey_and_accepts_repeating_data() {
         panic!("collapsing a real axis is admissible only if the data repeats");
     };
     assert_eq!(
-        survey.question(),
-        &SurveyQuestion::BroadcastRepetition { axes: vec![0] }
+        survey.questions(),
+        [SurveyQuestion::BroadcastRepetition { axes: vec![0] }]
     );
     // The output descriptor is known before the survey: this is an admissibility
     // question, not a sizing one.
