@@ -10,10 +10,11 @@
 use std::ops::Range;
 
 use hurray_core::descriptor::TensorDescriptor;
-use hurray_core::{BufferHandle, DeviceTag, LayoutDescriptor, SyncMode};
+use hurray_core::{BufferHandle, DeviceTag, ElementType, LayoutDescriptor, SyncMode};
 
 use hurray_core::layout::addressing::HilbertCoder;
 
+use crate::cast::Cast;
 use crate::remap::{destination_geometry, source_geometry, Addressing, Remap};
 use crate::width::ElementWidth;
 use crate::{Error, Result};
@@ -43,6 +44,7 @@ pub type TensorDestinations<'d, 'b> = &'d mut [&'b mut [u8]];
 /// | Absent field | What the plan uses |
 /// |---|---|
 /// | `layout` | the source's layout |
+/// | `element_type` | the source's element type |
 /// | `alignment` | the source buffer's declared alignment |
 /// | `byte_offset` | **the plan's own choice**: the source's offset when the output aliases its buffer, and otherwise the lowest offset the layout permits |
 ///
@@ -54,6 +56,7 @@ pub type TensorDestinations<'d, 'b> = &'d mut [&'b mut [u8]];
 #[non_exhaustive]
 pub struct Target {
     layout: Option<LayoutDescriptor>,
+    element_type: Option<ElementType>,
     alignment: Option<u32>,
     byte_offset: Option<u64>,
 }
@@ -100,6 +103,7 @@ impl Target {
     pub fn layout(layout: LayoutDescriptor) -> Self {
         Self {
             layout: Some(layout),
+            element_type: None,
             alignment: None,
             byte_offset: None,
         }
@@ -152,6 +156,7 @@ impl Target {
     pub fn alignment(alignment: u32) -> Self {
         Self {
             layout: None,
+            element_type: None,
             alignment: Some(alignment),
             byte_offset: None,
         }
@@ -211,8 +216,55 @@ impl Target {
     pub fn byte_offset(byte_offset: u64) -> Self {
         Self {
             layout: None,
+            element_type: None,
             alignment: None,
             byte_offset: Some(byte_offset),
+        }
+    }
+
+    /// A target that converts the element type and changes nothing else.
+    ///
+    /// # What a cast converts, and what it refuses
+    ///
+    /// **Float to float**, in every direction, across `float64`, `float32`, `bfloat16`,
+    /// `float16`, the two `float8` data types and the three sub-byte floats — and
+    /// `complex64` to `complex128` and back, which is the component type's conversion
+    /// applied to the real and imaginary parts. The arithmetic is
+    /// `element-types.md § Conversion Arithmetic`'s: round to nearest with ties to even,
+    /// overflow decided **after** rounding, subnormals never flushed, signed zero
+    /// preserved, and a NaN reduced to the target's canonical quiet NaN — payload and sign
+    /// both dropped.
+    ///
+    /// A target that lacks a value the source can hold makes the conversion
+    /// **survey-gated** rather than lossy: `float8_e4m3` has a NaN and no infinity, and
+    /// `float4_e2m1` and the two `float6` formats have neither, so a conversion into them
+    /// is planned as [`Planned::NeedsSurvey`] and the survey refuses data carrying a value
+    /// the target cannot represent. Clamping one to a finite magnitude would be a loss
+    /// belonging to the conversion rather than to the target (ADR-044 § 1).
+    ///
+    /// Refused with [`Error::UnsupportedConversion`], each for its own reason the error
+    /// states: any integer, `bool` or float-to-integer cast (the integer pass's, and
+    /// float-to-integer is quantization with a scale of 1); `float8_e8m0`, a power-of-two
+    /// scale type that represents neither zero nor a negative value; `float128`, which has
+    /// no portable arithmetic here; a complex type paired with a real one; and any cast of
+    /// an extension-typed tensor, whose descriptor sizes a buffer without interpreting a
+    /// value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::ElementType;
+    /// use hurray_transcode::Target;
+    ///
+    /// let target = Target::element_type(ElementType::Float16);
+    /// assert_eq!(target.requested_element_type(), Some(ElementType::Float16));
+    /// ```
+    pub fn element_type(element_type: ElementType) -> Self {
+        Self {
+            layout: None,
+            element_type: Some(element_type),
+            alignment: None,
+            byte_offset: None,
         }
     }
 
@@ -266,6 +318,24 @@ impl Target {
         self
     }
 
+    /// The same target, also converting the element type. See
+    /// [`Target::element_type`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{ElementType, LayoutDescriptor};
+    /// use hurray_transcode::Target;
+    ///
+    /// let target =
+    ///     Target::layout(LayoutDescriptor::ColMajor).with_element_type(ElementType::Float16);
+    /// assert_eq!(target.requested_element_type(), Some(ElementType::Float16));
+    /// ```
+    pub fn with_element_type(mut self, element_type: ElementType) -> Self {
+        self.element_type = Some(element_type);
+        self
+    }
+
     /// The requested layout, or `None` to keep the source's.
     ///
     /// # Examples
@@ -280,6 +350,20 @@ impl Target {
     /// ```
     pub fn requested_layout(&self) -> Option<&LayoutDescriptor> {
         self.layout.as_ref()
+    }
+
+    /// The requested element type, or `None` to keep the source's.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::LayoutDescriptor;
+    /// use hurray_transcode::Target;
+    ///
+    /// assert_eq!(Target::layout(LayoutDescriptor::ColMajor).requested_element_type(), None);
+    /// ```
+    pub fn requested_element_type(&self) -> Option<ElementType> {
+        self.element_type
     }
 
     /// The requested buffer alignment, or `None` to keep the source's.
@@ -440,20 +524,32 @@ pub enum SurveyQuestion {
         /// The axes the target collapses.
         axes: Vec<u32>,
     },
+    /// Is every value one the target element type can represent? A float format without
+    /// an infinity has nothing for one to become, and clamping it to a finite magnitude
+    /// would substitute a value the target never declared
+    /// (`element-types.md § Non-Finite Values`).
+    NonFiniteValues {
+        /// The target has no NaN, so a NaN in the data refuses the conversion.
+        nan: bool,
+        /// The target has no infinity, so an infinity in the data refuses the conversion.
+        infinity: bool,
+    },
 }
 
 /// A plan whose admissibility depends on the bytes.
 #[derive(Debug, Clone)]
 pub struct SurveyPlan {
     plan: ReadyPlan,
-    question: SurveyQuestion,
+    questions: Vec<SurveyQuestion>,
 }
 
 impl SurveyPlan {
     /// What the survey will establish — enough for a caller to decide whether to pay for
     /// a pass over the data before asking for one.
-    pub fn question(&self) -> &SurveyQuestion {
-        &self.question
+    ///
+    /// Never empty: a plan with nothing to establish is [`Planned::Ready`].
+    pub fn questions(&self) -> &[SurveyQuestion] {
+        &self.questions
     }
 
     /// The output descriptors this conversion will produce. Known already: this survey
@@ -473,6 +569,7 @@ impl SurveyPlan {
         let src = self.plan.validate_inputs(inputs)?;
         if let Some(remap) = &self.plan.work {
             remap.verify_repetition(src)?;
+            remap.verify_representable(src)?;
         }
         Ok(self.plan.clone())
     }
@@ -762,17 +859,25 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         });
     }
 
-    // One element's width, and with it the unit every address in this plan is in: bytes
-    // for a whole-byte element type, bits for a packed one. A layout conversion does not
-    // change the element type, so one width governs both sides.
-    let width = ElementWidth::from_type(source.element_type, source.extension_type.as_ref())?;
+    // One element's width per side, and with it the unit that side's addresses are in:
+    // bytes for a whole-byte element type, bits for a packed one. The two differ only for
+    // an element-type conversion, which is also the only thing that can read the target's
+    // type: a cast is planned first, so a refused pair is named as a type pair rather than
+    // as a width that could not be computed.
+    let src_width = ElementWidth::from_type(source.element_type, source.extension_type.as_ref())?;
+    let target_type = target.element_type.unwrap_or(source.element_type);
+    let cast = Cast::plan(source.element_type, target_type, src_width)?;
+    let dst_width = match &cast {
+        Some(cast) => cast.dst_storage().width(),
+        None => src_width,
+    };
 
     // Both layouts must be valid for this shape before their strides mean anything.
     source.layout.validate_against_shape(shape)?;
     target_layout.validate_against_shape(shape)?;
 
-    let source_side = layout_plan(&source.layout, source, target_layout, width)?;
-    let target_side = layout_plan(target_layout, source, target_layout, width)?;
+    let source_side = layout_plan(&source.layout, source, target_layout, src_width)?;
+    let target_side = layout_plan(target_layout, source, target_layout, dst_width)?;
 
     // Two descriptions imply the same bytes exactly when they address every index
     // identically. The comparison belongs here because this crate owns the arithmetic
@@ -786,7 +891,11 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // one offset covers another.
     let keeps_placement = target.byte_offset.is_none_or(|o| o == source.byte_offset)
         && target.alignment.is_none_or(|a| handle.alignment() >= a);
-    let aliases = keeps_placement
+    // A cast rewrites every element, so there is nothing to share however the two
+    // layouts address — and the two sides' addresses are not even in the same unit when
+    // the widths differ.
+    let aliases = cast.is_none()
+        && keeps_placement
         && source_side
             .addressing
             .addresses_identically(&target_side.addressing);
@@ -798,7 +907,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         shape.dims(),
         source_side.addressing,
         source.byte_offset,
-        width,
+        src_width,
         source_side.buffer_elements,
     )?;
     if src_geometry.byte_extent() > handle.byte_size() {
@@ -823,7 +932,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
             shape.dims(),
             target_side.addressing.clone(),
             source.byte_offset,
-            width,
+            dst_width,
             target_side.buffer_elements,
         )?;
         if as_target.byte_extent() <= handle.byte_size() {
@@ -831,7 +940,15 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
             // that very buffer, so the output must declare what the buffer has rather
             // than what the request asked for — and a request this plan aliased for is
             // one the declaration already meets.
-            let output = output_descriptor(source, target_layout, handle, source.byte_offset)?;
+            // An alias implies no cast, so the statistics are the source's untouched.
+            let output = output_descriptor(
+                source,
+                target_layout,
+                target_type,
+                source.statistics.clone(),
+                handle,
+                source.byte_offset,
+            )?;
             return Ok(Planned::Ready(ReadyPlan {
                 inputs: vec![source.clone()],
                 outputs: vec![output],
@@ -852,7 +969,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     let dst_geometry = destination_geometry(
         shape.dims(),
         target_side.addressing,
-        width,
+        dst_width,
         target_side.buffer_elements,
         target.byte_offset,
     )?;
@@ -873,15 +990,32 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         DeviceTag::Cpu,
         SyncMode::ProducerSynced,
     )?;
+    // ADR-044 § 7: an exact plan carries the source's statistics section through
+    // unchanged, and a plan with a target-declared loss drops it. A narrowing cast moves
+    // all six groups — a small value rounds to zero and changes `nnz`, an overflow sets
+    // `has_inf`, the range and the moments shift — and `metadata.md` has no encoding for
+    // "approximately", so clearing beats carrying a bound.
+    let statistics = cast
+        .as_ref()
+        .is_none_or(Cast::is_exact)
+        .then(|| source.statistics.clone())
+        .flatten();
     let remap = Remap::new(
         shape,
         source_side.strides,
         target_side.strides,
-        width,
+        cast,
         src_geometry,
         dst_geometry,
     )?;
-    let output = output_descriptor(source, target_layout, out_handle, dst_byte_offset)?;
+    let output = output_descriptor(
+        source,
+        target_layout,
+        target_type,
+        statistics,
+        out_handle,
+        dst_byte_offset,
+    )?;
     let ready = ReadyPlan {
         inputs: vec![source.clone()],
         outputs: vec![output],
@@ -897,17 +1031,27 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         work: Some(remap),
     };
 
+    // Everything the data must establish before this plan may run. More than one, and
+    // for one reason: a conversion can both collapse a broadcast axis and cast into a
+    // format that has no infinity, and each is a separate fact about the bytes.
+    let mut questions = Vec::new();
     let collapsed = ready
         .work
         .as_ref()
         .map(Remap::collapsed_axes)
         .unwrap_or_default();
-    if collapsed.is_empty() {
+    if !collapsed.is_empty() {
+        questions.push(SurveyQuestion::BroadcastRepetition { axes: collapsed });
+    }
+    if let Some((nan, infinity)) = ready.work.as_ref().and_then(Remap::refused_non_finite) {
+        questions.push(SurveyQuestion::NonFiniteValues { nan, infinity });
+    }
+    if questions.is_empty() {
         Ok(Planned::Ready(ready))
     } else {
         Ok(Planned::NeedsSurvey(SurveyPlan {
             plan: ready,
-            question: SurveyQuestion::BroadcastRepetition { axes: collapsed },
+            questions,
         }))
     }
 }
@@ -993,27 +1137,30 @@ fn layout_plan(
 /// Builds the output descriptor through `hurray-core`'s own constructor, so it is valid
 /// by construction and no output can be more permissive than a decoded one.
 ///
-/// Every section is carried through unchanged. All conversions in this version are exact
-/// one-to-one plans, and ADR-044 § 7 carries an exact plan's statistics section through
-/// mask and all: the index-to-value mapping is preserved, so every advisory field keeps
-/// exactly the truth value it had.
+/// Every section but one is carried through unchanged. The exception is the statistics,
+/// which the caller resolves: ADR-044 § 7 keys their propagation on the plan's fidelity,
+/// carrying the section through mask and all for an exact plan — every advisory field
+/// keeps exactly the truth value it had, the index-to-value mapping being preserved — and
+/// dropping it where the target declares a loss.
 fn output_descriptor(
     source: &TensorDescriptor,
     target_layout: &LayoutDescriptor,
+    element_type: ElementType,
+    statistics: Option<hurray_core::descriptor::Statistics>,
     buffer: BufferHandle,
     byte_offset: u64,
 ) -> Result<TensorDescriptor> {
     let mut output = TensorDescriptor::new(
         source.version_major,
         source.version_minor,
-        source.element_type,
+        element_type,
         source.shape.clone(),
         byte_offset,
         target_layout.clone(),
         vec![buffer],
         None,
         source.shard.clone(),
-        source.statistics.clone(),
+        statistics,
         source.extension_type.clone(),
     )?;
     if let Some(member) = source.composite_member {

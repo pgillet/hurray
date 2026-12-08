@@ -70,6 +70,7 @@ use std::ops::Range;
 use hurray_core::layout::addressing::HilbertCoder;
 use hurray_core::{strides_provably_distinct, Distinctness, Shape, SubByteWidth};
 
+use crate::cast::{Cast, ValueClass};
 use crate::dest::DestinationBytes;
 use crate::packed;
 use crate::width::ElementWidth;
@@ -736,9 +737,14 @@ pub(crate) struct Remap {
     dst_strides: Option<Vec<i64>>,
     src: Geometry,
     dst: Geometry,
-    /// One element's width, and so the unit every address here is in: bytes for a
-    /// whole-byte element type, bits for a packed one.
-    width: ElementWidth,
+    /// The element-type conversion, or `None` when the two types are the same and only
+    /// addresses change.
+    ///
+    /// Its presence is what makes the two sides' element widths differ — `float32` to
+    /// `float4_e2m1` reads 32-bit byte ranges and writes 4-bit fields — and each side's
+    /// width lives in the [`Geometry`] that was *proved* with it, so there is one place
+    /// per side to read it from. A path that assumes the two equal says which it uses.
+    cast: Option<Cast>,
     /// Elements in the output cover.
     total: u64,
     /// Elements one work item covers.
@@ -755,7 +761,7 @@ impl Remap {
         shape: &Shape,
         src_strides: Option<Vec<i64>>,
         dst_strides: Option<Vec<i64>>,
-        width: ElementWidth,
+        cast: Option<Cast>,
         src: Geometry,
         dst: Geometry,
     ) -> Result<Self> {
@@ -846,7 +852,10 @@ impl Remap {
         // execution instead of discovering it. A partition that gives each worker whole
         // destination *bytes* — the right ownership unit here — needs planned traversal
         // and is #296.
-        let item_elements = match width {
+        // Keyed on the **destination**: what a work item must own is the bytes it writes,
+        // and a packed source read by two items is no more a conflict than a broadcast
+        // source read by a hundred.
+        let item_elements = match dst.width {
             ElementWidth::Packed(_) => total.max(1),
             ElementWidth::Bytes(bytes) => (TARGET_ITEM_BYTES / bytes.max(1)).max(1),
         };
@@ -856,7 +865,13 @@ impl Remap {
             value: i128::from(items),
             limit: usize::MAX as i128,
         })?;
-        let runs = run_policy(&src, &dst, out_dims.len(), width);
+        // A cast is per-element work — decode, convert, encode — so there is no byte range
+        // for a bulk copy to span, whatever the two layouts do.
+        let runs = if cast.is_some() {
+            Runs::Single
+        } else {
+            run_policy(&src, &dst, out_dims.len(), src.width)
+        };
         Ok(Self {
             dims,
             out_dims,
@@ -864,12 +879,25 @@ impl Remap {
             dst_strides,
             src,
             dst,
-            width,
+            cast,
             total,
             item_elements,
             item_count,
             runs,
         })
+    }
+
+    /// The non-finite values this remap's cast cannot carry, as `(nan, infinity)`, or
+    /// `None` when there is nothing for a survey to establish about them.
+    pub(crate) fn refused_non_finite(&self) -> Option<(bool, bool)> {
+        // An empty tensor holds no value that could be a NaN, so there is nothing to
+        // establish and the plan is ready — the same reason `collapsed_axes` gives for
+        // the repetition question. A survey over no elements would pass; answering
+        // `NeedsSurvey` would make a caller pay for a pass to learn that.
+        if self.total == 0 {
+            return None;
+        }
+        self.cast.as_ref()?.refused_non_finite()
     }
 
     pub(crate) fn item_count(&self) -> usize {
@@ -935,7 +963,9 @@ impl Remap {
         if self.runs == Runs::WholeLastAxis {
             return limit;
         }
-        let eb = self.width.scale() as i64;
+        // One width, because a run is only ever measured where the two sides share it:
+        // `run_policy` answers `Single` for every cast.
+        let eb = self.src.width.scale() as i64;
         let (src, dst) = (self.src.addressing(), self.dst.addressing());
         // Two tables: walk them together, so neither side's scan outruns the answer.
         if let (
@@ -993,9 +1023,10 @@ impl Remap {
         src_walk: S,
         dst_walk: T,
     ) -> RunReport {
-        match self.width {
-            ElementWidth::Bytes(_) => self.copy_items(src, dst, items, src_walk, dst_walk),
-            ElementWidth::Packed(width) => {
+        match (&self.cast, self.src.width) {
+            (Some(cast), _) => self.cast_items(src, dst, items, cast, src_walk, dst_walk),
+            (None, ElementWidth::Bytes(_)) => self.copy_items(src, dst, items, src_walk, dst_walk),
+            (None, ElementWidth::Packed(width)) => {
                 self.move_packed_items(src, dst, items, width, src_walk, dst_walk)
             }
         }
@@ -1038,7 +1069,51 @@ impl Remap {
         // what a run moved is not a report of what its destination had to allocate. The two
         // differ for the 6-bit pair — one element is 1 byte of volume inside a 3-byte
         // group.
-        let bits = elements.saturating_mul(self.width.scale());
+        let bits = elements.saturating_mul(self.dst.width.scale());
+        RunReport::new(elements, bits.div_ceil(8))
+    }
+
+    /// The cast loop: one element at a time, read as a value and written back encoded.
+    ///
+    /// The fourth path (maintenance rule 3), and the only one whose leaf is arithmetic
+    /// rather than a move. It keeps every obligation the others have — each address comes
+    /// from [`Remap::address_with`], and nothing spans a run — and adds none: a cast is
+    /// total once the plan's survey has passed, so this cannot fail part-way through a
+    /// destination.
+    fn cast_items<D: DestinationBytes, S: Walk, T: Walk>(
+        &self,
+        src: &[u8],
+        dst: &mut D,
+        items: Range<usize>,
+        cast: &Cast,
+        src_walk: S,
+        dst_walk: T,
+    ) -> RunReport {
+        let Some((start, end)) = self.item_bounds(&items) else {
+            return RunReport::default();
+        };
+        let (from, to) = (cast.src_storage(), cast.dst_storage());
+        let components = cast.components();
+        let mut idx = vec![0u64; self.out_dims.len()];
+        self.decode(start, &mut idx);
+        let mut elements = 0u64;
+        for _ in start..end {
+            let src_at = self.address_with(&src_walk, &self.src, &idx);
+            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            for component in 0..components {
+                let bits = from.read(src, src_at, component);
+                to.write(dst, dst_at, component, cast.convert(bits));
+            }
+            self.advance(&mut idx, 1);
+            elements += 1;
+        }
+        // A packed destination's final group keeps the same obligation it has for a move:
+        // its unused tail bits MUST be zero. One work item covers a packed destination, so
+        // this runs once (`Remap::new`).
+        if self.dst.width.packed().is_some() && items.end >= self.item_count {
+            packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
+        }
+        let bits = elements.saturating_mul(self.dst.width.scale());
         RunReport::new(elements, bits.div_ceil(8))
     }
 
@@ -1067,7 +1142,7 @@ impl Remap {
         let Some((start, end)) = self.item_bounds(&items) else {
             return RunReport::default();
         };
-        let eb = self.width.scale() as usize;
+        let eb = self.src.width.scale() as usize;
         let mut idx = vec![0u64; self.out_dims.len()];
         self.decode(start, &mut idx);
         let mut remaining = end - start;
@@ -1091,7 +1166,7 @@ impl Remap {
             remaining -= n;
             elements += n;
         }
-        RunReport::new(elements, elements.saturating_mul(self.width.scale()))
+        RunReport::new(elements, elements.saturating_mul(self.dst.width.scale()))
     }
 
     /// Establishes that the data repeats along every collapsed axis, which is what makes
@@ -1134,7 +1209,7 @@ impl Remap {
             // addresses: a byte range, or the bit field itself. Comparing a packed
             // element's *byte* would compare its neighbours too, and two elements whose
             // bytes differ can still repeat.
-            let repeats = match self.width {
+            let repeats = match self.src.width {
                 ElementWidth::Bytes(bytes) => {
                     let eb = bytes as usize;
                     src[a..a + eb] == src[b..b + eb]
@@ -1146,6 +1221,40 @@ impl Remap {
             if !repeats {
                 return Err(Error::RepetitionNotHeld {
                     dim,
+                    index: idx.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Establishes that the data carries none of the non-finite values the target cannot
+    /// represent, which is what makes a cast into such a target admissible at all
+    /// (ADR-044 § 15).
+    ///
+    /// Reads the **cover** — the elements the conversion actually converts — rather than
+    /// the full index space: an index a broadcast collapse discards is not written, and
+    /// `verify_repetition` is what establishes that it carried the kept value anyway.
+    pub(crate) fn verify_representable(&self, src: &[u8]) -> Result<()> {
+        let Some(cast) = &self.cast else {
+            return Ok(());
+        };
+        let Some((nan, infinity)) = cast.refused_non_finite() else {
+            return Ok(());
+        };
+        let from = cast.src_storage();
+        let mut idx = vec![0u64; self.out_dims.len()];
+        for flat in 0..self.total {
+            self.decode(flat, &mut idx);
+            let at = self.address_of(&self.src, &idx);
+            for component in 0..cast.components() {
+                let found = match cast.classify(from.read(src, at, component)) {
+                    ValueClass::Nan if nan => "a NaN",
+                    ValueClass::Infinite if infinity => "an infinity",
+                    _ => continue,
+                };
+                return Err(Error::NonFiniteNotRepresentable {
+                    found,
                     index: idx.clone(),
                 });
             }
@@ -1237,6 +1346,7 @@ mod tests {
     use hurray_core::layout::{
         HilbertLayout, LayoutDescriptor, MortonLayout, StridedLayout, TiledLayout,
     };
+    use hurray_core::ElementType;
 
     use super::*;
 
@@ -1283,7 +1393,7 @@ mod tests {
             None,
         )
         .unwrap();
-        Remap::new(&shape, Some(src), Some(dst), width, source, destination).unwrap()
+        Remap::new(&shape, Some(src), Some(dst), None, source, destination).unwrap()
     }
 
     /// A remap between any two dense layouts.
@@ -1316,7 +1426,7 @@ mod tests {
             &shape,
             source.dense_element_strides(&shape).unwrap(),
             target.dense_element_strides(&shape).unwrap(),
-            width,
+            None,
             src_geometry,
             dst_geometry,
         )
@@ -1348,7 +1458,7 @@ mod tests {
             None,
         )
         .unwrap();
-        Remap::new(&shape, Some(src), None, width, source, destination).unwrap()
+        Remap::new(&shape, Some(src), None, None, source, destination).unwrap()
     }
 
     /// The addressing of any dense layout, by the same capability order `plan` uses.
@@ -1375,7 +1485,7 @@ mod tests {
     /// the range that was proved at plan time, with room for a whole element.
     fn assert_addresses_stay_inside_their_geometry(remap: &Remap) {
         let mut idx = vec![0u64; remap.out_dims.len()];
-        let elem = remap.width.scale() as usize;
+        let elem = remap.src.width.scale() as usize;
         for flat in 0..remap.total {
             decode_into(flat, &remap.out_dims, &mut idx);
             for (name, geometry) in [("source", &remap.src), ("destination", &remap.dst)] {
@@ -1508,6 +1618,38 @@ mod tests {
         );
         assert_eq!(morton_src.runs, Runs::Single);
         assert_eq!(morton_src.run_len(&[0, 0], 4), 1);
+
+        // The cast path: one element at a time whatever the two layouts would allow on
+        // their own. Row-major into padded rows is the case that copies whole rows above,
+        // and a conversion of the element type takes it off that path entirely.
+        let casting = remap_casting(vec![3, 4], vec![4, 1], vec![8, 1]);
+        assert_eq!(casting.runs, Runs::Single);
+        assert_eq!(casting.run_len(&[0, 0], casting.total), 1);
+    }
+
+    /// A remap that also converts `float32` to `float16`: two element widths, and the
+    /// fourth run path.
+    fn remap_casting(dims: Vec<u64>, src: Vec<i64>, dst: Vec<i64>) -> Remap {
+        let (src_width, dst_width) = (bytes(4), bytes(2));
+        let cast = Cast::plan(ElementType::Float32, ElementType::Float16, src_width).unwrap();
+        let shape = Shape::new(dims.clone()).unwrap();
+        let source = source_geometry(
+            &dims,
+            Addressing::affine(&src, src_width.scale()).unwrap(),
+            0,
+            src_width,
+            Some(affine_elements(&dims, &src)),
+        )
+        .unwrap();
+        let destination = destination_geometry(
+            &dims,
+            Addressing::affine(&dst, dst_width.scale()).unwrap(),
+            dst_width,
+            Some(affine_elements(&dims, &dst)),
+            None,
+        )
+        .unwrap();
+        Remap::new(&shape, Some(src), Some(dst), cast, source, destination).unwrap()
     }
 
     /// The geometry bound holds on both paths, at several element widths, with reversed and
@@ -1637,7 +1779,7 @@ mod tests {
             highest = highest.max(remap.address_of(&remap.dst, &idx));
         }
         assert_eq!(
-            highest + remap.width.scale() as usize,
+            highest + remap.src.width.scale() as usize,
             remap.dst.extent as usize
         );
     }
