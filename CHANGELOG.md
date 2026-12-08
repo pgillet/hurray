@@ -420,6 +420,20 @@ workspace share one version and are released together.
 
 ### Fixed
 
+- **Specification: `float6_e2m3`'s largest finite value is 7.5, not the 3.75 printed beside
+  its own formula** ([#309](https://github.com/pgillet/hurray/issues/309),
+  `element-types.md § Sub-Byte Floating-Point Types`). `(1 + 7/8) × 2^(3-1)` is 7.5, which
+  is also what OCP MX v1.0 § 5.3 — the normative reference the same sentence names — gives,
+  and what the sibling 6-bit and 4-bit formats' stated maxima are consistent with. One
+  printed value was wrong.
+
+  It is load-bearing rather than cosmetic: the largest finite magnitude is what a finite
+  out-of-range value **clamps to** in a format with no infinity, so an implementation
+  trusting 3.75 converted 5.0 to 3.75 where a conforming one keeps it exactly — a
+  disagreement on ordinary data, not at an edge. No crate was affected:
+  `hurray-transcode` derives each format's maximum from its four defining facts and pins
+  it against OCP, so it already implemented 7.5.
+
 - **A sink that closes before an item's first byte no longer poisons the writer**
   ([#265](https://github.com/pgillet/hurray/issues/265), ADR-041 § 6b). Both write cores
   retired themselves unconditionally when a driver declared the sink closed, so a sink that
