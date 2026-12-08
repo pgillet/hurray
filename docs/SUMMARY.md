@@ -55,6 +55,7 @@
 - [Tiled, Morton and Hilbert Layouts](cookbook/tiled-and-space-filling-layouts.md)
 - [Packed Tensors: int4, bool and the 6-bit Floats](cookbook/packed-sub-byte-tensors.md)
 - [Buffer Alignment and Placement](cookbook/buffer-placement.md)
+- [Casting a Tensor's Element Type](cookbook/casting-element-types.md)
 - [Private Extension Element Types](cookbook/extension-types.md)
 - [Layer 0: Element Types and Shape](cookbook/layer-0-element-types-and-shape.md)
 - [Layer 1: Buffer Protocol](cookbook/layer-1-buffer-protocol.md)

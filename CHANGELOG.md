@@ -15,6 +15,56 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: element-type conversion across the floating-point family**
+  ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 15,
+  `element-types.md § Conversion Arithmetic`). `Target::element_type(…)` — and
+  `with_element_type(…)` beside the layout and placement builders — converts a tensor's
+  element type between any two of `float64`, `float32`, `bfloat16`, `float16`,
+  `float8_e5m2`, `float8_e4m3`, `float4_e2m1`, `float6_e2m3` and `float6_e3m2`, and
+  `complex64` ↔ `complex128`, which is the component type's conversion applied to the real
+  and imaginary parts. It composes with everything already there: one pass converts the
+  element type, the layout and the placement together, with no intermediate buffer, and a
+  `float32` → `float4_e2m1` conversion writes a packed destination whose unused tail bits
+  are cleared like any other.
+
+  This is the first conversion that reads payload bytes as **values** rather than moving
+  them, so the arithmetic is part of the contract rather than the host's business. Two of
+  the specification's rules are *not* what an ordinary hardware cast does, and both are
+  implemented as written: a NaN becomes the target's canonical quiet NaN with its payload
+  **and its sign** dropped, and **overflow is decided after rounding** against
+  `2^(emax+1)` rather than against the largest finite value — so converting to `float16`,
+  65519 rounds to 65504 while 65520 reaches infinity. Rounding is round-to-nearest with
+  ties to even, subnormals are never flushed, and signed zero is preserved, including a
+  negative value that rounds to zero. Every conversion goes through a `float64` carrier,
+  which rounds exactly once: a `float32` intermediate would round twice, and a double
+  rounding is observably different.
+
+  A target that lacks a value the source can hold makes the conversion **survey-gated**
+  rather than lossy. `float8_e4m3` has a NaN and no infinity; `float4_e2m1` and the two
+  `float6` formats have neither. Clamping an infinity to the largest finite magnitude would
+  substitute a value the target never declared — a loss belonging to the conversion rather
+  than to the representation — so `plan` returns `NeedsSurvey`, and the survey refuses with
+  the new `Error::NonFiniteNotRepresentable`, naming what it found and the first index
+  holding it. A conversion between two formats that have neither needs no survey at all.
+  A *finite* value above the target's largest still saturates, that being the clamping
+  `element-types.md` already mandates.
+
+  Statistics now follow the plan's fidelity rather than being carried unconditionally
+  (ADR-044 § 7): an exact cast keeps the section mask and all, and a narrowing one drops
+  it, because a small value rounding to zero changes `nnz`, an overflow sets `has_inf`,
+  and the range and the moments all shift.
+
+  Refused, each naming its reason: any cast involving an integer or `bool` type, which is
+  the integer pass's; `float8_e8m0`, a power-of-two scale type representing neither zero
+  nor any negative value; `float128`, for want of portable 128-bit float arithmetic
+  ([#310](https://github.com/pgillet/hurray/issues/310)); a complex type paired with a
+  real one; and any cast of an extension-typed tensor, whose descriptor sizes a buffer
+  without interpreting a value. Float-to-integer is refused permanently: without a scale
+  it is quantization with a scale of 1.
+
+  New cookbook page: [Casting a Tensor's Element Type](docs/cookbook/casting-element-types.md),
+  with `cargo run --example element_casts -p hurray-transcode` beside it.
+
 - **`hurray-transcode`: buffer alignment and `byte_offset` re-placement**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 5, § 14e). A `Target`
   now states **where** the output goes as well as how it is addressed:
@@ -251,6 +301,13 @@ workspace share one version and are released together.
   format's own addressing arithmetic is exactly what ADR-044 § 2 forbids.
 
 ### Changed
+
+- **`hurray-transcode`: a survey answers several questions, not one.** `SurveyPlan::question()`
+  becomes `SurveyPlan::questions()`, returning a slice. A conversion can need more than one
+  fact about the bytes — collapsing a broadcast axis *and* casting into a format with no
+  infinity are separate questions, and one `Target` can ask for both — so the plan reports
+  all of them before the data is read. Never empty: a plan with nothing to establish is
+  `Planned::Ready`. `hurray-transcode` has not been released, so no published API changes.
 
 - **Specification: the arithmetic of a conversion is pinned, and the packed addressing
   rules say what they only implied**
