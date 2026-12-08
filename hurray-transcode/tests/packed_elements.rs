@@ -793,8 +793,8 @@ fn a_packed_collapse_survey_accepts_repetition_and_refuses_otherwise() {
         Planned::NeedsSurvey(survey) => survey,
         Planned::Ready(_) => panic!("collapsing an axis must be survey-gated"),
     };
-    let SurveyQuestion::BroadcastRepetition { axes } = survey.question() else {
-        panic!("expected a repetition question")
+    let [SurveyQuestion::BroadcastRepetition { axes }] = survey.questions() else {
+        panic!("expected one repetition question")
     };
     assert_eq!(axes, &[0]);
     let ready = survey

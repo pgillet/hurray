@@ -593,6 +593,80 @@ fn each_execution_path_matches_the_oracle_on_both_destinations() {
     }
 }
 
+/// The cast path, on both destinations and against its own oracle.
+///
+/// The fourth execution path, and the only one whose two sides address in **different
+/// units**: a `float32` source reads 4-byte ranges while a `float64` destination writes
+/// 8-byte ones, so every address the engine forms for one side is wrong for the other.
+/// The oracle computes both independently, from the stride definition and each side's own
+/// element size.
+///
+/// The conversion is deliberately the widening one: `f64::from(f32)` is exact and needs no
+/// encoder written twice, which keeps this test about addressing. The arithmetic of a
+/// narrowing cast is `element_casts.rs`.
+#[test]
+fn the_cast_path_matches_the_oracle_on_both_destinations() {
+    let cases: &[(&str, &[i64], &[i64])] = &[
+        ("cast, row-major to padded rows", &[12, 1], &[16, 1]),
+        ("cast, row-major to reversed rows", &[12, 1], &[-12, 1]),
+        ("cast, row-major to column-major", &[12, 1], &[1, 8]),
+        ("cast, interleaved axes", &[12, 1], &[8, 13]),
+    ];
+    let dims = [8u64, 12];
+    let count = 96usize;
+    let values: Vec<f32> = (0..count).map(|i| (i as f32) * 0.5 - 7.0).collect();
+    let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    for (name, src_strides, dst_strides) in cases {
+        let source = descriptor(
+            ElementType::Float32,
+            dims.to_vec(),
+            strided(src_strides.to_vec()),
+            (count * 4) as u64,
+            0,
+        );
+        let target =
+            Target::layout(strided(dst_strides.to_vec())).with_element_type(ElementType::Float64);
+        let r = ready(&source, &target);
+
+        // The oracle: each side at its own element size, the value widened exactly.
+        let all = indices(&dims);
+        let low = all.iter().map(|i| offset_of(i, dst_strides)).min().unwrap();
+        let high = all.iter().map(|i| offset_of(i, dst_strides)).max().unwrap();
+        let base = (-low) as u64 * 8;
+        let mut expected = vec![0u8; ((high - low + 1) * 8) as usize];
+        for index in &all {
+            let from = (offset_of(index, src_strides) * 4) as usize;
+            let to = (base as i128 + offset_of(index, dst_strides) * 8) as usize;
+            let read = f32::from_le_bytes(data[from..from + 4].try_into().unwrap());
+            expected[to..to + 8].copy_from_slice(&f64::from(read).to_le_bytes());
+        }
+        assert_eq!(r.outputs()[0].byte_offset, base, "{name}");
+        assert_eq!(convert(&r, &data), expected, "{name}, serial");
+
+        // Item by item, which is the same path driven by the caller.
+        let mut stepped = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+        for item in 0..r.work_item_count() {
+            r.run_range(
+                &[&[&data]],
+                &mut [&mut [stepped.as_mut_slice()]],
+                item..item + 1,
+            )
+            .unwrap();
+        }
+        assert_eq!(stepped.as_slice(), &expected[..], "{name}, by item");
+
+        // The raw-pointer destination.
+        #[cfg(feature = "rayon")]
+        {
+            let mut parallel = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+            r.run_parallel(&[&[&data]], &mut [&mut [parallel.as_mut_slice()]])
+                .unwrap();
+            assert_eq!(parallel.as_slice(), &expected[..], "{name}, parallel");
+        }
+    }
+}
+
 /// The other side of the test above: with only **two** movable axes there is no unproved
 /// region left, so an interleaved target is planned and converted rather than refused.
 /// This one was `TargetNotProvablyDistinct` until the exact two-axis test landed, which
