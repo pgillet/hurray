@@ -213,6 +213,15 @@ assert!(matches!(
 # }
 ```
 
+A cast into a packed type is **one work item**, however large the tensor: two elements
+share a byte, so writing one is a read-modify-write of a byte another element lives in,
+and the invariant behind parallel execution is that no two items write the same byte. So
+`float32` → `float4_e2m1` does not scale across cores — see
+[One work item, by design](packed-sub-byte-tensors.md#one-work-item-by-design) for the
+ownership argument and [#296](https://github.com/pgillet/hurray/issues/296) for the
+partition that would lift it. The reverse direction, a cast *out of* a packed type into
+whole bytes, partitions normally.
+
 `float8_e4m3` is the in-between case: it has a NaN, so only an infinity is refused, and
 the survey says exactly that — `NonFiniteValues { nan: false, infinity: true }`. A
 conversion *between* two formats that have neither, such as `float4_e2m1` to

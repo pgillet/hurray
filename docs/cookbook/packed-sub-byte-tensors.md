@@ -182,7 +182,10 @@ to no element and is not touched.
 
 ## One work item, by design
 
-A packed destination is converted as a **single work item**, whatever its size:
+A packed **destination** is converted as a single work item, whatever its size. What
+decides it is the destination alone: a work item has to own the bytes it *writes*, and a
+packed source read by several items is no more a conflict than a broadcast source read by
+a hundred.
 
 ```rust
 # use hurray_core::descriptor::TensorDescriptor;
@@ -216,6 +219,18 @@ let Planned::Ready(ready) = plan(&whole, &Target::layout(LayoutDescriptor::ColMa
     unreachable!()
 };
 assert!(ready.work_item_count() > 1);
+
+// And a packed *source* whose destination is whole bytes partitions too — here a cast
+// out of float4_e2m1, which no source value can make non-finite, so no survey is needed.
+let mxfp4 = descriptor(
+    ElementType::Float4E2M1,
+    vec![512, 1024],
+    buffer_size_bytes(ElementType::Float4E2M1, elements),
+)?;
+let Planned::Ready(ready) = plan(&mxfp4, &Target::element_type(ElementType::Float32))? else {
+    unreachable!()
+};
+assert!(ready.work_item_count() > 1);
 # Ok(())
 # }
 ```
@@ -228,6 +243,12 @@ caller sees the serial execution rather than discovering it. `run_parallel` stil
 simply has one item to run. A partition that gives each worker whole destination bytes
 needs planned traversal order and is tracked as
 [#296](https://github.com/pgillet/hurray/issues/296).
+
+The consequence worth planning around: **a conversion that produces a packed tensor does
+not scale across cores**, however large it is. Quantizing a weight matrix to
+`float4_e2m1`, or packing one to `int4`, runs on one thread until #296 lands — so a
+pipeline that needs the cores should split the tensor itself (shards, or a composite's
+members) and convert the pieces independently.
 
 ## Reading back without this crate
 

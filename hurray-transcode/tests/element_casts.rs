@@ -212,6 +212,86 @@ fn a_widening_cast_carries_the_statistics_and_a_narrowing_one_drops_them() {
     assert!(!narrowed.outputs()[0].flags().has_statistics());
 }
 
+/// An exact cast canonicalises a NaN — dropping its payload *and* its sign — and carries
+/// the statistics through. Both at once is the case worth pinning: the section stays
+/// **true of the output**, because every field it carries is a function of the logical
+/// values and none of them is a function of a NaN's bit pattern.
+#[test]
+fn canonicalising_a_nan_leaves_the_statistics_true() {
+    // A signalling NaN with a payload, a *negative* quiet NaN, an infinity, and two
+    // ordinary values — none of the NaN patterns canonical.
+    let patterns: [u16; 5] = [0x7C01, 0xFE00, 0x7C00, 0xC100, 0x3C00];
+    let data: Vec<u8> = patterns.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let source = with_statistics(
+        ElementType::Float16,
+        vec![5],
+        Some(Statistics {
+            computed_mask: StatisticsMask(
+                StatisticsMask::NAN_INF_VALID
+                    | StatisticsMask::VALUE_RANGE_VALID
+                    | StatisticsMask::NNZ_VALID,
+            ),
+            nnz: 5,
+            sparsity_ratio: 0.0,
+            value_min: -2.5,
+            value_max: 1.0,
+            value_abs_max: 2.5,
+            value_mean: 0.0,
+            value_stddev: 0.0,
+            nm_n: 0,
+            nm_m: 0,
+            has_nan: true,
+            has_inf: true,
+        }),
+    );
+
+    let (out, ready) = convert(&source, &Target::element_type(ElementType::Float32), &data);
+    let values: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    // The canonicalisation happened, and it reached the sign: both NaNs, one signalling
+    // and one negative, are the single pattern § Non-Finite Values names.
+    assert_eq!(out[..4], 0x7FC00000u32.to_le_bytes());
+    assert_eq!(out[4..8], 0x7FC00000u32.to_le_bytes());
+
+    // The section came through unchanged …
+    let carried = ready.outputs()[0]
+        .statistics
+        .as_ref()
+        .expect("float16 → float32 is exact");
+    assert_eq!(carried, source.statistics.as_ref().unwrap());
+
+    // … and every field it declares valid is still true of the bytes that were written,
+    // recomputed here rather than taken on trust.
+    assert!(carried.computed_mask.nan_inf_valid());
+    assert_eq!(carried.has_nan, values.iter().any(|v| v.is_nan()));
+    assert_eq!(carried.has_inf, values.iter().any(|v| v.is_infinite()));
+
+    assert!(carried.computed_mask.value_range_valid());
+    let finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    assert_eq!(
+        carried.value_min as f32,
+        finite.iter().copied().fold(f32::INFINITY, f32::min)
+    );
+    assert_eq!(
+        carried.value_max as f32,
+        finite.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    );
+    assert_eq!(
+        carried.value_abs_max as f32,
+        finite.iter().map(|v| v.abs()).fold(0.0, f32::max)
+    );
+
+    assert!(carried.computed_mask.nnz_valid());
+    assert_eq!(
+        carried.nnz,
+        values.iter().filter(|v| **v != 0.0).count() as u64,
+        "a NaN is not a zero, in either encoding"
+    );
+}
+
 // ── Narrowing: the specification's rounding, overflow and non-finite rules ─────
 
 #[test]
