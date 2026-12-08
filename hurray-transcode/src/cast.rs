@@ -68,11 +68,10 @@ const F64_MANT_MASK: u64 = (1 << F64_MANT_BITS) - 1;
 /// What a floating-point format is, as everything here needs to know it.
 ///
 /// Four facts, and the rest derived. The derivations are what keep a new format from
-/// being a new opportunity to state a bias or a maximum wrongly — the one number in the
-/// specification that disagrees with its own formula is exactly a maximum
-/// (`element-types.md` on `float6_e2m3`, whose `(1 + 7/8) × 2^(3-1)` is 7.5 and not the
-/// 3.75 printed beside it; OCP MX v1.0 § 5.3, the normative reference, says 7.5 — issue
-/// #309).
+/// being a new opportunity to state a bias or a maximum wrongly: `element-types.md` had
+/// printed 3.75 beside `float6_e2m3`'s own `(1 + 7/8) × 2^(3-1)`, which is 7.5 (issue
+/// #309, fixed) — and a maximum is what a finite overflow clamps to, so a transcribed
+/// one is wrong on ordinary data, not at an edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FloatRepr {
     exp_bits: u32,
@@ -670,8 +669,7 @@ mod tests {
             FloatRepr::F4E2M1.decode(FloatRepr::F4E2M1.max_finite()),
             6.0
         );
-        // OCP MX v1.0 § 5.3, which element-types.md's formula agrees with and its
-        // printed value does not.
+        // OCP MX v1.0 § 5.3, and element-types.md's formula with it.
         assert_eq!(
             FloatRepr::F6E2M3.decode(FloatRepr::F6E2M3.max_finite()),
             7.5
