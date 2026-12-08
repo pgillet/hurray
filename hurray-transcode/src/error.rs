@@ -21,7 +21,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// | input mismatch | plan / survey / run | [`Error::InputTensorCount`], [`Error::InputBufferCount`], [`Error::InputBufferSize`], [`Error::SourceBufferTooSmall`], [`Error::LayoutReachesBelowBuffer`] |
 /// | not representable here | plan | [`Error::BeyondHostLimit`], [`Error::AllocationFailed`] |
 /// | unusable destination | run | [`Error::OutputTensorCount`], [`Error::DestinationCount`], [`Error::DestinationTooShort`], [`Error::DestinationMisaligned`] |
-/// | conversion refused by survey | survey | [`Error::RepetitionNotHeld`] |
+/// | conversion refused by survey | survey | [`Error::RepetitionNotHeld`], [`Error::NonFiniteNotRepresentable`] |
 /// | anything `hurray-core` rejects | any | [`Error::Core`] |
 ///
 /// The enum is `#[non_exhaustive]`: the remaining families of § 13 — invalid data, and
@@ -315,6 +315,24 @@ pub enum Error {
         dim: u32,
         /// The first logical index at which the data differs from the element the
         /// collapsed layout would keep.
+        index: Vec<u64>,
+    },
+
+    /// A survey refused the conversion: the data carries a NaN or an infinity, and the
+    /// target element type has no such value.
+    ///
+    /// Substituting a finite value for it — clamping an infinity to the largest finite
+    /// magnitude — would be a loss belonging to the conversion rather than to the target
+    /// representation, which is the one kind of loss this crate may not introduce
+    /// (`element-types.md § Non-Finite Values`, ADR-044 § 1).
+    #[error(
+        "cast refused: the data holds {found} at index {index:?}, which the target \
+         element type cannot represent"
+    )]
+    NonFiniteNotRepresentable {
+        /// Which value was found, as the message should name it.
+        found: &'static str,
+        /// The first logical index holding it.
         index: Vec<u64>,
     },
 

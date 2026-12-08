@@ -77,15 +77,45 @@
 //! bytes and whole packing groups in an unpadded layout *is* byte-identical, but a
 //! conversion is not the way to reproduce a buffer's checksum.
 //!
+//! The **element type** converts too, within the floating-point family: `float64`,
+//! `float32`, `bfloat16`, `float16`, the two `float8` data types and the three sub-byte
+//! floats, in every direction — and `complex64` to `complex128` and back, which is the
+//! component type's conversion applied to the real and imaginary parts. This is the first
+//! conversion that reads bytes as *values* rather than moving them, so the arithmetic is
+//! pinned rather than left to the host: `element-types.md § Conversion Arithmetic` fixes
+//! round-to-nearest-ties-to-even, overflow decided **after** rounding, subnormals never
+//! flushed, signed zero preserved, and a NaN reduced to the target's canonical quiet NaN
+//! with its payload *and its sign* dropped. Two of those are not what a hardware cast
+//! does, which is why the conversion is written out rather than delegated.
+//!
+//! A cast whose target lacks a value the source can hold is **survey-gated** rather than
+//! lossy. `float8_e4m3` has a NaN and no infinity; `float4_e2m1` and the two `float6`
+//! formats have neither. Clamping an infinity to the largest finite magnitude would
+//! substitute a value the target never declared — a loss belonging to the conversion
+//! rather than to the representation — so the survey establishes that the data carries
+//! none, and refuses otherwise. A conversion *between* two formats that have neither
+//! needs no survey at all.
+//!
+//! A cast composes with everything above: one pass converts the element type, the layout
+//! and the placement together, and `float32` → `float4_e2m1` writes a packed destination
+//! whose unused tail bits are cleared like any other.
+//!
 //! Four layout variants are refused because the specification does not determine their
 //! buffer size: a tiled layout with strided outer or inner strides, a recursive tiling
 //! whose tile shape does not divide its parent's, and a Morton layout with unequal
 //! `morton_bits`, where `morton.md`'s index formula and its buffer-size formula
 //! contradict each other.
 //!
-//! Everything else — the sparse families, element casting, quantization, sharding,
-//! composites, byte order and device staging — is in the crate's scope and not
-//! implemented yet. Each is refused by name rather than silently mishandled.
+//! Integer and `bool` casts are not here yet, and float-to-integer never will be: an
+//! integer target declares no out-of-range behaviour, so a conversion into one is
+//! admissible only once its values are known to fit, and a float rounded into an integer
+//! without a scale is quantization with a scale of 1. `float8_e8m0` is refused as a data
+//! type — it is a power-of-two scale with no zero and no negative value — and `float128`
+//! for want of portable arithmetic.
+//!
+//! Everything else — the sparse families, quantization, sharding, composites, byte order
+//! and device staging — is in the crate's scope and not implemented yet. Each is refused
+//! by name rather than silently mishandled.
 //!
 //! ## Example
 //!
@@ -135,6 +165,7 @@
 // surface is one function and a handful of types, so a flat root is the better API — and
 // `plan` can then be the function it should be, rather than a module shadowing it.
 mod aligned;
+mod cast;
 mod dest;
 mod error;
 mod packed;
