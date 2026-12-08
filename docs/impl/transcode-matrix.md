@@ -20,10 +20,13 @@ what works today should not have to infer it from an ADR's audit. Hence this tab
 
 **Status as of this writing:** `hurray-transcode` converts between any two **dense**
 layouts — row-major, column-major and strided (reversed axes and broadcasts included),
-tiled, Morton and Hilbert — for every element type, packed sub-byte types included. Four dense variants are `deferred` on
-a specification question rather than on implementation work, each with its issue below.
-Every other implementable row reads `deferred`. The rows that read `refused` are decided
-and permanent, and the reason is recorded with each.
+tiled, Morton and Hilbert — for every element type, packed sub-byte types included; it
+re-places a buffer at a different alignment or `byte_offset`; and it converts the
+**element type** within the floating-point family, `complex64` ↔ `complex128` included,
+under the arithmetic `element-types.md § Conversion Arithmetic` pins. Four dense variants
+are `deferred` on a specification question rather than on implementation work, each with
+its issue below. Every other implementable row reads `deferred`. The rows that read
+`refused` are decided and permanent, and the reason is recorded with each.
 
 Unlike [Implementation Status](implementation-status.md), this page is **hand-maintained**.
 It is updated in the same pass that adds, gates or refuses a conversion — a matrix maintained
@@ -47,20 +50,26 @@ its last column, which is the point of recording it.
 
 | Conversion | Status | Since | Governed by |
 |---|---|---|---|
-| float → wider float (`float16`/`bfloat16` → `float32` → `float64`) | `deferred` | — | § 15 |
-| float → narrower float, target with NaN and infinity (`float16`, `bfloat16`, `float8_e5m2`) | `deferred` | — | § 15 |
-| float → narrower float, target with neither (`float8_e4m3`, `float4_e2m1`, `float6_e2m3`, `float6_e3m2`) | `deferred`, survey-gated | — | § 15 |
-| integer widening (`int8` → `int32`, `uint8` → `uint32`, …) | `deferred` | — | § 14a |
-| integer narrowing (`int32` → `int8`, …) | `deferred`, survey-gated | — | § 14a |
+| float → float, target with a NaN **and** an infinity (`float64`, `float32`, `float16`, `bfloat16`, `float8_e5m2`) — widening and narrowing alike | `supported` | 0.3.0 | `element-types.md § Conversion Arithmetic`, § 15 |
+| float → `float8_e4m3`, which has a NaN and **no infinity** | `survey-gated` | 0.3.0 | § Non-Finite Values — the survey refuses an infinity; a NaN converts to the canonical `0x7F`. |
+| float → `float4_e2m1`, `float6_e2m3`, `float6_e3m2`, which have **neither** | `survey-gated` | 0.3.0 | § Non-Finite Values — the survey refuses a NaN and an infinity alike. A *finite* value above the target's largest saturates, which is the clamping `element-types.md` already mandates. |
+| float → float where the **source** has neither (`float4_e2m1`/`float6` → anything) | `supported` | 0.3.0 | No source value can be non-finite, so nothing is gated whatever the target lacks. |
+| `complex64` ↔ `complex128` | `supported` | 0.3.0 | § Conversion Arithmetic — the component type's rules applied to the real and imaginary parts independently. |
+| integer → integer where the target's range contains the source type's **entire** range (`int8` → `int32`, `uint8` → `int16`, …) | `deferred` | — | § Conversion Arithmetic — unconditionally exact, bit width alone not deciding it. |
+| integer → integer otherwise (`int32` → `int8`, `int8` → `uint16`, `uint8` → `int8`, …) | `deferred`, survey-gated | — | § Overflow — an integer type declares no out-of-range behaviour, so neither wrapping nor saturating is the target's own; a survey establishes that the values fit. |
 | `bool` → `int8`/`uint8` over the `{0, 1}` domain | `deferred` | — | § 14a |
-| `int32` → `float32` and other integer → float casts | *undecided* | — | § 14a, open question |
-| signed ↔ unsigned at the same width | `refused` | — | A bit-identical reinterpretation with a different logical value: `-1` and `255` are not the same number (§ 14a). |
+| integer → float (`int32` → `float32`, …) | `deferred` | — | § Conversion Arithmetic's integer → float row — **decided in scope** (pass 3a), closing ADR-044's open question: the loss is the target's own rounding, exact below `2^(p+1)`. Needs no survey even for a target without a NaN or an infinity, an integer source being unable to carry either. |
+| float → integer | `refused` | — | Without a scale this is quantization with a scale of 1; the scale, the rounding and the zero point belong to `quantization.md` (§ Conversion Arithmetic). |
+| reinterpreting a signed integer's bits as unsigned at the same width | `refused` | — | A bit-identical reinterpretation with a different logical value: `-1` and `255` are not the same number (§ 14a). A *value-preserving* same-width conversion is the integer → integer row above, and is survey-gated rather than refused. |
 | integer → `bool` | `refused` | — | A predicate, not a representation (§ 14a). |
+| `float8_e8m0` at either end | `refused` | — | A power-of-two scale type, not a data type: it represents neither zero nor any negative value, and `0x00`/`0xFF` are reserved patterns that invalidate a descriptor storing them (`element-types.md § Float8 Variants`). Deriving one from data is MXFP's quantization step. |
+| `float128` at either end | `deferred` | — | [#310](https://github.com/pgillet/hurray/issues/310) — no portable 128-bit float arithmetic: Rust has no stable `f128`, so decoding or encoding one needs a soft-float path, which is its own pass. The bytes still move unchanged under a layout, packing or placement conversion. |
+| a complex type paired with a real one, either direction | `refused` | — | `complex64` → `float32` discards a component of the value; the reverse invents one. § Conversion Arithmetic governs neither. |
 | any cast of an extension-typed (private) tensor | `refused` | — | The extension descriptor carries enough to size a buffer, not enough to interpret a value (§ 14g). |
 
 The arithmetic of every cast above — rounding mode, overflow, subnormals, signed zero, NaN
-payloads — is pinned by ADR-044 § 15, which also explains why the specification does not pin
-it yet.
+payloads — is pinned by `element-types.md § Conversion Arithmetic`, which ADR-044 § 15
+preceded and now agrees with.
 
 ## Layouts
 

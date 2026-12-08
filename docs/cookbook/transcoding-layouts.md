@@ -209,8 +209,8 @@ fn main() -> hurray_transcode::Result<()> {
         unreachable!("no descriptor says whether the data repeats")
     };
     assert_eq!(
-        survey.question(),
-        &SurveyQuestion::BroadcastRepetition { axes: vec![0] },
+        survey.questions(),
+        [SurveyQuestion::BroadcastRepetition { axes: vec![0] }],
     );
 
     // Three identical rows: the collapse is exact, and the output is one row.
@@ -337,6 +337,8 @@ or waits.
 
 - [Transcode Matrix](../impl/transcode-matrix.md) — every conversion, its status, and the
   reason for each permanent refusal
+- [Casting a Tensor's Element Type](casting-element-types.md) — the element-type half, and
+  the arithmetic a narrowing cast is held to
 - [Layer 3: Layout Descriptors](layer-3-layout-descriptors.md) — the layouts themselves
 - [Multi-Buffer Tensors](multi-buffer-tensors.md) — why a quantized or sparse tensor has
   more than one buffer, and what a conversion of one has to move

@@ -1221,8 +1221,15 @@ spec, not a reason to withhold a conversion. Finding 4 is housekeeping and gates
   `ALLOW_TRANSCODE`. The direction is settled (§ 3); the scheduling is not.
 - **Whether transcoding ever runs inside a streaming write.** § 6 keeps it possible and
   nothing in this ADR commits to it.
-- **Whether integer → float casts are in scope.** § 14's `type_tag` row names float → float,
-  int → int and `bool` → int, and no pass has yet ruled on `int32` → `float32`. § 1 admits
-  it — the rounding above 2^24 is IEEE's and § 15 now pins it — but it has not been decided,
-  and the first implementation pass should accept or refuse it deliberately rather than
-  inherit it from a rounding rule written for something else.
+- ~~**Whether integer → float casts are in scope.**~~ **Resolved, in scope**, by the first
+  cast pass (3a, element types). § 1 admits it and the specification now has its own
+  integer → float row (`element-types.md § Conversion Arithmetic`): exact while the
+  magnitude is below `2^(p+1)`, rounded above it, and the rounding is the target's own
+  declared behaviour rather than the path's — the same class as `float64` → `float32`. The
+  deliberate part is the gate, and there is none: unlike integer *narrowing*, which is
+  survey-gated because an integer target declares no out-of-range behaviour, an integer
+  **source** cannot carry a NaN or an infinity, so the one thing a cast's survey exists to
+  establish cannot fail. A target without an infinity still saturates a too-large finite
+  value, which is the clamping `element-types.md` already mandates. Implemented with the
+  integer family (pass 3b); the row in `docs/impl/transcode-matrix.md` carries the
+  decision.

@@ -1,0 +1,299 @@
+# Casting a Tensor's Element Type
+
+A consumer reads `float16` and the weights arrived as `float32`. A producer wants MXFP4 on
+the wire and holds `float32` in memory. A debugging tool wants `float64` so it can print
+exact values.
+
+All three ask for the same thing: the same logical tensor, stored in a different
+floating-point format. That is a conversion like any other — `type_tag` is a descriptor
+field, and two descriptors of one logical value may differ in it — but it is the first one
+that reads the payload as **values** rather than moving bytes, and that makes the
+arithmetic part of the contract.
+
+[Converting a Tensor's Layout](transcoding-layouts.md) covers the layout half and
+[Buffer Alignment and Placement](buffer-placement.md) the placement half. A target can ask
+for any combination:
+
+```rust
+use hurray_core::{ElementType, LayoutDescriptor};
+use hurray_transcode::Target;
+
+// The element type alone — the layout is not restated, so it cannot be restated wrongly.
+let narrow = Target::element_type(ElementType::Float16);
+assert_eq!(narrow.requested_layout(), None);
+
+// Or together with a layout change and a placement, in any order.
+let everything = Target::layout(LayoutDescriptor::ColMajor)
+    .with_element_type(ElementType::Float16)
+    .with_byte_offset(64);
+assert_eq!(everything.requested_element_type(), Some(ElementType::Float16));
+```
+
+## What converts
+
+Float to float, in every direction, across the nine floating-point data types the format
+defines: `float64`, `float32`, `bfloat16`, `float16`, `float8_e5m2`, `float8_e4m3`,
+`float4_e2m1`, `float6_e2m3` and `float6_e3m2`. `complex64` and `complex128` convert to
+each other, which is the component type's conversion applied to the real and imaginary
+parts independently.
+
+A widening cast is **exact**: every `float16` value is a `float32` value, so nothing is
+lost and the source's advisory statistics are carried through unchanged.
+
+```rust
+# use hurray_core::descriptor::TensorDescriptor;
+# use hurray_core::{
+#     buffer_size_bytes, BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape,
+#     SyncMode, MIN_BUFFER_ALIGNMENT,
+# };
+# use hurray_transcode::{plan, AlignedDestination, Planned, Target};
+# fn main() -> Result<(), hurray_transcode::Error> {
+// Three float16 values: 1.0, -2.5 and the smallest subnormal.
+let data: Vec<u8> = [0x3C00u16, 0xC100, 0x0001]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+let shape = Shape::new(vec![3])?;
+let handle = BufferHandle::new(6, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced)?;
+let source = TensorDescriptor::new(
+    1, 0, ElementType::Float16, shape, 0, LayoutDescriptor::RowMajor, vec![handle],
+    None, None, None, None,
+)?;
+
+let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32))? else {
+    unreachable!("float32 represents every float16 value");
+};
+assert_eq!(ready.outputs()[0].element_type, ElementType::Float32);
+assert_eq!(ready.destinations(0)[0].byte_size, 12);
+
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&data]], &mut [&mut [out.as_mut_slice()]])?;
+let values: Vec<f32> = out
+    .as_slice()
+    .chunks_exact(4)
+    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+    .collect();
+assert_eq!(values[0], 1.0);
+assert_eq!(values[1], -2.5);
+// The subnormal is not flushed: 2^-24, exactly.
+assert_eq!(values[2], 5.9604645e-8);
+# Ok(())
+# }
+```
+
+## The arithmetic is pinned, and it is not the hardware's
+
+`element-types.md § Conversion Arithmetic` fixes what a narrowing cast computes, because
+an unpinned rounding mode lets two conforming implementations produce different bytes for
+the same request — and a round-trip test cannot find it, since a pair of symmetric errors
+cancels.
+
+| Rule | What it means |
+|---|---|
+| Rounding | Round to nearest, ties to even. |
+| Overflow | Decided **after** rounding, against `2^(emax+1)` — not against the largest finite value. |
+| Subnormals | Never flushed, in either direction. |
+| Signed zero | Preserved, including a negative value that rounds to zero. |
+| NaN | Becomes the target's canonical quiet NaN: payload **and sign** dropped. |
+| Infinity | Keeps its sign, where the target has an infinity. |
+
+Two of those are not what an ordinary cast does. A hardware cast preserves a NaN's sign
+and payload, and the overflow rule is easy to state backwards: converting to `float16`,
+whose largest finite value is 65504 and whose threshold is the midpoint 65520, **65519
+rounds to 65504** while 65520 becomes an infinity.
+
+```rust
+# use hurray_core::descriptor::TensorDescriptor;
+# use hurray_core::{
+#     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+#     MIN_BUFFER_ALIGNMENT,
+# };
+# use hurray_transcode::{plan, AlignedDestination, Planned, Target};
+# fn main() -> Result<(), hurray_transcode::Error> {
+let values: [f32; 4] = [65519.0, 65520.0, -1e-30, f32::NAN];
+let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+# let shape = Shape::new(vec![4])?;
+# let handle = BufferHandle::new(16, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced)?;
+# let source = TensorDescriptor::new(
+#     1, 0, ElementType::Float32, shape, 0, LayoutDescriptor::RowMajor, vec![handle],
+#     None, None, None, None,
+# )?;
+let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float16))? else {
+    unreachable!("float16 has both non-finite values, so nothing needs establishing");
+};
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&data]], &mut [&mut [out.as_mut_slice()]])?;
+let words: Vec<u16> = out
+    .as_slice()
+    .chunks_exact(2)
+    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    .collect();
+assert_eq!(
+    words,
+    [
+        0x7BFF, // 65519 → 65504, the largest finite value
+        0x7C00, // 65520 → +infinity, the tie going to even
+        0x8000, // -1e-30 → negative zero, sign kept
+        0x7E00, // NaN → the one canonical pattern
+    ]
+);
+# Ok(())
+# }
+```
+
+Because the loss is the target's own — a `float16` cannot hold more than eleven
+significand bits, and says so — a narrowing cast needs no survey. What it does lose is the
+statistics section: a small value rounding to zero changes `nnz`, an overflow sets
+`has_inf`, and the range and the moments all shift, so the section is dropped rather than
+carried as an approximation (ADR-044 § 7).
+
+## A target with no NaN and no infinity asks the data first
+
+Three of the formats have no infinity, and two of those have no NaN either:
+
+| Target | Has a NaN | Has an infinity |
+|---|---|---|
+| `float16`, `bfloat16`, `float32`, `float64`, `float8_e5m2` | yes | yes |
+| `float8_e4m3` | yes | **no** |
+| `float4_e2m1`, `float6_e2m3`, `float6_e3m2` | **no** | **no** |
+
+There is nothing for an infinity to *become* in a format that has none. Clamping it to the
+largest finite magnitude would substitute a value the target never declared — a loss
+belonging to the conversion rather than to the representation, which is the one kind this
+crate may not introduce. So the conversion is planned as `NeedsSurvey`, and the survey
+establishes that the data carries none.
+
+```rust
+# use hurray_core::descriptor::TensorDescriptor;
+# use hurray_core::{
+#     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+#     MIN_BUFFER_ALIGNMENT,
+# };
+# use hurray_transcode::{plan, AlignedDestination, Error, Planned, SurveyQuestion, Target};
+# fn main() -> Result<(), hurray_transcode::Error> {
+# let shape = Shape::new(vec![5])?;
+# let handle = BufferHandle::new(20, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced)?;
+# let source = TensorDescriptor::new(
+#     1, 0, ElementType::Float32, shape, 0, LayoutDescriptor::RowMajor, vec![handle],
+#     None, None, None, None,
+# )?;
+let target = Target::element_type(ElementType::Float4E2M1);
+let Planned::NeedsSurvey(survey) = plan(&source, &target)? else {
+    unreachable!("MXFP4 has neither value, so the data decides");
+};
+assert_eq!(
+    survey.questions(),
+    [SurveyQuestion::NonFiniteValues { nan: true, infinity: true }]
+);
+// The output descriptor is already final: this is a question of admissibility, not size.
+assert_eq!(survey.outputs()[0].element_type, ElementType::Float4E2M1);
+
+// Finite data: admissible. Five 4-bit elements occupy three bytes, and the unused
+// final nibble is cleared.
+let finite: Vec<u8> = [0.5f32, 1.0, -1.5, 6.0, 0.0]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+let ready = survey.survey(&[&[&finite]])?;
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&finite]], &mut [&mut [out.as_mut_slice()]])?;
+assert_eq!(out.as_slice(), [0x21, 0x7B, 0x00]);
+
+// One infinity refuses the conversion, and says where it is.
+let infinite: Vec<u8> = [0.5f32, 1.0, f32::INFINITY, 6.0, 0.0]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+let err = survey.survey(&[&[&infinite]]).unwrap_err();
+assert!(matches!(
+    err,
+    Error::NonFiniteNotRepresentable { found: "an infinity", .. }
+));
+# Ok(())
+# }
+```
+
+`float8_e4m3` is the in-between case: it has a NaN, so only an infinity is refused, and
+the survey says exactly that — `NonFiniteValues { nan: false, infinity: true }`. A
+conversion *between* two formats that have neither, such as `float4_e2m1` to
+`float6_e2m3`, needs no survey at all: no source value can be non-finite in the first
+place.
+
+A finite value above the target's largest is a different matter, and is not refused: it
+saturates, which is the clamping `element-types.md` already requires of the sub-byte
+floats. Converting `1e30` to `float8_e4m3` gives 448.
+
+## One pass, several conversions
+
+A cast composes with the layout and the placement. The engine reads at the source's
+addressing, converts, and writes at the target's — in one pass, with no intermediate
+buffer, whatever combination was asked for.
+
+```rust
+# use hurray_core::descriptor::TensorDescriptor;
+# use hurray_core::{
+#     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+#     MIN_BUFFER_ALIGNMENT,
+# };
+# use hurray_transcode::{plan, AlignedDestination, Planned, Target};
+# fn main() -> Result<(), hurray_transcode::Error> {
+// A 2×3 float32 row-major tensor holding 1..=6.
+let data: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+# let shape = Shape::new(vec![2, 3])?;
+# let handle = BufferHandle::new(24, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced)?;
+# let source = TensorDescriptor::new(
+#     1, 0, ElementType::Float32, shape, 0, LayoutDescriptor::RowMajor, vec![handle],
+#     None, None, None, None,
+# )?;
+let target =
+    Target::layout(LayoutDescriptor::ColMajor).with_element_type(ElementType::Float16);
+let Planned::Ready(ready) = plan(&source, &target)? else {
+    unreachable!("neither half needs the data");
+};
+assert_eq!(ready.outputs()[0].layout, LayoutDescriptor::ColMajor);
+assert_eq!(ready.outputs()[0].element_type, ElementType::Float16);
+
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&data]], &mut [&mut [out.as_mut_slice()]])?;
+// Column-major order, in float16: 1, 4, 2, 5, 3, 6.
+let words: Vec<u16> = out
+    .as_slice()
+    .chunks_exact(2)
+    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    .collect();
+assert_eq!(words, [0x3C00, 0x4400, 0x4000, 0x4500, 0x4200, 0x4600]);
+# Ok(())
+# }
+```
+
+A cast is never answered by sharing the source buffer, however little else changes: every
+element has to be rewritten. Asking for the type the tensor already has is not a cast at
+all, and still aliases.
+
+## What is refused, and why
+
+Each refusal is an `UnsupportedConversion` naming both ends and the reason.
+
+| Refused | Why |
+|---|---|
+| any cast involving an integer or `bool` type | An integer target declares no out-of-range behaviour, so a conversion into one is admissible only once the values are known to fit. The integer family is a later pass. |
+| float → integer | Without a scale this is quantization with a scale of 1, and the scale, the rounding and the zero point belong to `quantization.md`. |
+| `float8_e8m0` at either end | A power-of-two scale type: it represents neither zero nor any negative value, and both its edge patterns are reserved. Deriving one from data is MXFP's quantization step. |
+| `float128` at either end | No portable 128-bit float arithmetic here. The bytes still move under a layout or placement conversion. |
+| a complex type paired with a real one | Dropping an imaginary part discards a component of the value; inventing one is not a conversion the specification governs. |
+| any cast of an extension-typed tensor | Its descriptor carries enough to size a buffer and not enough to interpret a value, so a private type moves and repacks but never casts. |
+
+## See also
+
+- [Converting a Tensor's Layout](transcoding-layouts.md) — the layout half, and the survey
+  a broadcast collapse needs.
+- [Buffer Alignment and Placement](buffer-placement.md) — alignment and `byte_offset`.
+- [Packed Sub-Byte Tensors](packed-sub-byte-tensors.md) — how a 4-bit or 6-bit destination
+  is packed, and why its tail bits are cleared.
+- `cargo run --example element_casts -p hurray-transcode` — every snippet on this page,
+  runnable.
+- [Transcode Conversion Matrix](../impl/transcode-matrix.md) — which conversions this
+  version performs, and which it refuses.

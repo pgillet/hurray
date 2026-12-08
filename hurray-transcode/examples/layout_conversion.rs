@@ -144,10 +144,10 @@ fn main() -> hurray_transcode::Result<()> {
     let Planned::NeedsSurvey(survey) = plan(&full, &collapse)? else {
         unreachable!("collapsing an axis is never decidable from descriptors alone");
     };
-    println!("collapse asks the data: {:?}", survey.question());
+    println!("collapse asks the data: {:?}", survey.questions());
     assert!(matches!(
-        survey.question(),
-        SurveyQuestion::BroadcastRepetition { .. }
+        survey.questions(),
+        [SurveyQuestion::BroadcastRepetition { .. }]
     ));
 
     // Three identical rows: admissible.

@@ -34,6 +34,7 @@ Every field of a `Target` is optional, and what an absent one means is **not uni
 | Absent field | What the plan uses |
 |---|---|
 | `layout` | the source's layout |
+| `element_type` | the source's element type — see [Casting a Tensor's Element Type](casting-element-types.md) |
 | `alignment` | the source buffer's declared alignment |
 | `byte_offset` | **the plan's own choice** — see [Where the tensor starts](#where-the-tensor-starts) |
 
