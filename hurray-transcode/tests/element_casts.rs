@@ -694,8 +694,10 @@ fn complex_converts_component_by_component() {
 fn the_refused_pairs_say_why() {
     let float32 = tensor(ElementType::Float32, vec![4]);
     let cases: [(ElementType, &str); 5] = [
-        (ElementType::Int32, "integer"),
-        (ElementType::Bool, "integer"),
+        // A float into an integer target is quantization with a scale of 1, which the
+        // message says rather than offering a rounding mode.
+        (ElementType::Int32, "quantization"),
+        (ElementType::Bool, "predicate"),
         (ElementType::Float8E8M0, "scale type"),
         (ElementType::Float128, "float128"),
         (ElementType::Complex64, "imaginary"),
@@ -708,13 +710,239 @@ fn the_refused_pairs_say_why() {
         );
     }
 
-    // And from the other side: an integer source is the integer pass's too.
+    // From the other side: into `bool` is a predicate whatever the source, and out of
+    // `bool` into a float is a conversion the specification does not yet govern.
     let int8 = tensor(ElementType::Int8, vec![4]);
-    let err = plan(&int8, &Target::element_type(ElementType::Float32)).unwrap_err();
+    let err = plan(&int8, &Target::element_type(ElementType::Bool)).unwrap_err();
     assert!(
-        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("integer")),
+        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("predicate")),
         "{err}"
     );
+    let boolean = tensor(ElementType::Bool, vec![8]);
+    let err = plan(&boolean, &Target::element_type(ElementType::Float32)).unwrap_err();
+    assert!(
+        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("#313")),
+        "{err}"
+    );
+
+    // An integer paired with a complex type is governed by no row in either direction.
+    for (source, target) in [
+        (ElementType::Int32, ElementType::Complex64),
+        (ElementType::Complex64, ElementType::Int32),
+    ] {
+        let err = plan(&tensor(source, vec![4]), &Target::element_type(target)).unwrap_err();
+        assert!(
+            matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("complex")),
+            "{source:?} → {target:?}: {err}"
+        );
+    }
+}
+
+// ── Integers: exact or refused, never wrapped and never saturated ─────────────
+
+/// A widening-by-range integer conversion needs no survey, and carries the value.
+#[test]
+fn an_integer_target_containing_the_source_range_needs_no_survey() {
+    let source = tensor(ElementType::Int8, vec![4]);
+    let bytes: Vec<u8> = vec![0x00, 0x7F, 0x80, 0xFF]; // 0, 127, -128, -1
+    let (out, ready) = convert(&source, &Target::element_type(ElementType::Int32), &bytes);
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Int32);
+    let values: Vec<i32> = out
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(values, [0, 127, -128, -1], "sign extension, not zero fill");
+
+    // Unsigned into a wider signed type is the specification's other example.
+    let source = tensor(ElementType::Uint8, vec![2]);
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Int16),
+        &[0x00, 0xFF],
+    );
+    let values: Vec<i16> = out
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(values, [0, 255]);
+}
+
+/// Where the ranges do not nest, the conversion is admissible only once the data says
+/// so — and a value outside the range refuses it, naming the value and its index.
+#[test]
+fn an_integer_target_narrower_by_range_asks_the_data_first() {
+    let source = tensor(ElementType::Int32, vec![3]);
+    let target = Target::element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("int32 → int8 cannot be decided from the descriptors")
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::IntegerRange {
+            min: -128,
+            max: 127
+        }]
+    );
+    assert_eq!(survey.outputs()[0].element_type, ElementType::Int8);
+
+    // Values that fit: converted exactly.
+    let fits: Vec<u8> = [-128i32, 0, 127]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let ready = survey.survey(&[&[&fits]]).unwrap();
+    assert_eq!(run(&ready, &fits), [0x80, 0x00, 0x7F]);
+
+    // One value past the range refuses the whole conversion — not wrapped to -128, and
+    // not saturated to 127 (`element-types.md § Overflow`).
+    let overflows: Vec<u8> = [1i32, 128, 3]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let err = survey.survey(&[&[&overflows]]).unwrap_err();
+    assert!(
+        matches!(&err, Error::IntegerOutOfRange { value, index }
+            if *value == 128 && index.as_slice() == [1]),
+        "{err}"
+    );
+
+    // And a negative value into an unsigned target is refused as the value it is, not as
+    // the pattern it stores.
+    let target = Target::element_type(ElementType::Uint8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("int32 → uint8 is gated")
+    };
+    let negative: Vec<u8> = [1i32, -1, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let err = survey.survey(&[&[&negative]]).unwrap_err();
+    assert!(
+        matches!(&err, Error::IntegerOutOfRange { value, .. } if *value == -1),
+        "{err}"
+    );
+}
+
+/// Same width, both signednesses: a conversion by **range**, which is why neither
+/// direction is a reinterpretation of the bits.
+#[test]
+fn a_same_width_signedness_change_is_a_value_conversion() {
+    let source = tensor(ElementType::Uint8, vec![2]);
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Int8)).unwrap()
+    else {
+        panic!("uint8 → int8 is narrowing by range")
+    };
+    // 127 fits; 128 does not, and is not reinterpreted as -128.
+    let ready = survey.survey(&[&[&[0x7F, 0x00]]]).unwrap();
+    assert_eq!(run(&ready, &[0x7F, 0x00]), [0x7F, 0x00]);
+    let err = survey.survey(&[&[&[0x7F, 0x80]]]).unwrap_err();
+    assert!(
+        matches!(&err, Error::IntegerOutOfRange { value, index }
+            if *value == 128 && index.as_slice() == [1]),
+        "{err}"
+    );
+}
+
+/// `bool` to an integer: false is 0, true is 1, at every integer width, and the source is
+/// read as the LSB-first bit field § Boolean Type defines.
+#[test]
+fn bool_to_an_integer_is_exact_at_every_width() {
+    // Five elements in one byte: 0x0D is [true, false, true, true, false].
+    let source = tensor(ElementType::Bool, vec![5]);
+    let (out, ready) = convert(&source, &Target::element_type(ElementType::Uint8), &[0x0D]);
+    assert_eq!(out, [1, 0, 1, 1, 0]);
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Uint8);
+
+    // The widest integer target, and a packed 2-bit one: both exact, neither gated.
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Int64), &[0x0D]);
+    let values: Vec<i64> = out
+        .chunks_exact(8)
+        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(values, [1, 0, 1, 1, 0]);
+
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Int2), &[0x0D]);
+    // Four 2-bit elements per byte, LSB-first: 1, 0, 1, 1 then 0 in the second byte.
+    assert_eq!(out, [0b01_01_00_01, 0b00]);
+}
+
+/// Integer to float: no survey, and the loss is the target's own rounding.
+#[test]
+fn an_integer_to_float_cast_is_never_gated() {
+    // int32 → float32 is inexact above 2^24, and still needs no survey: an integer
+    // source cannot carry a NaN or an infinity, which is the only thing a cast's survey
+    // establishes.
+    let source = tensor(ElementType::Int32, vec![4]);
+    let bytes: Vec<u8> = [0i32, -1, 16_777_217, -16_777_217]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let (out, ready) = convert(&source, &Target::element_type(ElementType::Float32), &bytes);
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Float32);
+    let values: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // 2^24 + 1 is the tie between 2^24 and 2^24 + 2; ties-to-even takes 2^24.
+    assert_eq!(values, [0.0, -1.0, 16_777_216.0, -16_777_216.0]);
+    // An integer zero is a *positive* zero: no integer type has a negative one.
+    assert!(values[0].is_sign_positive());
+
+    // A target with neither a NaN nor an infinity is reached unconditionally too, and a
+    // magnitude past its largest finite value saturates as § Overflow requires.
+    let source = tensor(ElementType::Int8, vec![4]);
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float4E2M1),
+        &[0x00, 0x06, 0x7F, 0x80], // 0, 6, 127, -128
+    );
+    // Two 4-bit elements per byte, LSB-first: 0 and 6, then the two saturated values.
+    assert_eq!(out, [0b0111_0000, 0b1111_0111]);
+    assert_eq!(f4e2m1_value(out[1] >> 4), -6.0);
+}
+
+/// An integer conversion carries the statistics section in both directions, which a
+/// narrowing float cast does not: out of range it is refused rather than approximated,
+/// so a plan that runs converted every value exactly (ADR-044 § 7).
+#[test]
+fn an_integer_cast_keeps_the_statistics_a_narrowing_float_cast_would_drop() {
+    let source = with_statistics(
+        ElementType::Int32,
+        vec![2],
+        Some(Statistics {
+            computed_mask: StatisticsMask(StatisticsMask::VALUE_RANGE_VALID),
+            nnz: 0,
+            sparsity_ratio: 0.0,
+            value_min: -5.0,
+            value_max: 5.0,
+            value_abs_max: 5.0,
+            value_mean: 0.0,
+            value_stddev: 0.0,
+            nm_n: 0,
+            nm_m: 0,
+            has_nan: false,
+            has_inf: false,
+        }),
+    );
+    // Narrowing by range, so the plan is gated — and the section survives the survey.
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Int8)).unwrap()
+    else {
+        panic!("int32 → int8 is gated")
+    };
+    assert_eq!(
+        survey.outputs()[0]
+            .statistics
+            .as_ref()
+            .map(|s| (s.value_min, s.value_max)),
+        Some((-5.0, 5.0))
+    );
+
+    // int32 → float32 rounds above 2^24, so the section goes.
+    let Planned::Ready(lossy) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("an integer source is never gated")
+    };
+    assert!(lossy.outputs()[0].statistics.is_none());
+    assert!(!lossy.outputs()[0].flags().has_statistics());
 }
 
 #[test]
