@@ -15,6 +15,49 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: integer element-type conversion**
+  ([#272](https://github.com/pgillet/hurray/issues/272),
+  `element-types.md § Conversion Arithmetic`, § Overflow). `Target::element_type(…)` now
+  reaches the integer family: `int8` through `int64`, `uint8` through `uint64`, the packed
+  `int4`, `uint4`, `int2` and `uint2`, `bool` into any of them, and any of them into a
+  floating-point type. It composes with the layout and the placement like any other cast.
+
+  An integer conversion is **exact or refused, never wrapped and never saturated**. An
+  integer type declares no out-of-range behaviour of its own, so either choice would be a
+  loss belonging to the conversion rather than to the target, and the specification
+  requires a refusal instead. That splits integer targets by **range**, not by bit width:
+  where the target's range contains the source type's entire range (`int8` → `int32`,
+  `uint8` → `int16`, `int4` → `int8`) the plan is `Ready` and exact; where it does not
+  (`int32` → `int8`, and `uint8` → `int8`, which is narrower by range at equal width) the
+  plan is `NeedsSurvey` with the new `SurveyQuestion::IntegerRange { min, max }`, and the
+  survey refuses with the new `Error::IntegerOutOfRange`, naming the offending **value**
+  as well as its index — which value overflowed being what says how wide a target would
+  hold the data.
+
+  `bool` to an integer is exact at every width (false 0, true 1, read as the LSB-first bit
+  field `element-types.md § Boolean Type` defines). An integer into a float is never
+  gated, an integer source being unable to carry a NaN or an infinity, and its loss is the
+  target's own rounding: exact below `2^(p+1)` for a target with `p` significand bits, and
+  a magnitude past the target's range overflows exactly as a float source's would. The
+  integer path does **not** route through the `float64` carrier — `int64` and `uint64`
+  reach magnitudes needing 64 significand bits, so a carrier would round before the target
+  did — and instead rounds the exact integer onto the target's grid once.
+
+  Unlike a narrowing float cast, an integer cast **keeps the statistics section** even
+  when it narrows (ADR-044 § 7): a conversion that narrows either reproduced every value
+  or was refused, so the carried facts stay true.
+
+  Refused, each naming its reason: `float` → integer (quantization with a scale of 1,
+  whose scale, rounding and zero point belong to `quantization.md`); any conversion *into*
+  `bool`, a predicate rather than a representation; reinterpreting a signed integer's bits
+  as unsigned at the same width (`-1` and `255` are not the same number); and an integer
+  paired with a complex type. `bool` → float is refused for a different reason — it would
+  be exact, and `element-types.md § Conversion Arithmetic` governs no such row, so
+  [#313](https://github.com/pgillet/hurray/issues/313) proposes one.
+
+  [Casting a Tensor's Element Type](docs/cookbook/casting-element-types.md) and
+  `cargo run --example element_casts -p hurray-transcode` both cover the integer half.
+
 - **`hurray-transcode`: element-type conversion across the floating-point family**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 15,
   `element-types.md § Conversion Arithmetic`). `Target::element_type(…)` — and
@@ -54,13 +97,11 @@ workspace share one version and are released together.
   it, because a small value rounding to zero changes `nnz`, an overflow sets `has_inf`,
   and the range and the moments all shift.
 
-  Refused, each naming its reason: any cast involving an integer or `bool` type, which is
-  the integer pass's; `float8_e8m0`, a power-of-two scale type representing neither zero
-  nor any negative value; `float128`, for want of portable 128-bit float arithmetic
-  ([#310](https://github.com/pgillet/hurray/issues/310)); a complex type paired with a
-  real one; and any cast of an extension-typed tensor, whose descriptor sizes a buffer
-  without interpreting a value. Float-to-integer is refused permanently: without a scale
-  it is quantization with a scale of 1.
+  Refused, each naming its reason: `float8_e8m0`, a power-of-two scale type representing
+  neither zero nor any negative value; `float128`, for want of portable 128-bit float
+  arithmetic ([#310](https://github.com/pgillet/hurray/issues/310)); a complex type paired
+  with a real one; and any cast of an extension-typed tensor, whose descriptor sizes a
+  buffer without interpreting a value.
 
   New cookbook page: [Casting a Tensor's Element Type](docs/cookbook/casting-element-types.md),
   with `cargo run --example element_casts -p hurray-transcode` beside it.

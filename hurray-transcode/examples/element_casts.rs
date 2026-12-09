@@ -1,12 +1,16 @@
 //! Converting a tensor's element type: `cargo run --example element_casts`
 //!
-//! Four things this prints, in order:
+//! Seven things this prints, in order:
 //!
 //! 1. A widening cast — exact, so the statistics section survives it.
 //! 2. A narrowing cast, with the three results a hardware cast would get wrong.
 //! 3. A cast into `float4_e2m1`, which has no NaN and no infinity, so the data is
 //!    surveyed before the conversion is allowed to run.
-//! 4. A cast and a layout change in one pass.
+//! 4. An integer conversion whose target holds the whole source range: ready, exact.
+//! 5. One whose target does not: surveyed, and refused by a value that does not fit —
+//!    neither wrapped nor saturated.
+//! 6. A `bool` mask unpacked into whole bytes, and an integer rounded into a float.
+//! 7. A cast and a layout change in one pass.
 
 use hurray_core::descriptor::{Statistics, StatisticsMask, TensorDescriptor};
 use hurray_core::{
@@ -19,6 +23,9 @@ fn main() -> Result<(), Error> {
     widening()?;
     narrowing()?;
     survey_gated()?;
+    integer_widening()?;
+    integer_gated()?;
+    bool_and_integer_to_float()?;
     cast_and_layout()?;
     Ok(())
 }
@@ -106,6 +113,83 @@ fn survey_gated() -> Result<(), Error> {
         }
         other => unreachable!("an infinity has no image in float4_e2m1: {other:?}"),
     }
+    Ok(())
+}
+
+/// `int8` → `int32`: the target's range contains the source type's entire range, so the
+/// conversion is exact for every value and needs no survey.
+fn integer_widening() -> Result<(), Error> {
+    let data: Vec<u8> = vec![0x00, 0x7F, 0x80, 0xFF]; // 0, 127, -128, -1
+    let source = descriptor(ElementType::Int8, vec![4])?;
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Int32))? else {
+        unreachable!("int32's range contains int8's, so there is nothing to establish");
+    };
+    let out = run(&ready, &data)?;
+    let values: Vec<i32> = out
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap_or([0; 4])))
+        .collect();
+    println!("integer    int8 → int32: {values:?} (sign extended, not zero filled)");
+    Ok(())
+}
+
+/// `uint8` → `int8`: the same width, and still gated — 200 is not an `int8`, and the
+/// specification refuses the conversion rather than wrapping it to -56 or clamping it
+/// to 127.
+fn integer_gated() -> Result<(), Error> {
+    let source = descriptor(ElementType::Uint8, vec![3])?;
+    let target = Target::element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target)? else {
+        unreachable!("uint8's 128..=255 is outside int8's range");
+    };
+    println!(
+        "integer    uint8 → int8 asks the data: {:?}",
+        survey.questions()
+    );
+
+    // In range: converted exactly.
+    let fits = [0u8, 1, 127];
+    let ready = survey.survey(&[&[&fits]])?;
+    println!("           fits:    {:?}", run(&ready, &fits)?);
+
+    // Out of range: refused, naming the value — which is what says how wide a target
+    // would hold the data.
+    let overflows = [0u8, 200, 127];
+    match survey.survey(&[&[&overflows]]) {
+        Err(Error::IntegerOutOfRange { value, index }) => {
+            println!("           refused: {value} at index {index:?}");
+        }
+        other => unreachable!("200 has no image in int8: {other:?}"),
+    }
+    Ok(())
+}
+
+/// Two conversions out of the integer family: a `bool` mask into whole bytes, and an
+/// integer into a float, where the loss is the target's own rounding.
+fn bool_and_integer_to_float() -> Result<(), Error> {
+    // Five bools in one byte, LSB-first: 0x0D is [true, false, true, true, false].
+    let source = descriptor(ElementType::Bool, vec![5])?;
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Uint8))? else {
+        unreachable!("{{0, 1}} fits every integer range");
+    };
+    println!("bool       bool → uint8: {:?}", run(&ready, &[0x0D])?);
+
+    // int32 → float32 is exact to 2^24 and rounds above it. 2^24 + 1 is the tie between
+    // 2^24 and 2^24 + 2, and ties-to-even takes it down.
+    let data: Vec<u8> = [1i32, -16_777_217, 16_777_217]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let source = descriptor(ElementType::Int32, vec![3])?;
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32))? else {
+        unreachable!("an integer source carries no NaN and no infinity, so nothing is gated");
+    };
+    let out = run(&ready, &data)?;
+    let values: Vec<f32> = out
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap_or([0; 4])))
+        .collect();
+    println!("integer    int32 → float32: {values:?} (rounded above 2^24, never refused)");
     Ok(())
 }
 

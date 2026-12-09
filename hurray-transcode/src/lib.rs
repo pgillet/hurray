@@ -96,6 +96,18 @@
 //! none, and refuses otherwise. A conversion *between* two formats that have neither
 //! needs no survey at all.
 //!
+//! The **integer** types cast too — `int8` through `int64`, `uint8` through `uint64`, the
+//! packed `int4`, `uint4`, `int2` and `uint2`, and `bool` into any of them — and they are
+//! gated by a different question. A float target declares what it does with a value it
+//! cannot hold; an integer type declares nothing of the kind, so neither wrapping nor
+//! saturating is the target's own and § Overflow requires the conversion to be
+//! **refused** instead. Which means an integer conversion is exact or it does not happen:
+//! unconditionally where the target's range contains the source type's entire range —
+//! which the bit width does not decide, `uint8` → `int8` being narrower by range at equal
+//! width — and otherwise once a survey has established that the values fit. An integer
+//! into a float needs no survey at all, an integer source being unable to carry a NaN or
+//! an infinity, and its loss is the target's own rounding.
+//!
 //! A cast composes with everything above: one pass converts the element type, the layout
 //! and the placement together, and `float32` → `float4_e2m1` writes a packed destination
 //! whose unused tail bits are cleared like any other.
@@ -106,12 +118,14 @@
 //! `morton_bits`, where `morton.md`'s index formula and its buffer-size formula
 //! contradict each other.
 //!
-//! Integer and `bool` casts are not here yet, and float-to-integer never will be: an
-//! integer target declares no out-of-range behaviour, so a conversion into one is
-//! admissible only once its values are known to fit, and a float rounded into an integer
-//! without a scale is quantization with a scale of 1. `float8_e8m0` is refused as a data
-//! type — it is a power-of-two scale with no zero and no negative value — and `float128`
-//! for want of portable arithmetic.
+//! Float-to-integer never will be here: a float rounded into an integer without a scale
+//! is quantization with a scale of 1, and the scale, the rounding and the zero point all
+//! belong to `quantization.md`. Nor is a conversion *into* `bool`, which is a predicate
+//! rather than a representation. `bool` into a float is the one absent rather than
+//! decided case — it would be exact, and the specification governs no such row
+//! ([#313](https://github.com/pgillet/hurray/issues/313)). `float8_e8m0` is refused as a
+//! data type — it is a power-of-two scale with no zero and no negative value — and
+//! `float128` for want of portable arithmetic.
 //!
 //! Everything else — the sparse families, quantization, sharding, composites, byte order
 //! and device staging — is in the crate's scope and not implemented yet. Each is refused
