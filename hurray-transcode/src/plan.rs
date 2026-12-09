@@ -14,7 +14,7 @@ use hurray_core::{BufferHandle, DeviceTag, ElementType, LayoutDescriptor, SyncMo
 
 use hurray_core::layout::addressing::HilbertCoder;
 
-use crate::cast::Cast;
+use crate::cast::{Cast, Gate};
 use crate::remap::{destination_geometry, source_geometry, Addressing, Remap};
 use crate::width::ElementWidth;
 use crate::{Error, Result};
@@ -242,13 +242,26 @@ impl Target {
     /// the target cannot represent. Clamping one to a finite magnitude would be a loss
     /// belonging to the conversion rather than to the target (ADR-044 § 1).
     ///
+    /// The **integer** types convert too — `int8` through `int64`, `uint8` through
+    /// `uint64`, the packed `int4`, `uint4`, `int2` and `uint2`, `bool` into any of them,
+    /// and any of them into a float — and an integer target is gated by its **range**
+    /// rather than by a non-finite value. An integer type declares no out-of-range
+    /// behaviour, so neither wrapping nor saturating is the target's own and
+    /// `element-types.md § Overflow` requires the conversion to be refused instead: it is
+    /// unconditional where the target's range contains the source type's entire range,
+    /// and otherwise [`Planned::NeedsSurvey`] with
+    /// [`SurveyQuestion::IntegerRange`] — which bit width does not decide, `uint8` →
+    /// `int8` being narrower by range at equal width. An integer into a float is never
+    /// gated, an integer source carrying neither a NaN nor an infinity.
+    ///
     /// Refused with [`Error::UnsupportedConversion`], each for its own reason the error
-    /// states: any integer, `bool` or float-to-integer cast (the integer pass's, and
-    /// float-to-integer is quantization with a scale of 1); `float8_e8m0`, a power-of-two
-    /// scale type that represents neither zero nor a negative value; `float128`, which has
-    /// no portable arithmetic here; a complex type paired with a real one; and any cast of
-    /// an extension-typed tensor, whose descriptor sizes a buffer without interpreting a
-    /// value.
+    /// states: float-to-integer, which is quantization with a scale of 1 rather than a
+    /// cast; any conversion *into* `bool`, a predicate rather than a representation;
+    /// `bool` into a float, which the specification governs no row for (issue #313);
+    /// `float8_e8m0`, a power-of-two scale type that represents neither zero nor a
+    /// negative value; `float128`, which has no portable arithmetic here; a complex type
+    /// paired with a real one; and any cast of an extension-typed tensor, whose descriptor
+    /// sizes a buffer without interpreting a value.
     ///
     /// # Examples
     ///
@@ -533,6 +546,20 @@ pub enum SurveyQuestion {
         nan: bool,
         /// The target has no infinity, so an infinity in the data refuses the conversion.
         infinity: bool,
+    },
+    /// Does every value fit the target integer type's range? An integer type declares no
+    /// out-of-range behaviour, so neither wrapping nor saturating is the target's own and
+    /// the conversion is admissible only once the values are known to fit
+    /// (`element-types.md § Overflow`).
+    ///
+    /// Asked when the target's range does not contain the source type's entire range,
+    /// which bit width alone does not decide: `uint8` → `int8` narrows by range and not
+    /// by width.
+    IntegerRange {
+        /// The lowest value the target represents.
+        min: i128,
+        /// The highest value the target represents.
+        max: i128,
     },
 }
 
@@ -1043,8 +1070,14 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     if !collapsed.is_empty() {
         questions.push(SurveyQuestion::BroadcastRepetition { axes: collapsed });
     }
-    if let Some((nan, infinity)) = ready.work.as_ref().and_then(Remap::refused_non_finite) {
-        questions.push(SurveyQuestion::NonFiniteValues { nan, infinity });
+    match ready.work.as_ref().and_then(Remap::cast_gate) {
+        Some(Gate::NonFinite { nan, infinity, .. }) => {
+            questions.push(SurveyQuestion::NonFiniteValues { nan, infinity });
+        }
+        Some(Gate::IntegerRange { min, max, .. }) => {
+            questions.push(SurveyQuestion::IntegerRange { min, max });
+        }
+        None => {}
     }
     if questions.is_empty() {
         Ok(Planned::Ready(ready))

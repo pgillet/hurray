@@ -70,7 +70,7 @@ use std::ops::Range;
 use hurray_core::layout::addressing::HilbertCoder;
 use hurray_core::{strides_provably_distinct, Distinctness, Shape, SubByteWidth};
 
-use crate::cast::{Cast, ValueClass};
+use crate::cast::{Cast, Gate, Refused};
 use crate::dest::DestinationBytes;
 use crate::packed;
 use crate::width::ElementWidth;
@@ -887,17 +887,17 @@ impl Remap {
         })
     }
 
-    /// The non-finite values this remap's cast cannot carry, as `(nan, infinity)`, or
-    /// `None` when there is nothing for a survey to establish about them.
-    pub(crate) fn refused_non_finite(&self) -> Option<(bool, bool)> {
-        // An empty tensor holds no value that could be a NaN, so there is nothing to
-        // establish and the plan is ready — the same reason `collapsed_axes` gives for
-        // the repetition question. A survey over no elements would pass; answering
-        // `NeedsSurvey` would make a caller pay for a pass to learn that.
+    /// What a survey must establish about this remap's cast, or `None` when there is
+    /// nothing to establish.
+    pub(crate) fn cast_gate(&self) -> Option<Gate> {
+        // An empty tensor holds no value that could be a NaN or out of range, so there is
+        // nothing to establish and the plan is ready — the same reason `collapsed_axes`
+        // gives for the repetition question. A survey over no elements would pass;
+        // answering `NeedsSurvey` would make a caller pay for a pass to learn that.
         if self.total == 0 {
             return None;
         }
-        self.cast.as_ref()?.refused_non_finite()
+        self.cast.as_ref()?.gate()
     }
 
     pub(crate) fn item_count(&self) -> usize {
@@ -1228,9 +1228,12 @@ impl Remap {
         Ok(())
     }
 
-    /// Establishes that the data carries none of the non-finite values the target cannot
-    /// represent, which is what makes a cast into such a target admissible at all
-    /// (ADR-044 § 15).
+    /// Establishes that the data holds no value the target cannot represent — a NaN or an
+    /// infinity a float target lacks, or a value outside an integer target's range —
+    /// which is what makes a cast into such a target admissible at all (ADR-044 § 15).
+    ///
+    /// One traversal for both questions: the [`Gate`] carries the predicate, so the two
+    /// kinds of refusal differ in what they report and not in how the cover is walked.
     ///
     /// Reads the **cover** — the elements the conversion actually converts — rather than
     /// the full index space: an index a broadcast collapse discards is not written, and
@@ -1239,7 +1242,7 @@ impl Remap {
         let Some(cast) = &self.cast else {
             return Ok(());
         };
-        let Some((nan, infinity)) = cast.refused_non_finite() else {
+        let Some(gate) = self.cast_gate() else {
             return Ok(());
         };
         let from = cast.src_storage();
@@ -1248,14 +1251,22 @@ impl Remap {
             self.decode(flat, &mut idx);
             let at = self.address_of(&self.src, &idx);
             for component in 0..cast.components() {
-                let found = match cast.classify(from.read(src, at, component)) {
-                    ValueClass::Nan if nan => "a NaN",
-                    ValueClass::Infinite if infinity => "an infinity",
-                    _ => continue,
+                let Some(refused) = gate.refuse(from.read(src, at, component)) else {
+                    continue;
                 };
-                return Err(Error::NonFiniteNotRepresentable {
-                    found,
-                    index: idx.clone(),
+                return Err(match refused {
+                    Refused::OutOfRange(value) => Error::IntegerOutOfRange {
+                        value,
+                        index: idx.clone(),
+                    },
+                    Refused::Nan | Refused::Infinite => Error::NonFiniteNotRepresentable {
+                        found: if refused == Refused::Nan {
+                            "a NaN"
+                        } else {
+                            "an infinity"
+                        },
+                        index: idx.clone(),
+                    },
                 });
             }
         }
