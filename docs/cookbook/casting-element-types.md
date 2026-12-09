@@ -340,9 +340,11 @@ Integer to float is never gated, whatever the target lacks: an integer source ca
 a NaN or an infinity, so the one thing a cast's survey establishes cannot fail. The loss,
 where there is one, is the target's own rounding — `int32` → `float32` is exact up to
 2^24 and rounds above it, and a magnitude past the target's range overflows exactly as a
-float source would. `bool` to a float is the one gap: it would be exact in every float type
-the format has, but `element-types.md § Conversion Arithmetic` governs no such row, so the
-conversion is refused until it does ([#313](https://github.com/pgillet/hurray/issues/313)).
+float source would. `bool` to a float is the one gap: every floating-point **data** type
+the format defines represents 0 and 1 exactly, so the conversion would be exact — but
+`element-types.md § Conversion Arithmetic` governs no such row, so it is refused until one
+exists ([#313](https://github.com/pgillet/hurray/issues/313)). (`float8_e8m0`, which
+represents no zero at all, is not a data type and is refused at either end regardless.)
 
 One consequence worth knowing if you read the output descriptor: an integer cast **keeps
 the statistics section** even when it narrows. A narrowing float cast drops it, because

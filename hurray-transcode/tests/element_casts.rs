@@ -721,7 +721,7 @@ fn the_refused_pairs_say_why() {
     let boolean = tensor(ElementType::Bool, vec![8]);
     let err = plan(&boolean, &Target::element_type(ElementType::Float32)).unwrap_err();
     assert!(
-        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("#313")),
+        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("no row")),
         "{err}"
     );
 
@@ -899,6 +899,230 @@ fn an_integer_to_float_cast_is_never_gated() {
     assert_eq!(f4e2m1_value(out[1] >> 4), -6.0);
 }
 
+/// A survey establishes a fact about the **bytes it read**, and a plan carrying one is
+/// valid for those bytes only — the obligation `ReadyPlan` documents, and the reason a
+/// caller with different data surveys again rather than reusing the plan.
+///
+/// `run` validates sizes and alignment, never values: a run that could fail on the data
+/// is what the plan/survey split exists to prevent (ADR-044 § 4). So this test pins the
+/// workflow that *is* guaranteed — the same `SurveyPlan` re-surveyed against the new
+/// buffers, which refuses them — rather than the result of violating the contract, which
+/// is deliberately unspecified.
+#[test]
+fn a_survey_speaks_only_for_the_bytes_it_read() {
+    let source = tensor(ElementType::Int32, vec![3]);
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Int8)).unwrap()
+    else {
+        panic!("int32 → int8 is gated")
+    };
+
+    // First buffer: every value fits, so the plan is admissible for *these* bytes.
+    let first: Vec<u8> = [1i32, 127, -128]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let ready = survey.survey(&[&[&first]]).unwrap();
+    assert_eq!(run(&ready, &first), [0x01, 0x7F, 0x80]);
+
+    // A second buffer of the same shape, holding 128. The plan from the first survey says
+    // nothing about it, and the surveyed plan is not the thing to reuse: surveying again
+    // is what re-establishes admissibility, and it refuses.
+    let second: Vec<u8> = [1i32, 128, -128]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let err = survey.survey(&[&[&second]]).unwrap_err();
+    assert!(
+        matches!(&err, Error::IntegerOutOfRange { value, index }
+            if *value == 128 && index.as_slice() == [1]),
+        "{err}"
+    );
+
+    // The plan is reusable across buffers that *do* conform — which is the distinction:
+    // a survey-derived plan is a fact about values, not about an address.
+    let third: Vec<u8> = [0i32, 5, -5].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ready = survey.survey(&[&[&third]]).unwrap();
+    assert_eq!(run(&ready, &third), [0x00, 0x05, 0xFB]);
+}
+
+/// Every value of every packed sub-byte integer type, end to end through the engine,
+/// against an independent two's complement decoder.
+///
+/// Cheap and exhaustive: sixteen `int4` values, four `int2` ones, and the unsigned
+/// counterparts — every bit pattern a packed source can hold.
+#[test]
+fn every_sub_byte_integer_value_converts_through_the_engine() {
+    /// Two's complement of the low `bits` bits, written from § Sub-Byte Integer Types.
+    fn signed(pattern: u8, bits: u32) -> i64 {
+        let value = i64::from(pattern & ((1u8 << bits) - 1));
+        if value >> (bits - 1) & 1 == 1 {
+            value - (1i64 << bits)
+        } else {
+            value
+        }
+    }
+
+    // int4: all sixteen patterns, into int8 (whose range contains int4's).
+    let source = tensor(ElementType::Int4, vec![16]);
+    // Two elements per byte, low nibble first: patterns 0x0..=0xF in logical order.
+    let packed: Vec<u8> = (0..8u8).map(|k| (2 * k) | ((2 * k + 1) << 4)).collect();
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Int8), &packed);
+    let want: Vec<u8> = (0..16u8).map(|p| signed(p, 4) as i8 as u8).collect();
+    assert_eq!(out, want, "every int4 pattern, sign extended into int8");
+
+    // uint4: the same patterns read unsigned.
+    let source = tensor(ElementType::Uint4, vec![16]);
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Uint8), &packed);
+    assert_eq!(out, (0..16u8).collect::<Vec<u8>>());
+
+    // int2 and uint2: four patterns each, four per byte.
+    let int2_packed = [0b11_10_01_00u8];
+    let source = tensor(ElementType::Int2, vec![4]);
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Int8),
+        &int2_packed,
+    );
+    let want: Vec<u8> = (0..4u8).map(|p| signed(p, 2) as i8 as u8).collect();
+    assert_eq!(out, want, "0, 1, -2, -1");
+
+    let source = tensor(ElementType::Uint2, vec![4]);
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Uint8),
+        &int2_packed,
+    );
+    assert_eq!(out, [0, 1, 2, 3]);
+
+    // And back into a packed destination: int8 → int4 over int4's whole range, which is
+    // the direction that writes two elements to a byte.
+    let source = tensor(ElementType::Int8, vec![16]);
+    let bytes: Vec<u8> = (0..16u8).map(|p| signed(p, 4) as i8 as u8).collect();
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Int4)).unwrap()
+    else {
+        panic!("int8's range is wider than int4's")
+    };
+    let ready = survey.survey(&[&[&bytes]]).unwrap();
+    assert_eq!(
+        run(&ready, &bytes),
+        packed,
+        "back to the patterns it came from"
+    );
+}
+
+/// The two extremes no enumeration reaches, through the engine: `uint64::MAX` and
+/// `int64::MIN` into the float targets.
+#[test]
+fn the_widest_integers_reach_every_float_target() {
+    // int64::MIN is -2^63, a power of two: exact wherever the exponent reaches it.
+    let source = tensor(ElementType::Int64, vec![1]);
+    let bytes = i64::MIN.to_le_bytes();
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float32), &bytes);
+    assert_eq!(
+        f32::from_le_bytes(out.try_into().unwrap()),
+        -(2f32.powi(63))
+    );
+
+    // float16's exponent stops at 15, and it has an infinity.
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float16), &bytes);
+    assert_eq!(f16_words(&out), [0xFC00], "negative infinity");
+
+    // uint64::MAX needs 64 significand bits: every target rounds it, and float32 rounds
+    // it to 2^64 rather than refusing.
+    let source = tensor(ElementType::Uint64, vec![1]);
+    let bytes = u64::MAX.to_le_bytes();
+    let (out, _) = convert(&source, &Target::element_type(ElementType::Float32), &bytes);
+    assert_eq!(f32::from_le_bytes(out.try_into().unwrap()), 2f32.powi(64));
+    // float8_e4m3 has no infinity, so it saturates at its largest finite value.
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float8E4M3),
+        &bytes,
+    );
+    assert_eq!(f8e4m3_value(out[0]), 448.0);
+}
+
+/// An integer narrowing and a layout change are one pass and two questions: the survey
+/// answers the range, and the layout is settled from the descriptors.
+#[test]
+fn an_integer_narrowing_composes_with_a_layout_change() {
+    // A 2×3 int32 row-major tensor holding 1..=6.
+    let source = tensor(ElementType::Int32, vec![2, 3]);
+    let bytes: Vec<u8> = (1i32..=6).flat_map(|v| v.to_le_bytes()).collect();
+    let target = Target::layout(LayoutDescriptor::ColMajor).with_element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).unwrap() else {
+        panic!("the element type is gated even though the layout is not")
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::IntegerRange {
+            min: -128,
+            max: 127
+        }],
+        "the layout contributes no question"
+    );
+    assert_eq!(survey.outputs()[0].layout, LayoutDescriptor::ColMajor);
+
+    let ready = survey.survey(&[&[&bytes]]).unwrap();
+    // Column-major order, in int8: 1, 4, 2, 5, 3, 6.
+    assert_eq!(run(&ready, &bytes), [1, 4, 2, 5, 3, 6]);
+}
+
+/// An empty tensor has no value a survey could refuse, so a narrowing integer cast over
+/// one is `Ready` — the same reason a broadcast collapse over an empty tensor is.
+#[test]
+fn an_empty_tensor_narrows_without_a_survey() {
+    let source = tensor(ElementType::Int32, vec![0, 4]);
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Int8)).unwrap()
+    else {
+        panic!("a survey over no elements would pass, so the caller must not pay for one")
+    };
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Int8);
+    // One destination is still published, of zero bytes: the output has a buffer, and it
+    // is empty.
+    assert_eq!(ready.destinations(0)[0].byte_size, 0);
+    let mut out: [u8; 0] = [];
+    let report = ready
+        .run(&[&[&[]]], &mut [&mut [&mut out[..]]])
+        .expect("an empty conversion is still a conversion");
+    assert_eq!(report.elements_written(), 0);
+}
+
+/// Serial, item-by-item and parallel execution write the same bytes — the partition
+/// invariant, on a cast large enough to be split.
+#[test]
+#[cfg(feature = "rayon")]
+fn an_integer_cast_runs_the_same_on_every_path() {
+    // Over 1 MiB of output, so the plan is several work items.
+    let elements = 400_000u64;
+    let source = tensor(ElementType::Int32, vec![elements]);
+    let bytes: Vec<u8> = (0..elements as i32)
+        .flat_map(|v| (v % 1000 - 500).to_le_bytes())
+        .collect();
+    let (serial, ready) = convert(&source, &Target::element_type(ElementType::Int64), &bytes);
+    assert!(ready.work_item_count() > 1, "one item proves nothing here");
+
+    let mut by_item = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    for item in (0..ready.work_item_count()).rev() {
+        ready
+            .run_range(
+                &[&[&bytes]],
+                &mut [&mut [by_item.as_mut_slice()]],
+                item..item + 1,
+            )
+            .unwrap();
+    }
+    assert_eq!(by_item.as_slice(), &serial[..], "items in reverse order");
+
+    let mut parallel = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    ready
+        .run_parallel(&[&[&bytes]], &mut [&mut [parallel.as_mut_slice()]])
+        .unwrap();
+    assert_eq!(parallel.as_slice(), &serial[..], "on the thread pool");
+}
+
 /// An integer conversion carries the statistics section in both directions, which a
 /// narrowing float cast does not: out of range it is refused rather than approximated,
 /// so a plan that runs converted every value exactly (ADR-044 § 7).
@@ -943,6 +1167,45 @@ fn an_integer_cast_keeps_the_statistics_a_narrowing_float_cast_would_drop() {
     };
     assert!(lossy.outputs()[0].statistics.is_none());
     assert!(!lossy.outputs()[0].flags().has_statistics());
+
+    // An **exact** integer → float cast keeps it: float32 holds every int16, and
+    // float6_e2m3 every int2 — the second being the pair where the target's largest
+    // exponent is below its own significand width, which is no reason to drop anything.
+    for (source_type, target_type) in [
+        (ElementType::Int16, ElementType::Float32),
+        (ElementType::Int2, ElementType::Float6E2M3),
+    ] {
+        let source = with_statistics(
+            source_type,
+            vec![2],
+            Some(Statistics {
+                computed_mask: StatisticsMask(StatisticsMask::VALUE_RANGE_VALID),
+                nnz: 0,
+                sparsity_ratio: 0.0,
+                value_min: -1.0,
+                value_max: 1.0,
+                value_abs_max: 1.0,
+                value_mean: 0.0,
+                value_stddev: 0.0,
+                nm_n: 0,
+                nm_m: 0,
+                has_nan: false,
+                has_inf: false,
+            }),
+        );
+        let Planned::Ready(exact) = plan(&source, &Target::element_type(target_type)).unwrap()
+        else {
+            panic!("{source_type} → {target_type} is not gated")
+        };
+        assert_eq!(
+            exact.outputs()[0]
+                .statistics
+                .as_ref()
+                .map(|s| (s.value_min, s.value_max)),
+            Some((-1.0, 1.0)),
+            "{source_type} → {target_type} is exact, so the section is true"
+        );
+    }
 }
 
 #[test]

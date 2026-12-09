@@ -51,8 +51,9 @@ workspace share one version and are released together.
   whose scale, rounding and zero point belong to `quantization.md`); any conversion *into*
   `bool`, a predicate rather than a representation; reinterpreting a signed integer's bits
   as unsigned at the same width (`-1` and `255` are not the same number); and an integer
-  paired with a complex type. `bool` → float is refused for a different reason — it would
-  be exact, and `element-types.md § Conversion Arithmetic` governs no such row, so
+  paired with a complex type. `bool` → float is refused for a different reason — every
+  floating-point **data** type the format defines holds 0 and 1 exactly, so the conversion
+  would be exact, and `element-types.md § Conversion Arithmetic` governs no such row:
   [#313](https://github.com/pgillet/hurray/issues/313) proposes one.
 
   [Casting a Tensor's Element Type](docs/cookbook/casting-element-types.md) and

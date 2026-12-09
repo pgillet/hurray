@@ -610,9 +610,18 @@ impl SurveyPlan {
 /// it may be run any number of times on any buffers matching those descriptors. A plan
 /// reached through [`SurveyPlan::survey`] carries a fact about the particular bytes the
 /// survey read, and is valid for those bytes only: **mutating a surveyed input between
-/// the survey and the run voids the plan, and this crate cannot detect that it happened.**
+/// the survey and the run voids the plan — and so does running it against a different
+/// buffer of the same shape — and this crate cannot detect that it happened.**
 /// A [`BufferHandle`] carries no pointer and a plan keeps no digest of what it surveyed,
-/// so there is nothing to compare against.
+/// so there is nothing to compare against. A caller holding new data surveys again: a
+/// [`SurveyPlan`] takes `&self`, so the same one answers for buffer after buffer.
+///
+/// What a broken precondition costs is a **wrong value**, and the examples are worth
+/// knowing: a cast gated on an integer range, run against a value outside it, writes that
+/// value's two's complement truncation rather than refusing; one gated on a non-finite
+/// value clamps an infinity the survey never saw. Both contradict the exact-or-refused
+/// guarantee, and neither is detectable from the descriptors — which is why the guarantee
+/// is stated over a plan whose survey read the bytes being run.
 ///
 /// The borrow checker does not help here, by construction: a plan holds no borrow of any
 /// input — the buffers arrive as arguments to [`ReadyPlan::run`] — so safe Rust will let a
