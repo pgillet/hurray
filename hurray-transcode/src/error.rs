@@ -21,7 +21,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// | input mismatch | plan / survey / run | [`Error::InputTensorCount`], [`Error::InputBufferCount`], [`Error::InputBufferSize`], [`Error::SourceBufferTooSmall`], [`Error::LayoutReachesBelowBuffer`] |
 /// | not representable here | plan | [`Error::BeyondHostLimit`], [`Error::AllocationFailed`] |
 /// | unusable destination | run | [`Error::OutputTensorCount`], [`Error::DestinationCount`], [`Error::DestinationTooShort`], [`Error::DestinationMisaligned`] |
-/// | conversion refused by survey | survey | [`Error::RepetitionNotHeld`], [`Error::NonFiniteNotRepresentable`] |
+/// | conversion refused by survey | survey | [`Error::RepetitionNotHeld`], [`Error::NonFiniteNotRepresentable`], [`Error::IntegerOutOfRange`] |
 /// | anything `hurray-core` rejects | any | [`Error::Core`] |
 ///
 /// The enum is `#[non_exhaustive]`: the remaining families of § 13 — invalid data, and
@@ -332,6 +332,27 @@ pub enum Error {
     NonFiniteNotRepresentable {
         /// Which value was found, as the message should name it.
         found: &'static str,
+        /// The first logical index holding it.
+        index: Vec<u64>,
+    },
+
+    /// A survey refused the conversion: the data holds a value outside the target integer
+    /// type's range.
+    ///
+    /// Neither wrapping nor saturating is offered instead, and that is the point: an
+    /// integer type declares no out-of-range behaviour of its own, so either would be a
+    /// loss belonging to the conversion rather than to the target — and an implementation
+    /// cannot know which the caller intended (`element-types.md § Overflow`). The remedy
+    /// is a wider target, or a quantization scheme, which is where a scale and a zero
+    /// point are stated.
+    #[error(
+        "cast refused: the data holds {value} at index {index:?}, which is outside the \
+         target integer type's range"
+    )]
+    IntegerOutOfRange {
+        /// The value found, named rather than merely located: which value overflowed is
+        /// what tells a caller which wider target would hold the data.
+        value: i128,
         /// The first logical index holding it.
         index: Vec<u64>,
     },

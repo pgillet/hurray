@@ -38,6 +38,21 @@
 //! half-precision crate: the two rules above would have to be bolted back on, and a
 //! bolted-on special case over somebody else's rounding is harder to check than the
 //! rounding itself.
+//!
+//! # An integer carries in `i128`, and never through the float carrier
+//!
+//! `i128` contains every integer range the format defines, `uint64`'s included, so an
+//! integer-to-integer conversion is one decode, one range test and one encode with no
+//! width-pair special cases — and the test is what makes it admissible at all, because
+//! `element-types.md § Overflow` forbids both wrapping and saturating for an integer
+//! target.
+//!
+//! An integer-to-float conversion does **not** route through `float64`: `int64` and
+//! `uint64` reach magnitudes needing 64 significand bits, which `float64` rounds to 53,
+//! so a narrower target would round twice. Instead the integer enters
+//! [`FloatRepr::encode_grid`] directly as an exact `significand × 2^0`, which is the same
+//! unbounded-rounding-then-overflow path a float source takes — one rounding, from the
+//! exact value.
 
 use hurray_core::ElementType;
 
@@ -285,45 +300,82 @@ impl FloatRepr {
         }
         let bits = value.abs().to_bits();
         let exp_field = ((bits >> F64_MANT_BITS) & 0x7FF) as i32;
-        // The magnitude as `significand × 2^(exponent - 52)`. A float64 subnormal is left
+        // The magnitude as `significand × 2^exponent`. A float64 subnormal is left
         // unnormalised, which the arithmetic below does not need it to be.
         let (significand, exponent) = if exp_field == 0 {
-            (bits & F64_MANT_MASK, -1022)
+            (bits & F64_MANT_MASK, -1022 - F64_MANT_BITS as i32)
         } else {
             (
                 (bits & F64_MANT_MASK) | 1 << F64_MANT_BITS,
-                exp_field - 1023,
+                exp_field - 1023 - F64_MANT_BITS as i32,
             )
         };
+        self.encode_grid(sign, u128::from(significand), exponent)
+    }
+
+    /// The bit pattern that stores the integer `value` in this format.
+    ///
+    /// Not routed through [`FloatRepr::decode`]'s `float64` carrier: `int64` and `uint64`
+    /// hold magnitudes needing up to 64 significand bits, so a `float64` intermediate
+    /// would round before the target did and a narrow target would round a second time.
+    /// The magnitude is exact here, and [`FloatRepr::encode_grid`] rounds it once.
+    ///
+    /// An integer zero is `+0.0`: no integer type represents a signed zero, so there is
+    /// no negative zero for one to come from (`element-types.md § Subnormals and Signed
+    /// Zero`).
+    fn encode_int(self, value: i128) -> u64 {
+        if value == 0 {
+            return 0;
+        }
+        let sign = u64::from(value < 0) << self.sign_shift();
+        self.encode_grid(sign, value.unsigned_abs(), 0)
+    }
+
+    /// The bit pattern storing `significand × 2^exponent`, under § Rounding and
+    /// § Overflow, for a non-zero significand.
+    ///
+    /// **The** place a value is rounded onto a format's grid: both a float source,
+    /// decomposed from the carrier, and an integer source, which is its own exact
+    /// significand, arrive here — so § Rounding is implemented once and the overflow
+    /// threshold is applied to both the same way.
+    fn encode_grid(self, sign: u64, significand: u128, exponent: i32) -> u64 {
+        debug_assert!(significand != 0, "a zero never reaches the grid");
+        // The value's own binade: `significand`'s top bit scaled by `exponent`.
+        let value_exponent = exponent + (127 - significand.leading_zeros() as i32);
         // Round onto this format's grid **as if its exponent range were unbounded**,
         // which is what lets overflow be decided afterwards rather than by comparing
         // against the largest finite value (§ Overflow). The grid's quantum is
         // `2^(binade - mant_bits)`, floored at the smallest normal: below that, gradual
         // underflow fixes the quantum instead of shrinking it with the value.
-        let binade = exponent.max(self.emin());
-        let drop = 52 + binade - self.mant_bits as i32 - exponent;
-        debug_assert!(
-            drop >= 0,
-            "the target cannot have more precision than float64"
-        );
-        let rounded = round_ties_even(significand, drop as u32);
+        let binade = value_exponent.max(self.emin());
+        let quantum = binade - self.mant_bits as i32;
+        let drop = quantum - exponent;
+        // A negative `drop` means the grid is finer than the source's unit — an integer
+        // into a wide float — so the significand scales up exactly rather than rounding.
+        // It cannot overflow `u128`: the shift is at most `mant_bits` and the significand
+        // at most 64 bits, both bounded by the formats the crate casts.
+        let rounded = if drop >= 0 {
+            round_ties_even(significand, drop as u32)
+        } else {
+            significand << -drop
+        };
         if rounded == 0 {
             return sign;
         }
-        let quantum = binade - self.mant_bits as i32;
         // `rounded` has `top + 1` significant bits, so the value is `2^(quantum + top)`
         // times something in [1, 2) — and `quantum + top` is its final exponent, carry
         // included: rounding 1.111… up lands on 10.000…, one binade higher.
-        let top = 63 - rounded.leading_zeros() as i32;
+        let top = 127 - rounded.leading_zeros() as i32;
         let final_exponent = quantum + top;
         if final_exponent > self.emax() {
             return sign | self.overflowed();
         }
+        let mant = (rounded & u128::from(self.mant_mask())) as u64;
         if final_exponent >= self.emin() {
             let field = (final_exponent + self.bias()) as u64;
             // The implicit bit drops out: `rounded`'s top bit is it, whether rounding
             // carried into the next binade (mantissa zero) or not.
-            let mant = rounded & self.mant_mask();
+            //
             // The gap between the largest finite value and `2^(emax+1)`, which exists
             // only where a NaN sits in the top exponent field with no infinity above it.
             // § Overflow calls this "the nearest value the target has": the pattern the
@@ -336,8 +388,97 @@ impl FloatRepr {
         }
         // Subnormal in this format: the quantum is the fixed one, so the rounded
         // significand *is* the stored mantissa.
-        debug_assert!(rounded <= self.mant_mask());
-        sign | rounded
+        debug_assert!(rounded <= u128::from(self.mant_mask()));
+        sign | mant
+    }
+}
+
+/// What an integer format is: a width and a signedness, and the range follows.
+///
+/// `bool` is described here too, as a 1-bit unsigned domain — which is what makes
+/// `bool` → integer fall out of the range test below rather than needing a rule of its
+/// own (`element-types.md § Boolean Type`'s bit values are 0 and 1). Whether a *pair* of
+/// types may be converted is decided in [`Cast::plan`] from the element types themselves,
+/// so a derived range never admits a conversion the specification does not govern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntRepr {
+    bits: u32,
+    signed: bool,
+}
+
+impl IntRepr {
+    const fn signed(bits: u32) -> Self {
+        Self { bits, signed: true }
+    }
+
+    const fn unsigned(bits: u32) -> Self {
+        Self {
+            bits,
+            signed: false,
+        }
+    }
+
+    /// The lowest value the format represents.
+    const fn min(self) -> i128 {
+        if self.signed {
+            -(1i128 << (self.bits - 1))
+        } else {
+            0
+        }
+    }
+
+    /// The highest value the format represents.
+    const fn max(self) -> i128 {
+        if self.signed {
+            (1i128 << (self.bits - 1)) - 1
+        } else {
+            (1i128 << self.bits) - 1
+        }
+    }
+
+    /// The stored bits, as a mask of this width. `uint64`'s width is why this is `u128`
+    /// arithmetic rather than a shift that would overflow.
+    const fn mask(self) -> u128 {
+        (1u128 << self.bits) - 1
+    }
+
+    /// The value a stored bit pattern denotes, exactly. Two's complement for a signed
+    /// type (`element-types.md § Integer Types`).
+    fn decode(self, bits: u64) -> i128 {
+        let stored = u128::from(bits) & self.mask();
+        if self.signed && (stored >> (self.bits - 1)) & 1 == 1 {
+            stored as i128 - (1i128 << self.bits)
+        } else {
+            stored as i128
+        }
+    }
+
+    /// The bit pattern storing `value`, which must be in range — a value that is not is
+    /// refused by a survey rather than reduced to fit (§ Overflow).
+    fn encode(self, value: i128) -> u64 {
+        debug_assert!(
+            self.min() <= value && value <= self.max(),
+            "an out-of-range value reached the encoder"
+        );
+        ((value as u128) & self.mask()) as u64
+    }
+
+    /// Whether this format's range contains `other`'s entirely, which is what makes a
+    /// conversion into it exact for **every** value and so admissible without a survey.
+    /// Bit width alone does not decide it: `uint8` → `int8` is narrowing by range and not
+    /// by width (`element-types.md § Conversion Arithmetic`).
+    const fn contains(self, other: Self) -> bool {
+        self.min() <= other.min() && other.max() <= self.max()
+    }
+
+    /// The largest magnitude the format reaches, which is what an integer → float
+    /// conversion's exactness is measured against.
+    const fn max_magnitude(self) -> i128 {
+        if self.signed {
+            1i128 << (self.bits - 1)
+        } else {
+            self.max()
+        }
     }
 }
 
@@ -345,19 +486,18 @@ impl FloatRepr {
 ///
 /// `element-types.md § Rounding` for every narrowing conversion the format defines.
 #[inline]
-fn round_ties_even(value: u64, drop: u32) -> u64 {
-    debug_assert!(value < 1 << 53, "a float64 significand is at most 53 bits");
+fn round_ties_even(value: u128, drop: u32) -> u128 {
     if drop == 0 {
         return value;
     }
-    if drop >= 64 {
-        // Below half the quantum, so it rounds down: a 53-bit significand cannot reach
-        // `2^(drop-1)` once `drop` is 54 or more.
+    if drop >= 128 {
+        // Below half the quantum, so it rounds down: no significand this crate forms
+        // reaches `2^127`, let alone `2^(drop-1)`.
         return 0;
     }
     let kept = value >> drop;
-    let dropped = value & ((1u64 << drop) - 1);
-    let half = 1u64 << (drop - 1);
+    let dropped = value & ((1u128 << drop) - 1);
+    let half = 1u128 << (drop - 1);
     if dropped > half || (dropped == half && kept & 1 == 1) {
         kept + 1
     } else {
@@ -437,21 +577,75 @@ impl Storage {
     }
 }
 
-/// What a value is, for the one question a survey asks of it.
+/// What a survey must establish about this cast's source values, and the predicate that
+/// establishes it.
+///
+/// The gate carries the source representation, so it *is* the per-element test: there is
+/// no combination of a gate and a cast that does not go together, and
+/// [`Gate::refuse`] needs no unreachable arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValueClass {
-    Finite,
+pub(crate) enum Gate {
+    /// The target lacks a NaN, an infinity, or both, and the source can hold one.
+    NonFinite {
+        src: FloatRepr,
+        nan: bool,
+        infinity: bool,
+    },
+    /// The target integer type's range does not contain the source type's, so every
+    /// value must be established to fit (`element-types.md § Overflow`).
+    IntegerRange { src: IntRepr, min: i128, max: i128 },
+}
+
+impl Gate {
+    /// Why this stored bit pattern cannot be converted, or `None` when it can.
+    #[inline]
+    pub(crate) fn refuse(&self, bits: u64) -> Option<Refused> {
+        match *self {
+            Gate::NonFinite { src, nan, infinity } => {
+                let value = src.decode(bits);
+                if nan && value.is_nan() {
+                    Some(Refused::Nan)
+                } else if infinity && value.is_infinite() {
+                    Some(Refused::Infinite)
+                } else {
+                    None
+                }
+            }
+            Gate::IntegerRange { src, min, max } => {
+                let value = src.decode(bits);
+                (value < min || value > max).then_some(Refused::OutOfRange(value))
+            }
+        }
+    }
+}
+
+/// Why one value refuses a conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
     Nan,
     Infinite,
+    /// The value, so a refusal can name it rather than only its index.
+    OutOfRange(i128),
 }
 
 /// A planned element-type conversion: the two encodings, and how to move between them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cast {
-    src: FloatRepr,
-    dst: FloatRepr,
+    kind: CastKind,
     src_storage: Storage,
     dst_storage: Storage,
+}
+
+/// The three families of conversion `element-types.md § Conversion Arithmetic` governs
+/// between this crate's castable types, each with its own arithmetic.
+///
+/// A complex type appears as its component's float form with two components in the
+/// [`Storage`], not as a family of its own.
+#[derive(Debug, Clone, Copy)]
+enum CastKind {
+    Float { src: FloatRepr, dst: FloatRepr },
+    IntToInt { src: IntRepr, dst: IntRepr },
+    IntToFloat { src: IntRepr, dst: FloatRepr },
 }
 
 impl Cast {
@@ -475,24 +669,52 @@ impl Cast {
             to: format!("element type {to}"),
             reason,
         };
-        let Some((src, src_components)) = float_form(from) else {
+        let Some(src_form) = value_form(from) else {
             return Err(refuse(not_cast_here(from)));
         };
-        let Some((dst, dst_components)) = float_form(to) else {
+        let Some(dst_form) = value_form(to) else {
             return Err(refuse(not_cast_here(to)));
         };
+        let (src_components, dst_components) = (src_form.components(), dst_form.components());
         if src_components != dst_components {
             return Err(refuse(
                 "a complex type's conversion is its component type's applied to the real \
                  and imaginary parts (element-types.md § Conversion Arithmetic), so it is \
                  defined between complex types only: dropping an imaginary part discards \
-                 a component of the value, and inventing one is not a conversion the \
-                 specification governs",
+                 a component of the value, inventing one is not a conversion the \
+                 specification governs, and no row governs a complex type paired with an \
+                 integer or a bool at all",
             ));
         }
+        // The type *pair* decides admissibility, and the two refusals below are the two
+        // § Conversion Arithmetic names as not governed — a derived representation must
+        // not admit either, which is why `bool` being a 1-bit unsigned domain internally
+        // does not make `bool` → float fall out of the integer → float rule.
+        let kind = match (src_form, dst_form) {
+            (ValueForm::Float { repr: src, .. }, ValueForm::Float { repr: dst, .. }) => {
+                CastKind::Float { src, dst }
+            }
+            (ValueForm::Int(src), ValueForm::Int(dst)) => CastKind::IntToInt { src, dst },
+            (ValueForm::Int(src), ValueForm::Float { repr: dst, .. }) => {
+                CastKind::IntToFloat { src, dst }
+            }
+            (ValueForm::Bool(src), ValueForm::Int(dst)) => CastKind::IntToInt { src, dst },
+            (ValueForm::Bool(_), ValueForm::Float { .. }) => {
+                return Err(refuse(
+                    "element-types.md § Conversion Arithmetic governs bool → integer and \
+                     not bool → float, so the conversion is absent from the specification \
+                     rather than decided against: it would be exact in every float type \
+                     the format defines (false → +0.0, true → +1.0), and issue #313 \
+                     proposes the normative row",
+                ));
+            }
+            (ValueForm::Float { .. }, ValueForm::Int(_) | ValueForm::Bool(_))
+            | (ValueForm::Int(_) | ValueForm::Bool(_), ValueForm::Bool(_)) => {
+                return Err(refuse(not_a_conversion(to)));
+            }
+        };
         Ok(Some(Self {
-            src,
-            dst,
+            kind,
             src_storage: Storage {
                 width: src_width,
                 components: src_components,
@@ -533,71 +755,153 @@ impl Cast {
     ///
     /// Asked of the **source** too, so that a conversion between two formats that have
     /// neither value — `float4_e2m1` to `float6_e2m3` — needs no survey at all.
-    pub(crate) fn refused_non_finite(&self) -> Option<(bool, bool)> {
-        let nan = self.src.has_nan && !self.dst.has_nan;
-        let infinity = self.src.has_inf && !self.dst.has_inf;
-        (nan || infinity).then_some((nan, infinity))
+    ///
+    /// An integer target gates on its **range** instead, and for a stricter reason: a
+    /// float target without an infinity at least declares what it does with a magnitude
+    /// it cannot reach, while an integer type declares no out-of-range behaviour at all,
+    /// so neither wrapping nor saturating is the target's own (§ Overflow). The gate is
+    /// absent exactly when the target's range contains the source type's entire range.
+    pub(crate) fn gate(&self) -> Option<Gate> {
+        match self.kind {
+            CastKind::Float { src, dst } => {
+                let nan = src.has_nan && !dst.has_nan;
+                let infinity = src.has_inf && !dst.has_inf;
+                (nan || infinity).then_some(Gate::NonFinite { src, nan, infinity })
+            }
+            CastKind::IntToInt { src, dst } => (!dst.contains(src)).then_some(Gate::IntegerRange {
+                src,
+                min: dst.min(),
+                max: dst.max(),
+            }),
+            // An integer source can hold neither a NaN nor an infinity, so the one thing
+            // a cast's survey establishes about a float target cannot fail — a target
+            // with neither value is reached unconditionally from an integer.
+            CastKind::IntToFloat { .. } => None,
+        }
     }
 
     /// Whether every value the source can hold is representable in the target exactly —
     /// which is what decides whether the source's **statistics** survive the conversion
     /// (ADR-044 § 7: an exact plan carries the section through unchanged, a plan with a
     /// target-declared loss drops it).
-    ///
-    /// Four comparisons, one per way a value can fail to survive: too many significand
-    /// bits to keep, a magnitude the target's exponent cannot reach, a subnormal below the
-    /// target's finest quantum, and a non-finite value the target does not have. A NaN's
-    /// payload is not a value, so losing it does not make a conversion inexact — no
-    /// statistic is a function of it.
     pub(crate) fn is_exact(&self) -> bool {
-        let (src, dst) = (self.src, self.dst);
-        dst.mant_bits >= src.mant_bits
-            && dst.emax() >= src.emax()
-            && dst.emin() - dst.mant_bits as i32 <= src.emin() - src.mant_bits as i32
-            && (dst.has_nan || !src.has_nan)
-            && (dst.has_inf || !src.has_inf)
+        match self.kind {
+            // Four comparisons, one per way a value can fail to survive: too many
+            // significand bits to keep, a magnitude the target's exponent cannot reach, a
+            // subnormal below the target's finest quantum, and a non-finite value the
+            // target does not have. A NaN's payload is not a value, so losing it does not
+            // make a conversion inexact — no statistic is a function of it.
+            CastKind::Float { src, dst } => {
+                dst.mant_bits >= src.mant_bits
+                    && dst.emax() >= src.emax()
+                    && dst.emin() - dst.mant_bits as i32 <= src.emin() - src.mant_bits as i32
+                    && (dst.has_nan || !src.has_nan)
+                    && (dst.has_inf || !src.has_inf)
+            }
+            // Unconditionally true, and not because every integer pair is exact: an
+            // integer conversion either reproduces the value or is **refused**, never
+            // approximated, so a plan that runs at all converted every value exactly.
+            // Where the ranges do not nest, that is what the survey established; where
+            // they do, the descriptors did. Either way the statistics stay true.
+            CastKind::IntToInt { .. } => true,
+            // Exact while every integer in the source's range is one the target hits:
+            // the integers up to `2^p` for `p` significand bits, provided the format's
+            // exponent reaches `2^p` at all — above that the target holds only every
+            // second integer, and § Rounding applies.
+            CastKind::IntToFloat { src, dst } => {
+                let significand_bits = dst.mant_bits as i32 + 1;
+                src.max_magnitude() <= 1i128 << significand_bits && significand_bits <= dst.emax()
+            }
+        }
     }
 
     /// Converts one component's bit pattern.
     #[inline]
     pub(crate) fn convert(&self, bits: u64) -> u64 {
-        self.dst.encode(self.src.decode(bits))
-    }
-
-    /// Classifies one component's bit pattern, for a survey.
-    #[inline]
-    pub(crate) fn classify(&self, bits: u64) -> ValueClass {
-        let value = self.src.decode(bits);
-        if value.is_nan() {
-            ValueClass::Nan
-        } else if value.is_infinite() {
-            ValueClass::Infinite
-        } else {
-            ValueClass::Finite
+        match self.kind {
+            CastKind::Float { src, dst } => dst.encode(src.decode(bits)),
+            CastKind::IntToInt { src, dst } => dst.encode(src.decode(bits)),
+            CastKind::IntToFloat { src, dst } => dst.encode_int(src.decode(bits)),
         }
     }
 }
 
-/// The floating-point format a type stores, and how many of them one element holds.
+/// What one element of a type holds, as a conversion needs to know it.
 ///
-/// `None` for every type this version does not cast, each refused with its own reason by
-/// [`not_cast_here`].
-fn float_form(ty: ElementType) -> Option<(FloatRepr, u32)> {
-    let form = match ty {
-        ElementType::Float64 => (FloatRepr::F64, 1),
-        ElementType::Float32 => (FloatRepr::F32, 1),
-        ElementType::Float16 => (FloatRepr::F16, 1),
-        ElementType::BFloat16 => (FloatRepr::BF16, 1),
-        ElementType::Float8E5M2 => (FloatRepr::F8E5M2, 1),
-        ElementType::Float8E4M3 => (FloatRepr::F8E4M3, 1),
-        ElementType::Float4E2M1 => (FloatRepr::F4E2M1, 1),
-        ElementType::Float6E2M3 => (FloatRepr::F6E2M3, 1),
-        ElementType::Float6E3M2 => (FloatRepr::F6E3M2, 1),
-        ElementType::Complex64 => (FloatRepr::F32, 2),
-        ElementType::Complex128 => (FloatRepr::F64, 2),
-        _ => return None,
-    };
-    Some(form)
+/// `bool` is kept apart from the integer types even though its representation is an
+/// integer one: the specification's table governs `bool` → integer and nothing else out
+/// of a `bool`, and a form that merged the two would make that distinction unsayable.
+#[derive(Debug, Clone, Copy)]
+enum ValueForm {
+    /// A floating-point format, and how many of them one element holds — two for a
+    /// complex type, whose conversion is its component type's applied to each part.
+    Float {
+        repr: FloatRepr,
+        components: u32,
+    },
+    Int(IntRepr),
+    Bool(IntRepr),
+}
+
+impl ValueForm {
+    const fn components(self) -> u32 {
+        match self {
+            ValueForm::Float { components, .. } => components,
+            ValueForm::Int(_) | ValueForm::Bool(_) => 1,
+        }
+    }
+}
+
+/// The value form a type stores.
+///
+/// `None` for every type this version does not cast at all, each refused with its own
+/// reason by [`not_cast_here`].
+fn value_form(ty: ElementType) -> Option<ValueForm> {
+    let float = |repr, components| Some(ValueForm::Float { repr, components });
+    match ty {
+        ElementType::Float64 => float(FloatRepr::F64, 1),
+        ElementType::Float32 => float(FloatRepr::F32, 1),
+        ElementType::Float16 => float(FloatRepr::F16, 1),
+        ElementType::BFloat16 => float(FloatRepr::BF16, 1),
+        ElementType::Float8E5M2 => float(FloatRepr::F8E5M2, 1),
+        ElementType::Float8E4M3 => float(FloatRepr::F8E4M3, 1),
+        ElementType::Float4E2M1 => float(FloatRepr::F4E2M1, 1),
+        ElementType::Float6E2M3 => float(FloatRepr::F6E2M3, 1),
+        ElementType::Float6E3M2 => float(FloatRepr::F6E3M2, 1),
+        ElementType::Complex64 => float(FloatRepr::F32, 2),
+        ElementType::Complex128 => float(FloatRepr::F64, 2),
+        ElementType::Int8 => Some(ValueForm::Int(IntRepr::signed(8))),
+        ElementType::Int16 => Some(ValueForm::Int(IntRepr::signed(16))),
+        ElementType::Int32 => Some(ValueForm::Int(IntRepr::signed(32))),
+        ElementType::Int64 => Some(ValueForm::Int(IntRepr::signed(64))),
+        ElementType::Int4 => Some(ValueForm::Int(IntRepr::signed(4))),
+        ElementType::Int2 => Some(ValueForm::Int(IntRepr::signed(2))),
+        ElementType::Uint8 => Some(ValueForm::Int(IntRepr::unsigned(8))),
+        ElementType::Uint16 => Some(ValueForm::Int(IntRepr::unsigned(16))),
+        ElementType::Uint32 => Some(ValueForm::Int(IntRepr::unsigned(32))),
+        ElementType::Uint64 => Some(ValueForm::Int(IntRepr::unsigned(64))),
+        ElementType::Uint4 => Some(ValueForm::Int(IntRepr::unsigned(4))),
+        ElementType::Uint2 => Some(ValueForm::Int(IntRepr::unsigned(2))),
+        ElementType::Bool => Some(ValueForm::Bool(IntRepr::unsigned(1))),
+        _ => None,
+    }
+}
+
+/// Why a conversion *into* `ty` is not one the specification governs, for the two
+/// destinations that are refused rather than deferred.
+fn not_a_conversion(to: ElementType) -> &'static str {
+    if to == ElementType::Bool {
+        // Reached for an integer and a float source alike: both are many-to-one.
+        return "a conversion into bool is a predicate rather than a representation — it \
+                maps many values to one — so element-types.md § Conversion Arithmetic \
+                does not govern it; bool in the other direction is a conversion, and an \
+                exact one";
+    }
+    "a float rounded into an integer target without a scale is quantization with a scale \
+     of 1, and the scale, the rounding and the zero point all belong to quantization.md: \
+     element-types.md § Conversion Arithmetic states that 2.5 to int8, 127.4 to int8 and \
+     -0.4 to uint8 have no answer it gives. A reinterpretation of the same bits is not an \
+     alternative — -1 and 255 are not the same number"
 }
 
 /// Why `ty` is not an end of a cast in this version.
@@ -620,11 +924,13 @@ fn not_cast_here(ty: ElementType) -> &'static str {
              to interpret a value, so a private type moves and repacks but never casts \
              (ADR-044 § 14g)"
         }
+        // Unreachable for every element type the format defines today — each is either a
+        // value form this module decodes or one of the three named above. It is the arm a
+        // *new* type lands in, and saying so is more useful than naming a family.
         _ => {
-            "integer and bool casts are the integer pass's: an integer target declares no \
-             out-of-range behaviour, so a conversion into one is admissible only once the \
-             values are known to fit, and float-to-integer is quantization with a scale of \
-             1 rather than a cast (element-types.md § Conversion Arithmetic, ADR-044 § 14a)"
+            "this element type is not one hurray-transcode reads as a value yet, so it \
+             moves and repacks under a layout or placement conversion but does not cast \
+             (element-types.md § Conversion Arithmetic)"
         }
     }
 }
@@ -955,9 +1261,19 @@ mod tests {
                 .to_string()
         };
         assert!(
-            refusal(ElementType::Float32, ElementType::Int32).contains("integer"),
-            "an integer target is the integer pass's"
+            refusal(ElementType::Float32, ElementType::Int32).contains("quantization"),
+            "a float into an integer is quantization with a scale of 1, not a cast"
         );
+        // Into `bool` from either family: a predicate, and the message says so rather
+        // than naming a range or a rounding mode.
+        assert!(refusal(ElementType::Float32, ElementType::Bool).contains("predicate"));
+        assert!(refusal(ElementType::Int8, ElementType::Bool).contains("predicate"));
+        // Out of `bool` into a float: absent from the specification rather than decided
+        // against, and the message points at the issue that proposes the row.
+        let bool_to_float = refusal(ElementType::Bool, ElementType::Float32);
+        assert!(bool_to_float.contains("#313"), "{bool_to_float}");
+        // An integer paired with a complex type is governed by no row either.
+        assert!(refusal(ElementType::Int32, ElementType::Complex64).contains("complex"));
         assert!(refusal(ElementType::Float32, ElementType::Float8E8M0).contains("scale type"));
         assert!(refusal(ElementType::Float32, ElementType::Float128).contains("float128"));
         assert!(refusal(ElementType::Complex64, ElementType::Float32).contains("imaginary"));
@@ -975,28 +1291,125 @@ mod tests {
         );
     }
 
+    /// The gate of a cast, by type pair.
+    fn gate_of(from: ElementType, to: ElementType) -> Option<Gate> {
+        Cast::plan(from, to, ElementWidth::from_type(from, None).unwrap())
+            .unwrap()
+            .unwrap()
+            .gate()
+    }
+
     #[test]
     fn which_conversions_need_a_survey() {
-        let gate = |from, to| {
-            Cast::plan(from, to, ElementWidth::from_type(from, None).unwrap())
-                .unwrap()
-                .unwrap()
-                .refused_non_finite()
+        let non_finite = |from, to| match gate_of(from, to) {
+            Some(Gate::NonFinite { nan, infinity, .. }) => Some((nan, infinity)),
+            Some(other) => panic!("expected a non-finite gate, got {other:?}"),
+            None => None,
         };
         // A target with both: nothing to establish.
-        assert_eq!(gate(ElementType::Float32, ElementType::Float16), None);
+        assert_eq!(non_finite(ElementType::Float32, ElementType::Float16), None);
         // float8_e4m3 has a NaN but no infinity.
         assert_eq!(
-            gate(ElementType::Float32, ElementType::Float8E4M3),
+            non_finite(ElementType::Float32, ElementType::Float8E4M3),
             Some((false, true))
         );
         // The sub-byte floats have neither.
         assert_eq!(
-            gate(ElementType::Float32, ElementType::Float4E2M1),
+            non_finite(ElementType::Float32, ElementType::Float4E2M1),
             Some((true, true))
         );
         // Neither does the source: no survey, whatever the target lacks.
-        assert_eq!(gate(ElementType::Float4E2M1, ElementType::Float6E2M3), None);
+        assert_eq!(
+            non_finite(ElementType::Float4E2M1, ElementType::Float6E2M3),
+            None
+        );
+    }
+
+    /// An integer target gates on its range, and the range — not the bit width — is what
+    /// decides it (`element-types.md § Conversion Arithmetic`).
+    #[test]
+    fn an_integer_target_gates_on_its_range_not_its_width() {
+        let range = |from, to| match gate_of(from, to) {
+            Some(Gate::IntegerRange { min, max, .. }) => Some((min, max)),
+            Some(other) => panic!("expected a range gate, got {other:?}"),
+            None => None,
+        };
+        // Nested ranges: unconditional, and the specification's own examples.
+        assert_eq!(range(ElementType::Int8, ElementType::Int32), None);
+        assert_eq!(range(ElementType::Uint8, ElementType::Int16), None);
+        assert_eq!(range(ElementType::Int4, ElementType::Int8), None);
+        assert_eq!(range(ElementType::Uint2, ElementType::Uint4), None);
+        // Widening by bit count is not widening by range, in either signedness.
+        assert_eq!(
+            range(ElementType::Int8, ElementType::Uint16),
+            Some((0, 65535))
+        );
+        assert_eq!(
+            range(ElementType::Uint8, ElementType::Int8),
+            Some((-128, 127))
+        );
+        // Same width, both directions, both refused as a *question*.
+        assert_eq!(
+            range(ElementType::Uint32, ElementType::Int32),
+            Some((-2147483648, 2147483647))
+        );
+        assert_eq!(
+            range(ElementType::Int64, ElementType::Uint64),
+            Some((0, 18446744073709551615))
+        );
+        // Narrowing proper.
+        assert_eq!(
+            range(ElementType::Int32, ElementType::Int8),
+            Some((-128, 127))
+        );
+        // bool's domain is {0, 1}, which every integer range contains.
+        for to in [
+            ElementType::Int2,
+            ElementType::Uint2,
+            ElementType::Int8,
+            ElementType::Uint64,
+        ] {
+            assert_eq!(range(ElementType::Bool, to), None, "bool → {to}");
+        }
+        // An integer source carries no NaN and no infinity, so a float target that lacks
+        // either is still reached unconditionally.
+        assert_eq!(gate_of(ElementType::Int8, ElementType::Float4E2M1), None);
+        assert_eq!(gate_of(ElementType::Int64, ElementType::Float16), None);
+    }
+
+    /// The gate is the predicate: it refuses exactly the values outside the range, and
+    /// reports the value itself.
+    #[test]
+    fn a_range_gate_refuses_the_value_it_found() {
+        let gate = gate_of(ElementType::Int32, ElementType::Int8).unwrap();
+        assert_eq!(gate.refuse(127u32 as u64), None);
+        assert_eq!(gate.refuse((-128i32) as u32 as u64), None);
+        assert_eq!(
+            gate.refuse(128u32 as u64),
+            Some(Refused::OutOfRange(128)),
+            "one past the top"
+        );
+        assert_eq!(
+            gate.refuse((-129i32) as u32 as u64),
+            Some(Refused::OutOfRange(-129)),
+            "one past the bottom"
+        );
+        // A signed source is read as two's complement, not as the raw pattern: the
+        // stored bits of -1 are 0xFFFFFFFF, and the value refused by a uint8 target is
+        // -1 rather than 4294967295.
+        let unsigned = gate_of(ElementType::Int32, ElementType::Uint8).unwrap();
+        assert_eq!(
+            unsigned.refuse(0xFFFF_FFFF),
+            Some(Refused::OutOfRange(-1)),
+            "a negative value is not its bit pattern"
+        );
+        // And the widest pair, where the carrier has to be wider than 64 bits.
+        let wide = gate_of(ElementType::Uint64, ElementType::Int64).unwrap();
+        assert_eq!(wide.refuse(i64::MAX as u64), None);
+        assert_eq!(
+            wide.refuse(u64::MAX),
+            Some(Refused::OutOfRange(18446744073709551615))
+        );
     }
 
     /// The property the statistics rule keys on, checked against the formats rather than
@@ -1022,5 +1435,213 @@ mod tests {
         // float16 holds every float6_e3m2 value, but not the other way round.
         assert!(exact(ElementType::Float6E3M2, ElementType::Float16));
         assert!(!exact(ElementType::Float16, ElementType::Float6E3M2));
+
+        // An integer conversion is exact whenever it runs at all — out of range it is
+        // refused, never approximated — so a narrowing pair is exact too, and that is
+        // what lets a survey-gated plan carry the statistics it established.
+        assert!(exact(ElementType::Int32, ElementType::Int8));
+        assert!(exact(ElementType::Uint64, ElementType::Int8));
+        assert!(exact(ElementType::Bool, ElementType::Uint8));
+
+        // Integer → float is exact only while the target hits every integer in the
+        // source's range: int16's 32768 needs 16 significand bits, which float32 has and
+        // float16 does not.
+        assert!(exact(ElementType::Int16, ElementType::Float32));
+        assert!(!exact(ElementType::Int16, ElementType::Float16));
+        assert!(exact(ElementType::Int8, ElementType::Float16));
+        assert!(!exact(ElementType::Int32, ElementType::Float32));
+        assert!(exact(ElementType::Int32, ElementType::Float64));
+        assert!(!exact(ElementType::Int64, ElementType::Float64));
+        assert!(!exact(ElementType::Uint64, ElementType::Float64));
+        // And the exponent range matters as much as the mantissa: float4_e2m1 has two
+        // significand bits and holds int2's -2..=1, but uint4's 15 overflows it.
+        assert!(exact(ElementType::Int2, ElementType::Float4E2M1));
+        assert!(!exact(ElementType::Uint4, ElementType::Float4E2M1));
+        // float6_e2m3 has four significand bits, and an emax of 2 — so 16 is past its
+        // reach and uint4's range is not exact in it although its mantissa would hold it.
+        assert!(!exact(ElementType::Uint4, ElementType::Float6E2M3));
+    }
+
+    /// Every value of a narrow integer type, against the range and the two's complement
+    /// `element-types.md § Integer Types` and § Sub-Byte Integer Types define.
+    #[test]
+    fn an_integer_format_decodes_two_s_complement() {
+        let int4 = IntRepr::signed(4);
+        assert_eq!((int4.min(), int4.max()), (-8, 7));
+        assert_eq!(int4.decode(0x8), -8);
+        assert_eq!(int4.decode(0xF), -1);
+        assert_eq!(int4.decode(0x7), 7);
+        // The pattern is read at the declared width: nothing above bit 3 participates.
+        assert_eq!(int4.decode(0xFF), -1);
+        assert_eq!(int4.encode(-8), 0x8);
+        assert_eq!(int4.encode(-1), 0xF);
+
+        let int2 = IntRepr::signed(2);
+        assert_eq!((int2.min(), int2.max()), (-2, 1));
+        assert_eq!(int2.decode(0b10), -2);
+        assert_eq!(int2.decode(0b11), -1);
+
+        let uint64 = IntRepr::unsigned(64);
+        assert_eq!(uint64.max(), u64::MAX as i128);
+        assert_eq!(uint64.decode(u64::MAX), u64::MAX as i128);
+        assert_eq!(uint64.encode(u64::MAX as i128), u64::MAX);
+
+        let int64 = IntRepr::signed(64);
+        assert_eq!(int64.min(), i64::MIN as i128);
+        assert_eq!(int64.decode(i64::MIN as u64), i64::MIN as i128);
+        assert_eq!(int64.encode(i64::MIN as i128), i64::MIN as u64);
+
+        // bool, as the 1-bit unsigned domain § Boolean Type defines.
+        let b = IntRepr::unsigned(1);
+        assert_eq!((b.min(), b.max()), (0, 1));
+        assert_eq!(b.decode(0), 0);
+        assert_eq!(b.decode(1), 1);
+    }
+
+    /// An integer reaches a float through its own exact magnitude, so a target narrower
+    /// than the `float64` carrier rounds **once** — which is the whole reason the integer
+    /// path does not decode to `f64` first.
+    #[test]
+    fn an_integer_to_float_cast_rounds_exactly_once() {
+        // 2^64 - 1024 is representable in neither float64 (54 significand bits away) nor
+        // float32. Through float64 it would round to 2^64, and 2^64 in float32 is the tie
+        // at the top of the range... so the two paths are compared directly: the exact
+        // integer is nearer to float32's 2^64 - 2^40 than the carrier's rounded value
+        // would suggest.
+        let value: i128 = (1i128 << 64) - 1024;
+        let f32_direct = FloatRepr::F32.encode_int(value);
+        // What a float64 intermediate would produce, for contrast.
+        let via_f64 = FloatRepr::F32.encode(value as f64);
+        // float32's quantum at 2^63 is 2^40, far above 1024, so both land on 2^64 here —
+        // the formats are too far apart for this value to separate them.
+        assert_eq!(FloatRepr::F32.decode(f32_direct), 2f64.powi(64));
+        assert_eq!(FloatRepr::F32.decode(via_f64), 2f64.powi(64));
+
+        // The separating case is a target whose grid is fine enough to see the tie the
+        // carrier destroys. float64's quantum at 2^63 is 2^10 = 1024, so 2^63 + 512 is
+        // exactly the tie between 2^63 and 2^63 + 1024: ties-to-even takes 2^63. One
+        // more unit above the tie must round *up* instead, and only the exact integer
+        // can tell the two apart.
+        let tie: i128 = (1i128 << 63) + 512;
+        assert_eq!(
+            FloatRepr::F64.decode(FloatRepr::F64.encode_int(tie)),
+            2f64.powi(63)
+        );
+        assert_eq!(
+            FloatRepr::F64.decode(FloatRepr::F64.encode_int(tie + 1)),
+            2f64.powi(63) + 1024.0
+        );
+
+        // An integer zero is a positive zero: no integer type has a negative one.
+        assert_eq!(FloatRepr::F32.encode_int(0), 0);
+        // A negative integer keeps its sign.
+        assert_eq!(FloatRepr::F32.decode(FloatRepr::F32.encode_int(-3)), -3.0);
+    }
+
+    /// Every integer a small float target can hold, and the overflow behaviour of the
+    /// ones it cannot — § Overflow applied to an integer source.
+    #[test]
+    fn an_integer_past_a_float_target_overflows_as_the_target_declares() {
+        // float8_e5m2 has an infinity, and uint16's 65535 is past its 57344 maximum...
+        // but below `2^(emax+1)` = 2^16, so § Overflow rounds it to the largest finite
+        // value rather than to the infinity.
+        let e5m2 = FloatRepr::F8E5M2;
+        assert_eq!(e5m2.decode(e5m2.encode_int(57344)), 57344.0);
+        assert_eq!(e5m2.decode(e5m2.encode_int(61439)), 57344.0);
+        // 61440 is the tie between 57344 and 2^16, and ties-to-even takes it up — out of
+        // the format's reach, so it becomes the infinity.
+        assert_eq!(e5m2.decode(e5m2.encode_int(61440)), f64::INFINITY);
+        assert_eq!(e5m2.decode(e5m2.encode_int(65535)), f64::INFINITY);
+        assert_eq!(e5m2.decode(e5m2.encode_int(-65535)), f64::NEG_INFINITY);
+
+        // float4_e2m1 has no infinity, so the same magnitudes saturate instead.
+        let f4 = FloatRepr::F4E2M1;
+        assert_eq!(f4.decode(f4.encode_int(6)), 6.0);
+        assert_eq!(f4.decode(f4.encode_int(7)), 6.0);
+        assert_eq!(f4.decode(f4.encode_int(127)), 6.0);
+        assert_eq!(f4.decode(f4.encode_int(-127)), -6.0);
+        // And its grid is coarse enough to round between: 5 is the tie between 4
+        // (mantissa 0) and 6 (mantissa 1), so ties-to-even takes 4.
+        assert_eq!(f4.decode(f4.encode_int(5)), 4.0);
+        assert_eq!(f4.decode(f4.encode_int(3)), 3.0);
+    }
+
+    /// Every integer type's whole range through every float target that can hold it, and
+    /// a sweep of the ones that cannot — checked against `f64`'s own arithmetic where
+    /// `f64` is exact, which is every integer below 2^53.
+    #[test]
+    fn integer_to_float_agrees_with_exact_arithmetic() {
+        for (ty, repr) in [
+            (ElementType::Int8, IntRepr::signed(8)),
+            (ElementType::Uint8, IntRepr::unsigned(8)),
+            (ElementType::Int4, IntRepr::signed(4)),
+            (ElementType::Uint4, IntRepr::unsigned(4)),
+            (ElementType::Int2, IntRepr::signed(2)),
+            (ElementType::Uint2, IntRepr::unsigned(2)),
+        ] {
+            for dst in [
+                FloatRepr::F64,
+                FloatRepr::F32,
+                FloatRepr::F16,
+                FloatRepr::BF16,
+            ] {
+                for value in repr.min()..=repr.max() {
+                    // Every one of these ranges is inside float16's exact integers
+                    // (2^11) except uint8's 128..=255, which bfloat16 also rounds — so
+                    // the oracle is `dst.encode` of the exactly-converted f64, which is
+                    // the one rounding either path performs.
+                    assert_eq!(
+                        dst.encode_int(value),
+                        dst.encode(value as f64),
+                        "{ty} {value} → {dst:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An integer-to-integer conversion reproduces the value, at every width and both
+    /// signednesses — the one thing § Conversion Arithmetic requires of it.
+    #[test]
+    fn an_integer_to_integer_cast_reproduces_the_value() {
+        let convert = |from: ElementType, to: ElementType, bits: u64| {
+            Cast::plan(from, to, ElementWidth::from_type(from, None).unwrap())
+                .unwrap()
+                .unwrap()
+                .convert(bits)
+        };
+        // Sign extension on the way up, and the same value on the way down.
+        assert_eq!(
+            convert(ElementType::Int8, ElementType::Int32, 0xFF),
+            0xFFFF_FFFF
+        );
+        assert_eq!(
+            convert(ElementType::Int32, ElementType::Int8, 0xFFFF_FFFF),
+            0xFF
+        );
+        // Across signedness, inside the range.
+        assert_eq!(convert(ElementType::Int8, ElementType::Uint16, 100), 100);
+        assert_eq!(convert(ElementType::Uint8, ElementType::Int8, 127), 127);
+        // Sub-byte, both signednesses: the value is what is carried, not the pattern.
+        assert_eq!(convert(ElementType::Int4, ElementType::Int8, 0xF), 0xFF);
+        assert_eq!(
+            convert(ElementType::Int4, ElementType::Int32, 0x8),
+            0xFFFF_FFF8
+        );
+        assert_eq!(convert(ElementType::Uint4, ElementType::Uint8, 0xF), 0x0F);
+        assert_eq!(convert(ElementType::Int8, ElementType::Int4, 0xFF), 0xF);
+        assert_eq!(convert(ElementType::Int2, ElementType::Int8, 0b11), 0xFF);
+        // bool, whose 1 is true and whose 0 is false.
+        assert_eq!(convert(ElementType::Bool, ElementType::Int8, 1), 1);
+        assert_eq!(convert(ElementType::Bool, ElementType::Int8, 0), 0);
+        assert_eq!(convert(ElementType::Bool, ElementType::Int32, 1), 1);
+        // The widest pair, where the carrier is what makes it work.
+        assert_eq!(
+            convert(ElementType::Uint64, ElementType::Int64, i64::MAX as u64),
+            i64::MAX as u64
+        );
+        // An out-of-range value never reaches the encoder — the survey refuses the
+        // conversion first — which is why `IntRepr::encode` asserts rather than masks.
+        assert_eq!(convert(ElementType::Int64, ElementType::Uint64, 42), 42);
     }
 }
