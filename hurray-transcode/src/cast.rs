@@ -455,6 +455,22 @@ impl IntRepr {
 
     /// The bit pattern storing `value`, which must be in range — a value that is not is
     /// refused by a survey rather than reduced to fit (§ Overflow).
+    ///
+    /// # The precondition, and what holds when a caller breaks it
+    ///
+    /// Reaching this with an out-of-range value requires running a survey-derived plan
+    /// against bytes the survey did not read, which [`crate::ReadyPlan`] states is not
+    /// permitted: a plan carrying a fact about particular bytes is valid for those bytes
+    /// only. It is not checked here on purpose — re-establishing it would mean surveying
+    /// again on every run, and a run that can fail on the data is exactly what the
+    /// plan/survey split exists to prevent (ADR-044 § 4).
+    ///
+    /// So the assertion is a debug-build tripwire, not the guarantee. What holds in a
+    /// release build is what ADR-044 § 4 promises of a broken precondition: a **wrong
+    /// value** — the two's complement truncation below — and never a write outside a
+    /// destination, since every bound comes from the buffers handed to
+    /// [`crate::ReadyPlan::run`]. The float path has the same shape: a survey-gated cast
+    /// run against an infinity the survey never saw would clamp it.
     fn encode(self, value: i128) -> u64 {
         debug_assert!(
             self.min() <= value && value <= self.max(),
@@ -699,13 +715,18 @@ impl Cast {
                 CastKind::IntToFloat { src, dst }
             }
             (ValueForm::Bool(src), ValueForm::Int(dst)) => CastKind::IntToInt { src, dst },
+            // Not grouped with the refusals below, and the message says why: this one is
+            // absent from the specification rather than decided against. The issue
+            // proposing the row is named in the rustdoc and the conversion matrix, not
+            // here — an error message a caller reads at runtime should not carry a
+            // tracking number that outlives it.
             (ValueForm::Bool(_), ValueForm::Float { .. }) => {
                 return Err(refuse(
                     "element-types.md § Conversion Arithmetic governs bool → integer and \
-                     not bool → float, so the conversion is absent from the specification \
-                     rather than decided against: it would be exact in every float type \
-                     the format defines (false → +0.0, true → +1.0), and issue #313 \
-                     proposes the normative row",
+                     has no row for bool → float, so the arithmetic of this conversion is \
+                     unspecified rather than refused on its merits: every floating-point \
+                     data type the format defines represents 0 and 1 exactly, so a row \
+                     saying false → +0.0 and true → +1.0 would make it exact",
                 ));
             }
             (ValueForm::Float { .. }, ValueForm::Int(_) | ValueForm::Bool(_))
@@ -804,13 +825,21 @@ impl Cast {
             // Where the ranges do not nest, that is what the survey established; where
             // they do, the descriptors did. Either way the statistics stay true.
             CastKind::IntToInt { .. } => true,
-            // Exact while every integer in the source's range is one the target hits:
-            // the integers up to `2^p` for `p` significand bits, provided the format's
-            // exponent reaches `2^p` at all — above that the target holds only every
-            // second integer, and § Rounding applies.
+            // Two independent requirements, and conflating them was a bug: the target
+            // needs the **precision** to name every integer up to the source's largest
+            // magnitude — `2^p + 1` for `p` significand bits is the first integer it
+            // cannot, above which it holds only every second one — and its finite
+            // **range** has to reach that magnitude at all. Neither implies the other:
+            // `float6_e2m3` has four significand bits and a largest finite value of 7.5,
+            // so it holds every `int2` exactly and no `uint4` above 7.
             CastKind::IntToFloat { src, dst } => {
-                let significand_bits = dst.mant_bits as i32 + 1;
-                src.max_magnitude() <= 1i128 << significand_bits && significand_bits <= dst.emax()
+                let magnitude = src.max_magnitude();
+                // The second comparison is in `f64` because a format's largest finite
+                // value need not be an integer (7.5), and it is exact: the first
+                // comparison bounds the magnitude by `2^p ≤ 2^53`, which `float64`
+                // represents exactly, and `&&` evaluates it first.
+                magnitude <= 1i128 << (dst.mant_bits + 1)
+                    && magnitude as f64 <= dst.decode(dst.max_finite())
             }
         }
     }
@@ -1268,10 +1297,15 @@ mod tests {
         // than naming a range or a rounding mode.
         assert!(refusal(ElementType::Float32, ElementType::Bool).contains("predicate"));
         assert!(refusal(ElementType::Int8, ElementType::Bool).contains("predicate"));
-        // Out of `bool` into a float: absent from the specification rather than decided
-        // against, and the message points at the issue that proposes the row.
+        // Out of `bool` into a float: the message says the specification has no row for
+        // it, which is a different thing from a refusal on the merits — and it carries no
+        // issue number, which would outlive the refusal.
         let bool_to_float = refusal(ElementType::Bool, ElementType::Float32);
-        assert!(bool_to_float.contains("#313"), "{bool_to_float}");
+        assert!(bool_to_float.contains("no row"), "{bool_to_float}");
+        assert!(
+            !bool_to_float.contains("#"),
+            "no tracking number in a runtime error"
+        );
         // An integer paired with a complex type is governed by no row either.
         assert!(refusal(ElementType::Int32, ElementType::Complex64).contains("complex"));
         assert!(refusal(ElementType::Float32, ElementType::Float8E8M0).contains("scale type"));
@@ -1457,9 +1491,13 @@ mod tests {
         // significand bits and holds int2's -2..=1, but uint4's 15 overflows it.
         assert!(exact(ElementType::Int2, ElementType::Float4E2M1));
         assert!(!exact(ElementType::Uint4, ElementType::Float4E2M1));
-        // float6_e2m3 has four significand bits, and an emax of 2 — so 16 is past its
-        // reach and uint4's range is not exact in it although its mantissa would hold it.
+        // float6_e2m3 has four significand bits and a largest finite value of 7.5, which
+        // separates the two requirements: it holds every int2 exactly, and no uint4 above
+        // 7 — so neither the precision nor the range alone decides a pair.
+        assert!(exact(ElementType::Int2, ElementType::Float6E2M3));
         assert!(!exact(ElementType::Uint4, ElementType::Float6E2M3));
+        // And int4's -8..=7 is inside float6_e3m2's reach (28) at three significand bits.
+        assert!(exact(ElementType::Int4, ElementType::Float6E3M2));
     }
 
     /// Every value of a narrow integer type, against the range and the two's complement
@@ -1597,6 +1635,138 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Exactness of an integer → float cast, decided by brute force rather than by a
+    /// predicate: every value of every enumerable integer type, into every float target,
+    /// converted and decoded back.
+    ///
+    /// This **is** the definition — a cast is exact when no value moves — so it is an
+    /// oracle for `is_exact` rather than a restatement of it. It is what catches a
+    /// predicate that conflates two independent requirements: `int2` → `float6_e2m3` is
+    /// exact (four significand bits hold -2..=1) although the target's largest exponent
+    /// is below its own significand width, and `uint4` → `float6_e2m3` is not (15 is
+    /// past 7.5) although its significand would hold it.
+    #[test]
+    fn integer_to_float_exactness_is_decided_by_the_values() {
+        let sources = [
+            (ElementType::Int2, IntRepr::signed(2)),
+            (ElementType::Uint2, IntRepr::unsigned(2)),
+            (ElementType::Int4, IntRepr::signed(4)),
+            (ElementType::Uint4, IntRepr::unsigned(4)),
+            (ElementType::Int8, IntRepr::signed(8)),
+            (ElementType::Uint8, IntRepr::unsigned(8)),
+        ];
+        let targets = [
+            (ElementType::Float4E2M1, FloatRepr::F4E2M1),
+            (ElementType::Float6E2M3, FloatRepr::F6E2M3),
+            (ElementType::Float6E3M2, FloatRepr::F6E3M2),
+            (ElementType::Float8E4M3, FloatRepr::F8E4M3),
+            (ElementType::Float8E5M2, FloatRepr::F8E5M2),
+            (ElementType::Float16, FloatRepr::F16),
+            (ElementType::BFloat16, FloatRepr::BF16),
+            (ElementType::Float32, FloatRepr::F32),
+            (ElementType::Float64, FloatRepr::F64),
+        ];
+        for (src_ty, src) in sources {
+            for (dst_ty, dst) in targets {
+                let every_value_survives = (src.min()..=src.max())
+                    .all(|value| dst.decode(dst.encode_int(value)) == value as f64);
+                let cast = Cast::plan(
+                    src_ty,
+                    dst_ty,
+                    ElementWidth::from_type(src_ty, None).unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    cast.is_exact(),
+                    every_value_survives,
+                    "{src_ty} → {dst_ty}: the predicate disagrees with the values"
+                );
+            }
+        }
+    }
+
+    /// The two extremes no enumeration reaches, against every float target: `uint64`'s
+    /// maximum and `int64`'s minimum.
+    ///
+    /// `int64::MIN` is `-2^63`, a power of two, so it is exact in any format whose
+    /// exponent reaches it however few significand bits it has — `float8_e5m2` included.
+    /// `uint64::MAX` is `2^64 - 1`, which needs 64 of them, so every target rounds it;
+    /// where the rounded value is past the target's reach it overflows instead.
+    #[test]
+    fn the_widest_integer_extremes_convert_as_the_target_allows() {
+        let min = i64::MIN as i128;
+        let max = u64::MAX as i128;
+
+        // float64 holds 2^63 exactly and rounds 2^64 - 1 up to 2^64.
+        assert_eq!(
+            FloatRepr::F64.decode(FloatRepr::F64.encode_int(min)),
+            -9.223372036854776e18
+        );
+        assert_eq!(
+            FloatRepr::F64.decode(FloatRepr::F64.encode_int(max)),
+            2f64.powi(64)
+        );
+        // float32's emax is 127, so both are within its range.
+        assert_eq!(
+            FloatRepr::F32.decode(FloatRepr::F32.encode_int(min)),
+            -(2f64.powi(63))
+        );
+        assert_eq!(
+            FloatRepr::F32.decode(FloatRepr::F32.encode_int(max)),
+            2f64.powi(64)
+        );
+        // float16's emax is 15: 2^63 is far past it, and it has an infinity.
+        assert_eq!(
+            FloatRepr::F16.decode(FloatRepr::F16.encode_int(min)),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            FloatRepr::F16.decode(FloatRepr::F16.encode_int(max)),
+            f64::INFINITY
+        );
+        // float8_e5m2's emax is 15 too, with an infinity; e4m3's is 8 with none, so it
+        // saturates at its largest finite value instead.
+        assert_eq!(
+            FloatRepr::F8E5M2.decode(FloatRepr::F8E5M2.encode_int(min)),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            FloatRepr::F8E4M3.decode(FloatRepr::F8E4M3.encode_int(min)),
+            -448.0
+        );
+        assert_eq!(
+            FloatRepr::F8E4M3.decode(FloatRepr::F8E4M3.encode_int(max)),
+            448.0
+        );
+        // bfloat16 has float32's exponent range and eight significand bits: in range,
+        // and rounded.
+        assert_eq!(
+            FloatRepr::BF16.decode(FloatRepr::BF16.encode_int(min)),
+            -(2f64.powi(63))
+        );
+        assert_eq!(
+            FloatRepr::BF16.decode(FloatRepr::BF16.encode_int(max)),
+            2f64.powi(64)
+        );
+
+        // None of these pairs is exact, and the predicate agrees.
+        for (src_ty, dst_ty) in [
+            (ElementType::Int64, ElementType::Float64),
+            (ElementType::Uint64, ElementType::Float64),
+            (ElementType::Int64, ElementType::Float16),
+        ] {
+            let cast = Cast::plan(
+                src_ty,
+                dst_ty,
+                ElementWidth::from_type(src_ty, None).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!cast.is_exact(), "{src_ty} → {dst_ty}");
         }
     }
 
