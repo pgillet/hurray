@@ -4,11 +4,11 @@ A consumer reads `float16` and the weights arrived as `float32`. A producer want
 the wire and holds `float32` in memory. A debugging tool wants `float64` so it can print
 exact values.
 
-All three ask for the same thing: the same logical tensor, stored in a different
-floating-point format. That is a conversion like any other — `type_tag` is a descriptor
-field, and two descriptors of one logical value may differ in it — but it is the first one
-that reads the payload as **values** rather than moving bytes, and that makes the
-arithmetic part of the contract.
+All three ask for the same thing: the same logical tensor, stored in a different element
+type. That is a conversion like any other — `type_tag` is a descriptor field, and two
+descriptors of one logical value may differ in it — but it is the first one that reads the
+payload as **values** rather than moving bytes, and that makes the arithmetic part of the
+contract.
 
 [Converting a Tensor's Layout](transcoding-layouts.md) covers the layout half and
 [Buffer Alignment and Placement](buffer-placement.md) the placement half. A target can ask
@@ -36,6 +36,12 @@ defines: `float64`, `float32`, `bfloat16`, `float16`, `float8_e5m2`, `float8_e4m
 `float4_e2m1`, `float6_e2m3` and `float6_e3m2`. `complex64` and `complex128` convert to
 each other, which is the component type's conversion applied to the real and imaginary
 parts independently.
+
+Integer to integer, in every direction, across the twelve integer types — `int8` through
+`int64`, `uint8` through `uint64`, and the packed `int4`, `uint4`, `int2` and `uint2` —
+plus `bool` to any of them, and any of them to a float. Those are
+[a different kind of conversion](#an-integer-is-exact-or-refused-never-wrapped): an
+integer either arrives exactly or the conversion is refused.
 
 A widening cast is **exact**: every `float16` value is a `float32` value, so nothing is
 lost and the source's advisory statistics are carried through unchanged.
@@ -232,6 +238,117 @@ A finite value above the target's largest is a different matter, and is not refu
 saturates, which is the clamping `element-types.md` already requires of the sub-byte
 floats. Converting `1e30` to `float8_e4m3` gives 448.
 
+## An integer is exact or refused, never wrapped
+
+A floating-point target declares what it does with a value it cannot hold: it rounds, and
+past its range it goes to an infinity or clamps. An integer type declares nothing of the
+kind. `int8` does not say what becomes of 200 — wrapping gives -56, saturating gives 127,
+and neither is the target's own answer, so choosing one would be a loss belonging to the
+conversion rather than to the representation. `element-types.md § Overflow` therefore
+requires the conversion to be **refused** instead.
+
+That splits integer targets in two, and the line is the **range**, not the bit width:
+
+- The target's range contains the source type's entire range — `int8` → `int32`,
+  `uint8` → `int16`, `int4` → `int8`. Every value fits by construction, so the plan is
+  ready and the conversion is exact.
+- It does not — `int32` → `int8`, `uint8` → `int8`, `int64` → `uint64`. The plan is
+  `NeedsSurvey`, and the survey establishes that the actual values fit.
+
+`uint8` → `int8` is the case worth remembering: same width, no bits lost, and still gated,
+because 200 is not an `int8`. The reverse reinterpretation — reading `int8`'s `0xFF` as
+`uint8`'s 255 — is refused outright rather than gated: -1 and 255 are not the same number,
+so that is a change of value, not of representation.
+
+```rust
+# use hurray_core::descriptor::TensorDescriptor;
+# use hurray_core::{
+#     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+#     MIN_BUFFER_ALIGNMENT,
+# };
+# use hurray_transcode::{plan, AlignedDestination, Error, Planned, SurveyQuestion, Target};
+# fn main() -> Result<(), hurray_transcode::Error> {
+# let shape = Shape::new(vec![3])?;
+# let handle = BufferHandle::new(12, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced)?;
+# let source = TensorDescriptor::new(
+#     1, 0, ElementType::Int32, shape, 0, LayoutDescriptor::RowMajor, vec![handle],
+#     None, None, None, None,
+# )?;
+// A 1-D int32 tensor of three elements, narrowing to int8.
+let Planned::NeedsSurvey(survey) = plan(&source, &Target::element_type(ElementType::Int8))?
+else {
+    unreachable!("int32's range is not inside int8's");
+};
+assert_eq!(
+    survey.questions(),
+    [SurveyQuestion::IntegerRange { min: -128, max: 127 }]
+);
+
+// Values that fit convert exactly.
+let fits: Vec<u8> = [-128i32, 0, 127].iter().flat_map(|v| v.to_le_bytes()).collect();
+let ready = survey.survey(&[&[&fits]])?;
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&fits]], &mut [&mut [out.as_mut_slice()]])?;
+assert_eq!(out.as_slice(), [0x80, 0x00, 0x7F]);
+
+// One value past the range refuses the conversion, naming the value and where it is —
+// not wrapped to -128, and not saturated to 127.
+let overflows: Vec<u8> = [1i32, 128, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+let err = survey.survey(&[&[&overflows]]).unwrap_err();
+assert!(matches!(err, Error::IntegerOutOfRange { value: 128, .. }));
+# Ok(())
+# }
+```
+
+A refusal names the value, because which value overflowed is what tells you which wider
+target would hold the data. If you *want* 200 clamped to 127, that is quantization with a
+scale of 1 — a scale, a rounding mode and a zero point, all stated in `quantization.md` —
+and not this conversion.
+
+`bool` to an integer is exact at every width: false is 0, true is 1, and a `bool` element's
+domain is `{0, 1}`, which every integer range contains. The source is the LSB-first bit
+field `element-types.md § Boolean Type` defines, so a mask unpacks straight into whole
+bytes:
+
+```rust
+# use hurray_core::descriptor::TensorDescriptor;
+# use hurray_core::{
+#     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+#     MIN_BUFFER_ALIGNMENT,
+# };
+# use hurray_transcode::{plan, AlignedDestination, Planned, Target};
+# fn main() -> Result<(), hurray_transcode::Error> {
+# let shape = Shape::new(vec![5])?;
+# let handle = BufferHandle::new(1, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced)?;
+# let source = TensorDescriptor::new(
+#     1, 0, ElementType::Bool, shape, 0, LayoutDescriptor::RowMajor, vec![handle],
+#     None, None, None, None,
+# )?;
+// Five bools in one byte: 0x0D is [true, false, true, true, false].
+let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Uint8))?
+else {
+    unreachable!("a bool is 0 or 1, which fits every integer range");
+};
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&[0x0D]]], &mut [&mut [out.as_mut_slice()]])?;
+assert_eq!(out.as_slice(), [1, 0, 1, 1, 0]);
+# Ok(())
+# }
+```
+
+Integer to float is never gated, whatever the target lacks: an integer source cannot carry
+a NaN or an infinity, so the one thing a cast's survey establishes cannot fail. The loss,
+where there is one, is the target's own rounding — `int32` → `float32` is exact up to
+2^24 and rounds above it, and a magnitude past the target's range overflows exactly as a
+float source would. `bool` to a float is the one gap: it would be exact in every float type
+the format has, but `element-types.md § Conversion Arithmetic` governs no such row, so the
+conversion is refused until it does ([#313](https://github.com/pgillet/hurray/issues/313)).
+
+One consequence worth knowing if you read the output descriptor: an integer cast **keeps
+the statistics section** even when it narrows. A narrowing float cast drops it, because
+values move. An integer conversion that narrows either reproduced every value or was
+refused, so the carried minimum and maximum are still true.
+
 ## One pass, several conversions
 
 A cast composes with the layout and the placement. The engine reads at the source's
@@ -288,8 +405,10 @@ Each refusal is an `UnsupportedConversion` naming both ends and the reason.
 
 | Refused | Why |
 |---|---|
-| any cast involving an integer or `bool` type | An integer target declares no out-of-range behaviour, so a conversion into one is admissible only once the values are known to fit. The integer family is a later pass. |
 | float → integer | Without a scale this is quantization with a scale of 1, and the scale, the rounding and the zero point belong to `quantization.md`. |
+| anything → `bool` | A predicate rather than a representation: it maps many values to one. `bool` in the other direction is a conversion, and an exact one. |
+| `bool` → float | Absent from `element-types.md § Conversion Arithmetic` rather than decided against — see [#313](https://github.com/pgillet/hurray/issues/313). |
+| reinterpreting a signed integer's bits as unsigned at the same width | A different logical value: -1 and 255 are not the same number. The value-preserving conversion is the survey-gated one above. |
 | `float8_e8m0` at either end | A power-of-two scale type: it represents neither zero nor any negative value, and both its edge patterns are reserved. Deriving one from data is MXFP's quantization step. |
 | `float128` at either end | No portable 128-bit float arithmetic here. The bytes still move under a layout or placement conversion. |
 | a complex type paired with a real one | Dropping an imaginary part discards a component of the value; inventing one is not a conversion the specification governs. |
