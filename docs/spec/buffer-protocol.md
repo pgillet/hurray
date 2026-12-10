@@ -314,8 +314,14 @@ a consumer that does not understand the memory class MUST NOT silently treat a
 
 At any instant, exactly one entity — the **owner** — is responsible for the
 buffer's memory. Ownership may be transferred between a producer and a consumer
-as part of the interchange protocol, but it is never shared: concurrent
-read/write access to the same buffer by multiple owners is a protocol error.
+as part of the interchange protocol, but it is never shared: two entities each
+acting as owner of one buffer — each free to write it or to release it — is a
+protocol error.
+
+Exclusive ownership does **not** imply exclusive access. Several entities MAY hold
+references to one buffer at the same time; what exactly one of them holds is
+responsibility for the memory. § Ownership, Referencing and Aliasing below
+distinguishes the three notions.
 
 #### In-Process
 
@@ -337,6 +343,48 @@ knows when it may reclaim the segment.
 In cross-machine exchange, the sender owns the source buffer and the receiver
 owns the destination buffer. There is no shared buffer; data is copied (or
 RDMA-written) from sender to receiver. See `interchange.md` for framing details.
+
+### Ownership, Referencing and Aliasing
+
+Three distinct relations hold between an entity and a buffer, and conflating them is
+the source of two wrong conclusions: that a buffer may be read by only one consumer,
+and that two tensors may not describe one buffer.
+
+| Relation | What it means | Cardinality |
+|---|---|---|
+| **ownership** | responsibility for the memory: the right to write it, and the obligation to release or reclaim it | exactly one entity at any instant |
+| **referencing** | naming a buffer in order to read it — what a tensor descriptor does through a buffer handle (§ Buffer Handle) | any number |
+| **aliasing** | two references naming the same physical storage | a property of a pair of references |
+
+A buffer MAY be referenced by any number of tensor descriptors, and two descriptors that
+reference one buffer **alias** it. Aliasing is permitted and requires no declaration: the
+format has no field in which one descriptor names another, and none is needed, because a
+reference is a buffer handle and two handles may describe one buffer. § Reference Counting
+already assumes this case — it is how a producer serves multiple simultaneous consumers.
+
+Aliasing imposes exactly one requirement beyond those already stated: an aliased buffer
+MUST NOT be written while any reference to it is live, which § Zero-Copy Invariants
+already requires of a buffer handed to a consumer. Nothing else follows from aliasing. In
+particular:
+
+- Aliasing does **not** make ownership shared. One owner remains responsible, and each
+  consumer releases its own reference exactly once (§ Release Callback).
+- Aliasing is **not** expressed on the wire, and does not need to be. A stream or a file
+  carries each tensor's descriptor followed by its data (`interchange.md`), so two
+  descriptors sharing storage is an in-process relationship between two handles — not a
+  back-reference, which the format forbids (`README.md`).
+- Aliasing says nothing about the tensors' logical values. Two descriptors may alias one
+  buffer and denote different tensors — a different shape, a different element type, a
+  different layout over the same bytes. Conversely two descriptors may denote the same
+  tensor without aliasing. `data-model.md` § Representation, Variant and Alias defines the
+  independence of the two notions, and reserves the word *alias* for this storage sense
+  throughout the specification.
+
+> **Note (non-normative):** The word is used at three granularities and means the same
+> thing at each: two indices of one tensor sharing one element (`layouts/strided.md`
+> § Aliasing), two block-table entries naming one page (`layouts/block-paged.md`), and two
+> descriptors referencing one buffer, here. In each case two references resolve to one
+> piece of storage.
 
 ### Release Callback
 
@@ -514,9 +562,11 @@ and runtime boundaries. The following invariants MUST hold at all times:
 - **`metadata.md`** defines the binary encoding of buffer handles in the buffer
   table. The `alignment` and `device_tag` fields are declared there; this file
   defines the normative rules they must satisfy.
-- **`data-model.md`** defines empty tensors (zero-size dimensions). This file
-  specifies the corresponding empty-buffer rules (null pointer allowed,
-  alignment waived, no dereference).
+- **`data-model.md`** defines empty tensors (zero-size dimensions) — this file
+  specifies the corresponding empty-buffer rules (null pointer allowed, alignment
+  waived, no dereference) — and defines *tensor*, *representation*, *variant* and
+  *alias* (§ Representation, Variant and Alias). The buffer-level sense of aliasing is
+  specified here; that section reserves the word for physical storage throughout.
 - **`quantization.md`** defines quantization-parameter buffers. This file's
   device-colocation and immutability rules apply to those buffers.
 - **`interchange.md`** defines in-process, IPC, and cross-machine transport.
