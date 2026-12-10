@@ -16,16 +16,27 @@ operate on the model defined here.
 
 ## Tensor
 
-A **tensor** is a multi-dimensional array of elements, all of the same element
-type. A tensor is characterised by:
+A **tensor** is a mapping from a bounded index space to values. A tensor is
+characterised by:
 
 - a **rank** — the number of dimensions,
-- a **shape** — the size of each dimension,
-- an **element type** — defined in `element-types.md`.
+- a **shape** — the size of each dimension.
 
-The element type and shape fully determine the logical content of the tensor.
-How the elements are mapped to memory is defined separately by the tensor's
-**memory layout** (`memory-layout.md`).
+The rank and shape together define the tensor's **index space**: the set of valid
+indices (§ Shape). The tensor assigns exactly one value to each index in that space.
+
+A tensor is therefore independent of how its values are stored. The element type
+(§ Element Type), the memory layout (`memory-layout.md`), any quantization scheme
+(`quantization.md`) and the placement of the bytes in a buffer
+(`buffer-protocol.md`) are properties of a tensor's **representation**, defined in
+§ Representation, Variant and Alias below. One tensor has many representations.
+
+> **Note (non-normative):** An earlier revision of this section said that the element
+> type and shape "fully determine the logical content of the tensor". They do not, and
+> § Element Type says why: the element type is a *storage* type, and for a quantized
+> tensor the quantization descriptor defines the mapping to values. A composite tensor's
+> values likewise depend on its `combine_op` (`layouts/composite.md`). What determines a
+> tensor's values is its representation as a whole.
 
 ---
 
@@ -133,6 +144,130 @@ semantics.
 
 ---
 
+## Logical Value and Logical Equality
+
+The **logical value** of a tensor at an index is the value the tensor assigns to that
+index (§ Tensor). It is what a tensor descriptor *denotes*, as distinct from what the
+descriptor stores.
+
+A descriptor denotes exactly one logical value at each index of its index space. Where a
+tensor is quantized, that value is the result of the dequantization arithmetic its scheme
+specifies (`quantization.md`); where a tensor is a composite, it is the result of the
+composition its `combine_op` specifies (`layouts/composite.md` § Composition Semantics).
+A descriptor's logical values are never approximate, whatever conversion produced the
+descriptor — `element-types.md` § Dequantization and Wider Targets states the same
+requirement for the dequantization case: "an interchange format defines one logical value
+per descriptor".
+
+Values are drawn from a single domain shared by every element type, so that a value is
+independent of the type storing it:
+
+- An integer value and a floating-point value are the **same** value when they are the
+  same number: the integer `1` and the floating-point `1.0` are one value.
+- The two boolean values **are** the numbers `0` and `1`: `false` is `0` and `true` is
+  `1` (§ Element Type, and `element-types.md` § Boolean Type, which fixes the bit
+  values).
+- A positive zero and a negative zero are **distinct** values
+  (`layouts/strided.md` § Aliasing).
+- All NaNs are **one** value: neither the payload nor the sign of a NaN participates
+  (`element-types.md` § Non-Finite Values).
+- A complex value is the pair of its real and imaginary components
+  (`element-types.md` § Complex Types).
+
+Two tensors are **logically equal** when their index spaces are equal and they assign the
+same value to every index in that space.
+
+Logical equality is weaker than the **agreement** `layouts/strided.md` § Aliasing
+requires across an aliased index set, which is identity of *element encodings* — the same
+bit pattern. Agreement implies logical equality; the converse does not hold, because two
+NaNs with different payloads are one logical value and two distinct encodings. The two
+relations are not interchangeable, and a requirement stated over one MUST NOT be read as a
+requirement over the other.
+
+Logical equality is a property of what two descriptors denote, and of nothing else. It
+MUST NOT be inferred from, nor made conditional on, whether a conversion between the two
+representations is defined, admissible, or offered by any implementation.
+`element-types.md` § Conversion Arithmetic governs the arithmetic of a conversion an
+implementation performs and requires no implementation to offer any particular one.
+
+> **Note (non-normative):** That requirement is stated because the inference is tempting
+> and wrong. `bool` → an integer type is an exact conversion, while `integer` → `bool` is
+> conditional and an implementation MAY decline to offer it at all
+> (`element-types.md` § Conversion Arithmetic). The asymmetry is about conversion, not
+> about values: a `bool` tensor of `[true, false]` and an `int8` tensor of `[1, 0]` are
+> logically equal.
+
+---
+
+## Representation, Variant and Alias
+
+### Representation
+
+A tensor's **representation** is how its logical values are encoded and stored. It
+comprises the element type (§ Element Type), the memory layout
+(`memory-layout.md`), the packing of sub-byte elements, any quantization scheme
+(`quantization.md`), the byte order (`element-types.md` § Byte Order), and the placement
+of the bytes — the buffer's alignment and the tensor's `byte_offset` within it
+(`buffer-protocol.md`). A tensor descriptor (`metadata.md`) states one representation.
+
+### Variant
+
+A **variant** of a reference tensor is a tensor represented differently, whose logical
+value is either identical to that of the reference tensor or differs solely as prescribed
+by the specification's conversion arithmetic for the target representation
+(`element-types.md` § Conversion Arithmetic, `quantization.md`).
+
+A variant is **exact** when it is logically equal to its reference tensor, and **lossy**
+otherwise. Both are variants.
+
+A lossy variant is **not** an imprecise description of its reference tensor. It is a
+tensor in its own right, denoting its own logical values exactly; what differs is which
+tensor it denotes. A `float32` tensor quantized under a per-tensor affine scheme is a
+lossy variant of the `float32` tensor it was derived from, and its own logical values are
+exactly what its dequantization arithmetic specifies — so dequantizing it back to
+`float32` yields an **exact** variant of the quantized tensor, while the original
+`float32` tensor is in general recovered only approximately.
+
+Three properties follow from the definition, and an implementation or a later section
+MUST NOT assume otherwise:
+
+- **A variant is a variant _of_ a designated reference tensor.** The relation is anchored,
+  not free: naming a variant requires naming what it is a variant of.
+- **The relation is not symmetric in general.** Exact variance is symmetric — logical
+  equality is — but a lossy variant's reference tensor is not in general a variant of it.
+- **The relation is not transitive.** A lossy variant of a lossy variant differs from the
+  original reference tensor by more than any single target representation prescribes.
+
+> **Note (non-normative):** `docs/adr/ADR-044-hurray-transcode-crate.md` § 1 states the
+> membership rule of the reference implementation's conversion crate in these terms: an
+> operation belongs there exactly when its output is a variant of its input. The
+> definition above is what that rule quantifies over.
+>
+> The word carries one unrelated sense elsewhere in the specification:
+> `element-types.md` § Float8 Variants names the members of the `float8` family. That is
+> a statement about element *types*, not about tensors, and nothing in this section
+> applies to it.
+
+### Alias
+
+An **alias** is a reference to the same physical storage as another reference. Aliasing is
+a property of *storage*, never of logical values, and it occurs at every granularity the
+format addresses:
+
+| Granularity | Where | Two references that alias |
+|---|---|---|
+| element | `layouts/strided.md` § Aliasing | two indices of one tensor sharing one element offset |
+| page | `layouts/block-paged.md` | two `block_table` entries naming one physical page |
+| buffer | `buffer-protocol.md` § Ownership, Referencing and Aliasing | two tensor descriptors referencing one buffer |
+
+Aliasing and variance are independent, and the terms MUST NOT be used
+interchangeably: two aliasing descriptors share bytes, while two variants of one tensor
+in general do not. A conversion that leaves every byte in place produces a variant that
+aliases its source; a conversion that changes the element type produces a variant that
+cannot.
+
+---
+
 ## Scalar Tensors
 
 A scalar tensor has `rank = 0`. Its shape is empty. It contains exactly one
@@ -178,6 +313,11 @@ error. A zero-length data buffer MAY be represented with a null pointer; the
   elements when `HAS_QUANTIZATION` is set.
 - **`interchange.md`** defines how dynamic dimensions are resolved during
   runtime tensor exchange.
+- **`buffer-protocol.md`** defines the buffers a representation's bytes live in,
+  and distinguishes ownership, referencing and aliasing
+  (§ Ownership, Referencing and Aliasing).
+- **`layouts/composite.md`** defines the composition that determines a composite
+  tensor's logical values.
 
 ---
 
