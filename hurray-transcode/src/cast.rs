@@ -731,7 +731,7 @@ impl Cast {
             }
             (ValueForm::Float { .. }, ValueForm::Int(_) | ValueForm::Bool(_))
             | (ValueForm::Int(_) | ValueForm::Bool(_), ValueForm::Bool(_)) => {
-                return Err(refuse(not_a_conversion(to)));
+                return Err(refuse(not_a_conversion(from, to)));
             }
         };
         Ok(Some(Self {
@@ -918,13 +918,29 @@ fn value_form(ty: ElementType) -> Option<ValueForm> {
 
 /// Why a conversion *into* `ty` is not one the specification governs, for the two
 /// destinations that are refused rather than deferred.
-fn not_a_conversion(to: ElementType) -> &'static str {
+fn not_a_conversion(from: ElementType, to: ElementType) -> &'static str {
+    // The two sources are refused for different reasons, and a caller can act on the
+    // difference: an integer source is refused by this crate's policy, a float source by
+    // the absence of any specified arithmetic.
     if to == ElementType::Bool {
-        // Reached for an integer and a float source alike: both are many-to-one.
-        return "a conversion into bool is a predicate rather than a representation — it \
-                maps many values to one — so element-types.md § Conversion Arithmetic \
-                does not govern it; bool in the other direction is a conversion, and an \
-                exact one";
+        return if matches!(
+            value_form(from),
+            Some(ValueForm::Int(_) | ValueForm::Bool(_))
+        ) {
+            "this crate does not convert an integer type to bool, as a matter of policy \
+             rather than of representation: false is the value 0 and true is the value 1, \
+             so an integer tensor whose every element is 0 or 1 is logically equal to the \
+             corresponding bool tensor (data-model.md § Logical Value and Logical \
+             Equality) and element-types.md § Conversion Arithmetic governs the \
+             conversion conditionally — but bool's domain holds two values, so one element \
+             outside {0, 1} leaves the tensor with no bool form, and surveying for that \
+             would charge a pass over the data to learn what the caller already knows"
+        } else {
+            "element-types.md § Conversion Arithmetic specifies no arithmetic for a \
+             floating-point source with a bool target — float to integer is refused \
+             outright, and no row covers this pair — so the conversion is unspecified \
+             rather than refused on its merits"
+        };
     }
     "a float rounded into an integer target without a scale is quantization with a scale \
      of 1, and the scale, the rounding and the zero point all belong to quantization.md: \
@@ -1293,10 +1309,16 @@ mod tests {
             refusal(ElementType::Float32, ElementType::Int32).contains("quantization"),
             "a float into an integer is quantization with a scale of 1, not a cast"
         );
-        // Into `bool` from either family: a predicate, and the message says so rather
-        // than naming a range or a rounding mode.
-        assert!(refusal(ElementType::Float32, ElementType::Bool).contains("predicate"));
-        assert!(refusal(ElementType::Int8, ElementType::Bool).contains("predicate"));
+        // Into `bool`, the two sources are refused for different reasons and each says
+        // which: an integer source by this crate's policy, a float source by the absence
+        // of specified arithmetic.
+        assert!(refusal(ElementType::Int8, ElementType::Bool).contains("as a matter of policy"));
+        assert!(refusal(ElementType::Float32, ElementType::Bool).contains("no arithmetic"));
+        // Neither claims the conversion maps many values to one — the reasoning the
+        // specification dropped, because it condemns int32 → int8 equally.
+        for from in [ElementType::Int8, ElementType::Float32] {
+            assert!(!refusal(from, ElementType::Bool).contains("many values to one"));
+        }
         // Out of `bool` into a float: the message says the specification has no row for
         // it, which is a different thing from a refusal on the merits — and it carries no
         // issue number, which would outlive the refusal.

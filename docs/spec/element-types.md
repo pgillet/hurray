@@ -378,6 +378,7 @@ The conversions governed, and the rule for each:
 | float → float | § Rounding, § Overflow, § Subnormals and Signed Zero, § Non-Finite Values |
 | integer → integer (either signedness) | Exact where the target represents the value; **refused** otherwise. No rounding arises: an integer value is representable or it is not. |
 | `bool` → integer | Exact: false is 0, true is 1 (§ Boolean Type). |
+| integer → `bool` | Exact where every value is 0 or 1 (§ Boolean Type); **refused** otherwise. No rounding arises, for the same reason integer → integer admits none. |
 | integer → float | § Rounding. Exact while the value's magnitude is below `2^(p+1)` for a target with `p` significand bits, and rounded above it. |
 | quantize / dequantize, every scheme in `quantization.md` | Those sections' formulas, under § Rounding, § Non-Finite Values and § Dequantization and Wider Targets. |
 | an overlay composite's `combine_op` | § Rounding and § Reproducibility, evaluated in the head's `type_tag` (`layouts/composite.md` § Composition Semantics). |
@@ -389,7 +390,7 @@ always succeeds, while `int8` → `uint16` succeeds only for a non-negative valu
 `uint8` → `int8` only for a value at most 127. Bit width alone does not decide it, so a
 widening conversion is not automatically exact.
 
-Three operations that look like conversions are **not** governed here, because no
+Two operations that look like conversions are **not** governed here, because no
 arithmetic makes them value-preserving:
 
 - **float → integer.** Without a scale this is quantization with a scale of 1, and it
@@ -397,11 +398,19 @@ arithmetic makes them value-preserving:
   the zero point are all stated. An implementation MUST NOT round a float into an integer
   target as if it were a cast: `2.5` to `int8`, `127.4` to `int8` and `-0.4` to `uint8`
   have no answer this section gives.
-- **integer → `bool`.** A predicate, not a representation: it maps many values to one.
-  (`bool` → integer is a conversion, and exact.)
 - **Reinterpreting a signed integer's bits as unsigned** at the same width. `-1` and `255`
   are not the same number, so this changes the logical value; a *value-preserving*
   signed-to-unsigned conversion is the integer → integer row above.
+
+> **Note (non-normative):** `integer` → `bool` was listed here in an earlier revision, on
+> the ground that it "maps many values to one". That reasoning does not hold: `false` is
+> the value 0 and `true` is the value 1 (`data-model.md` § Logical Value and Logical
+> Equality), so the conversion is value-preserving wherever every value is 0 or 1 — and
+> the same many-to-one objection would equally condemn `int32` → `int8`, which is governed
+> above under exactly the same condition. It is now governed, conditionally, in the table.
+> An implementation MAY still decline to offer it — `bool`'s domain is two values wide, so
+> the condition fails for almost every integer tensor — but that is a choice the paragraph
+> above leaves to an implementation's own documentation, not a property of the conversion.
 
 None of the rules apply to zero-copy interchange, which transports bit patterns without
 decoding them; the "MUST preserve all bit patterns exactly" requirements above continue to
@@ -455,6 +464,14 @@ entire representable range, and otherwise conditional on the source values — b
 alone does not decide it, as § Conversion Arithmetic's table states. (`bool` to an integer
 type is unconditionally exact, mapping false to 0 and true to 1 as § Boolean Type's bit
 values define.)
+
+A **`bool`** target is governed by the same rule for the same reason. Its representable
+range is `{0, 1}`, it declares no out-of-range behaviour of its own, and so a source value
+outside that range MUST NOT be reduced to fit — neither to `true` on the ground that it is
+non-zero, nor to `false` on the ground that it is not 1: the conversion MUST be refused.
+A conversion to a `bool` target is therefore admissible only once the source values are
+established to be 0 or 1, and it is never unconditionally exact, no source type's range
+being contained in `{0, 1}`.
 
 ### Subnormals and Signed Zero
 

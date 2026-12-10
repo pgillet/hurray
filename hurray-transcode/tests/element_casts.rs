@@ -697,7 +697,8 @@ fn the_refused_pairs_say_why() {
         // A float into an integer target is quantization with a scale of 1, which the
         // message says rather than offering a rounding mode.
         (ElementType::Int32, "quantization"),
-        (ElementType::Bool, "predicate"),
+        // A float source into bool: no arithmetic is specified for the pair at all.
+        (ElementType::Bool, "no arithmetic"),
         (ElementType::Float8E8M0, "scale type"),
         (ElementType::Float128, "float128"),
         (ElementType::Complex64, "imaginary"),
@@ -710,14 +711,17 @@ fn the_refused_pairs_say_why() {
         );
     }
 
-    // From the other side: into `bool` is a predicate whatever the source, and out of
-    // `bool` into a float is a conversion the specification does not yet govern.
+    // From the other side: an integer into `bool` is refused as this crate's policy —
+    // the values 0 and 1 *are* false and true, so the conversion is value-preserving
+    // where they fit, and the refusal says so rather than claiming otherwise.
     let int8 = tensor(ElementType::Int8, vec![4]);
     let err = plan(&int8, &Target::element_type(ElementType::Bool)).unwrap_err();
     assert!(
-        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("predicate")),
+        matches!(&err, Error::UnsupportedConversion { reason, .. }
+            if reason.contains("as a matter of policy") && !reason.contains("many values to one")),
         "{err}"
     );
+    // And out of `bool` into a float is a conversion the specification does not govern.
     let boolean = tensor(ElementType::Bool, vec![8]);
     let err = plan(&boolean, &Target::element_type(ElementType::Float32)).unwrap_err();
     assert!(

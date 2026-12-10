@@ -256,8 +256,11 @@ impl Target {
     ///
     /// Refused with [`Error::UnsupportedConversion`], each for its own reason the error
     /// states: float-to-integer, which is quantization with a scale of 1 rather than a
-    /// cast; any conversion *into* `bool`, a predicate rather than a representation;
-    /// `bool` into a float, which the specification governs no row for (issue #313);
+    /// cast; an integer into `bool`, which this crate declines as policy — the values 0
+    /// and 1 *are* false and true, so the conversion is value-preserving where they fit,
+    /// but `bool`'s two-value domain means surveying for that charges a pass over the
+    /// data to learn what the caller already knows; `bool` into a float and a float into
+    /// `bool`, neither of which the specification governs (issue #313);
     /// `float8_e8m0`, a power-of-two scale type that represents neither zero nor a
     /// negative value; `float128`, which has no portable arithmetic here; a complex type
     /// paired with a real one; and any cast of an extension-typed tensor, whose descriptor

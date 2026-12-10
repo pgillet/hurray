@@ -408,8 +408,8 @@ Each refusal is an `UnsupportedConversion` naming both ends and the reason.
 | Refused | Why |
 |---|---|
 | float → integer | Without a scale this is quantization with a scale of 1, and the scale, the rounding and the zero point belong to `quantization.md`. |
-| anything → `bool` | A predicate rather than a representation: it maps many values to one. `bool` in the other direction is a conversion, and an exact one. |
-| `bool` → float | Absent from `element-types.md § Conversion Arithmetic` rather than decided against — see [#313](https://github.com/pgillet/hurray/issues/313). |
+| integer → `bool` | This crate's **policy**, not a disagreement between the representations: `false` is the value 0 and `true` is the value 1, so an integer tensor holding only those is logically equal to the matching `bool` tensor, and the specification governs the conversion wherever every value fits. `bool` holds two values, though, so one element outside `{0, 1}` leaves the tensor with no `bool` form at all — and surveying for that charges a full pass over the data to learn what you almost certainly already know. `bool` in the other direction carries no condition and is supported. |
+| float → `bool`, and `bool` → float | Absent from `element-types.md § Conversion Arithmetic` rather than decided against — no row covers either pair. See [#313](https://github.com/pgillet/hurray/issues/313) for the `bool` → float row that ought to exist. |
 | reinterpreting a signed integer's bits as unsigned at the same width | A different logical value: -1 and 255 are not the same number. The value-preserving conversion is the survey-gated one above. |
 | `float8_e8m0` at either end | A power-of-two scale type: it represents neither zero nor any negative value, and both its edge patterns are reserved. Deriving one from data is MXFP's quantization step. |
 | `float128` at either end | No portable 128-bit float arithmetic here. The bytes still move under a layout or placement conversion. |

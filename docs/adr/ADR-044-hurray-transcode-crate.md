@@ -866,10 +866,26 @@ overflow semantics, so wrapping would change the value and saturating would be a
 The survey establishes the data fits, and the run refuses it otherwise — the same shape
 § 9 gives a caller-supplied quantization range.
 
-Two refusals, both of which look like free conversions: **signed ↔ unsigned at the same
+Two refusals, both of which look like free conversions. **Signed ↔ unsigned at the same
 width** is a bit-identical reinterpretation with a different logical value (`-1` and `255`
-are not the same number), and **int → `bool`** is a predicate, not a representation. Both
-are out, permanently.
+are not the same number): out permanently, and out as a matter of representation.
+**int → `bool`** is also out, but for a weaker reason than this ADR first gave — see the
+amendment note below.
+
+> **Amendment (2026-12-10, [#315](https://github.com/pgillet/hurray/issues/315)):** this
+> section originally justified refusing **int → `bool`** on the ground that it "is a
+> predicate, not a representation", and called both refusals permanent on the same
+> footing. The first half does not hold. `false` is the value 0 and `true` is the value 1
+> (`data-model.md` § Logical Value and Logical Equality), so an integer tensor whose every
+> element is 0 or 1 is *logically equal* to the corresponding `bool` tensor — a legitimate
+> exact variant — and `element-types.md § Conversion Arithmetic` now governs the
+> conversion conditionally, exactly as it governs `int32` → `int8`. The many-to-one
+> objection would have condemned that one too. The refusal stands as **conversion policy**
+> rather than as a claim about representations: `bool`'s domain holds two values, so one
+> element outside `{0, 1}` leaves the tensor with no `bool` form, and survey-gating it
+> would charge a pass over the data to establish what a caller almost always already
+> knows. Published in `docs/impl/transcode-matrix.md`, which is where this crate's
+> policy belongs. Nothing in the crate's behaviour changes.
 
 **(b) The degenerate strides.** `strided.md` makes negative and zero strides valid and
 mandates support for them, which puts two conversions inside "strided → row-major" that
