@@ -16,16 +16,51 @@ operate on the model defined here.
 
 ## Tensor
 
-A **tensor** is a multi-dimensional array of elements, all of the same element
-type. A tensor is characterised by:
+A **tensor** is a mapping from a bounded index space to values. A tensor is
+characterised by:
 
 - a **rank** — the number of dimensions,
-- a **shape** — the size of each dimension,
-- an **element type** — defined in `element-types.md`.
+- a **shape** — the size of each dimension.
 
-The element type and shape fully determine the logical content of the tensor.
-How the elements are mapped to memory is defined separately by the tensor's
-**memory layout** (`memory-layout.md`).
+The rank and shape together define the tensor's **index space**: the set of valid
+indices (§ Shape). The tensor assigns exactly one value to each index in that space.
+
+A tensor is therefore independent of how its values are stored. The element type
+(§ Element Type), the memory layout (`memory-layout.md`), any quantization scheme
+(`quantization.md`) and the placement of the bytes in a buffer
+(`buffer-protocol.md`) are properties of a tensor's **representation**, defined in
+§ Representation, Variant and Alias below. One tensor has many representations.
+
+> **Note (non-normative):** An earlier revision of this section said that the element
+> type and shape "fully determine the logical content of the tensor". They do not, and
+> § Element Type says why: the element type is a *storage* type, and for a quantized
+> tensor the quantization descriptor defines the mapping to values. A composite tensor's
+> values likewise depend on its `combine_op` (`layouts/composite.md`). What determines a
+> tensor's values is its representation as a whole.
+
+### Composites and this definition
+
+A **partition** composite and an **overlay** composite are tensors in the sense defined
+above: each has an index space — the head's — and the composition determines the value at
+every index in it (`layouts/composite.md` § Composition Semantics).
+
+A **group** composite is **not** a tensor in that sense. Its members are independent
+tensors under one head identity, with no spatial and no ordering semantics, and its head's
+`shape` and `type_tag` are advisory: members MAY differ arbitrarily in rank, shape,
+element type, layout and device (`layouts/composite.md` § Group). A group therefore has no
+index space of its own and assigns no value to any index. It is a **collection of
+tensors** delivered under one identity.
+
+Every requirement in this section that is stated over a tensor — § Logical Value and
+Logical Equality, and § Representation, Variant and Alias — applies to a group composite's
+**members individually**, and not to the group. A group has no logical value, so two
+groups are neither logically equal nor variants of each other; those relations hold or fail
+between their members.
+
+> **Note (non-normative):** `docs/adr/ADR-044-hurray-transcode-crate.md` § 7 relies on
+> exactly this, and states it the same way: a group composite has "no statistics rule at
+> all, because they have no single logical tensor". The classification here is what that
+> reasoning was already assuming.
 
 ---
 
@@ -133,6 +168,199 @@ semantics.
 
 ---
 
+## Logical Value and Logical Equality
+
+The **logical value** of a tensor at an index is the value the tensor assigns to that
+index (§ Tensor). It is what a tensor descriptor *denotes*, as distinct from what the
+descriptor stores.
+
+A descriptor that describes a tensor denotes exactly one logical value at each index of
+its index space. (A group composite's head describes no tensor and denotes no value —
+§ Composites and this definition.) Where a tensor is quantized, that value is the result
+of the dequantization arithmetic its scheme specifies (`quantization.md`); where a tensor
+is a partition or overlay composite, it is the result of the composition its
+`composition_rule` and `combine_op` specify (`layouts/composite.md`
+§ Composition Semantics).
+A descriptor's logical values are never approximate, whatever conversion produced the
+descriptor — `element-types.md` § Dequantization and Wider Targets states the same
+requirement for the dequantization case: "an interchange format defines one logical value
+per descriptor".
+
+Values are drawn from a single domain shared by every element type, so that a value is
+independent of the type storing it:
+
+- An integer value and a floating-point value are the **same** value when they are the
+  same number: the integer `1` and the floating-point `1.0` are one value.
+- The two boolean values **are** the numbers `0` and `1`: `false` is `0` and `true` is
+  `1` (§ Element Type, and `element-types.md` § Boolean Type, which fixes the bit
+  values).
+- A positive zero and a negative zero are **distinct** values
+  (`layouts/strided.md` § Aliasing).
+- All NaNs are **one** value: neither the payload nor the sign of a NaN participates
+  (`element-types.md` § Non-Finite Values).
+- A complex value is the pair of its real and imaginary components
+  (`element-types.md` § Complex Types).
+
+Two tensors are **logically equal** when their index spaces are equal and they assign the
+same value to every index in that space.
+
+Logical equality is weaker than the **agreement** `layouts/strided.md` § Aliasing
+requires across an aliased index set, which is identity of *element encodings* — the same
+bit pattern. Agreement implies logical equality; the converse does not hold, because two
+NaNs with different payloads are one logical value and two distinct encodings. The two
+relations are not interchangeable, and a requirement stated over one MUST NOT be read as a
+requirement over the other.
+
+Logical equality is a property of what two descriptors denote, and of nothing else. It
+MUST NOT be inferred from, nor made conditional on, whether a conversion between the two
+representations is defined, admissible, or offered by any implementation.
+`element-types.md` § Conversion Arithmetic governs the arithmetic of a conversion an
+implementation performs and requires no implementation to offer any particular one.
+
+> **Note (non-normative):** That requirement is stated because the inference is tempting
+> and wrong. `bool` → an integer type is an exact conversion, while `integer` → `bool` is
+> conditional and an implementation MAY decline to offer it at all
+> (`element-types.md` § Conversion Arithmetic). The asymmetry is about conversion, not
+> about values: a `bool` tensor of `[true, false]` and an `int8` tensor of `[1, 0]` are
+> logically equal.
+
+---
+
+## Representation, Variant and Alias
+
+### Representation
+
+A tensor's **representation** is how its logical values are encoded and stored. It
+comprises the element type (§ Element Type), the memory layout
+(`memory-layout.md`), the packing of sub-byte elements, any quantization scheme
+(`quantization.md`), the byte order (`element-types.md` § Byte Order), and the placement
+of the bytes — the buffer's alignment and the tensor's `byte_offset` within it
+(`buffer-protocol.md`). A tensor descriptor (`metadata.md`) states one representation.
+
+### Variant
+
+A **variant** of a reference tensor is a tensor represented differently, whose logical
+value is either identical to that of the reference tensor or differs solely as prescribed
+by the specification's conversion arithmetic for the target representation
+(`element-types.md` § Conversion Arithmetic, `quantization.md`).
+
+A variant has the **same index space** as its reference tensor. A description with a
+different index space describes a different tensor (§ Tensor), however many bytes the two
+share: a reshape is therefore not a variant, and neither is a sub-region of a tensor.
+
+A variant is **exact** when it is logically equal to its reference tensor, and **lossy**
+otherwise. Both are variants.
+
+A lossy variant is **not** an imprecise description of its reference tensor. It is a
+tensor in its own right, denoting its own logical values exactly; what differs is which
+tensor it denotes.
+
+A quantized tensor is the worked case. A `float32` tensor quantized under a per-tensor
+affine scheme is a **lossy** variant of the `float32` tensor it was derived from. Its own
+logical values are the `float32` values its scheme's dequantization arithmetic specifies
+(`quantization.md`, and `element-types.md` § Dequantization and Wider Targets, which
+requires that `float32` result and forbids recomputing it at higher precision). So
+dequantizing it to `float32` yields an **exact** variant of the quantized tensor — exact
+against that specified `float32` interpretation, which *is* the quantized tensor's logical
+value, and not against any real number the original data may have held. The original
+`float32` tensor is in general recovered only approximately, and recovering it exactly is
+not what makes the dequantization exact.
+
+> **Note (non-normative):** The distinction matters because the two readings disagree
+> wherever a scheme's arithmetic is not exactly invertible in the reals, which is almost
+> everywhere. "Exact" here means "reproduces the value this descriptor denotes", never
+> "recovers the value some earlier descriptor denoted". Dequantizing to `float64` is exact
+> in the same sense, because § Dequantization and Wider Targets requires widening the
+> specified `float32` result rather than recomputing in `float64`.
+
+Three properties of the relation follow from the definition. An implementation or a later
+section MUST NOT rely on any of the three holding more strongly than stated here:
+
+- **A variant is a variant _of_ a designated reference tensor.** The relation is anchored,
+  not free: naming a variant requires naming what it is a variant of.
+- **The relation is not symmetric in general.** Exact variance is symmetric — logical
+  equality is — but a lossy variant's reference tensor is not in general a variant of it.
+- **The relation is not guaranteed to be transitive.** If `B` is a variant of `A` and `C`
+  a variant of `B`, `C` need not be a variant of `A`. Converting through an intermediate
+  representation MAY introduce a difference that no single conversion from `A` to `C`
+  prescribes — double rounding is the usual mechanism — in which case `C` is not a variant
+  of `A`. It also MAY coincide exactly with the direct conversion, in which case it is.
+  Which of the two holds depends on the three representations and on the values, so a
+  requirement stated over a variant of `A` MUST NOT be assumed to survive a chain, and a
+  chain MUST NOT be assumed to break it.
+
+  > **Note (non-normative):** `float32` → `float16` → `float8_e5m2` is the case to have in
+  > mind. Each step rounds under § Rounding, and the composition can land on a different
+  > `float8_e5m2` value than `float32` → `float8_e5m2` does directly — which is why
+  > `element-types.md` § Dequantization and Wider Targets forbids recomputing a
+  > dequantization at higher precision, and why a conforming implementation converting
+  > `A` to `C` converts once rather than through a convenient intermediate.
+
+> **Note (non-normative):** `docs/adr/ADR-044-hurray-transcode-crate.md` § 1 states the
+> membership rule of the reference implementation's conversion crate in these terms — an
+> operation belongs there when it changes a tensor's representation and not its logical
+> value — and the definition above is what that rule quantifies over for a one-to-one
+> conversion. That crate also assembles and splits tensors (shards, and the members of a
+> composite), which relates index spaces rather than preserving one, and is therefore not
+> a variant relation.
+>
+> The word carries one unrelated sense elsewhere in the specification:
+> `element-types.md` § Float8 Variants names the members of the `float8` family. That is
+> a statement about element *types*, not about tensors, and nothing in this section
+> applies to it.
+
+### Alias
+
+An **alias** is a reference to the same physical storage as another reference. Aliasing is
+a property of *storage*, never of logical values, and it occurs at every granularity the
+format addresses:
+
+| Granularity | Where | Two references that alias |
+|---|---|---|
+| element | `layouts/strided.md` § Aliasing | two indices of one tensor sharing one element offset |
+| page | `layouts/block-paged.md` | two `block_table` entries naming one physical page |
+| buffer | `buffer-protocol.md` § Ownership, Referencing and Aliasing | two tensor descriptors referencing one buffer |
+
+Aliasing and variance are independent, and the terms MUST NOT be used
+interchangeably: two aliasing descriptors share bytes, while two variants of one tensor
+in general do not. A conversion that leaves every byte in place produces a variant that
+aliases its source; a conversion that changes the element type produces a variant that
+cannot.
+
+### Examples
+
+> **Note (non-normative):** This subsection illustrates the three relations above; it
+> states no requirement. Each row assumes two descriptors over the same data unless it
+> says otherwise.
+
+| Pair | Variant? | Logically equal? | Aliases? |
+|---|---|---|---|
+| row-major and column-major descriptions of one tensor's values | yes, exact | yes | no — the bytes differ |
+| `float16` tensor and the `float32` tensor it widens to | yes, exact | yes | no |
+| `bool` tensor `[true, false]` and `int8` tensor `[1, 0]` | yes, exact, both directions | yes | no |
+| `float32` tensor and the `float16` tensor it narrows to | yes, lossy | **no** | no |
+| `float32` tensor and the per-tensor affine `int8` tensor quantized from it | yes, lossy | **no** | no |
+| quantized `int8` tensor and the `float32` tensor dequantized from it | yes, exact | yes — against the specified `float32` interpretation (§ Variant) | no |
+| a tensor and itself, requested at an alignment its buffer already satisfies | yes, exact — nothing to convert | yes | **yes** — one buffer, no bytes moved |
+| two descriptors over one buffer with different shapes or element types | no | no | **yes** |
+| a tensor and a reshaped description of the same elements | **no** — a different index space is a different tensor (§ Tensor) | no | possibly |
+| `float32` tensor and an `int8` tensor rounded from it with no scale | **no** — no arithmetic the specification governs (`element-types.md` § Conversion Arithmetic) | no | no |
+
+The last two rows are the boundary: a variant has the **same index space** as its
+reference tensor, and a variant's values are produced by arithmetic the specification
+prescribes. A description that changes the index space is a description of a different
+tensor, however many bytes it shares; a value produced by arithmetic the specification does
+not govern is not a variant at all.
+
+Successive conversions illustrate the transitivity caveat in § Variant. `float32` →
+`float16` → `float8_e5m2` produces a tensor that is a variant of the `float16` one for
+certain, and a variant of the `float32` one only where the two roundings happen to agree
+with rounding once. Nothing is wrong with the chain — each step is a conversion the
+specification governs — but the relation to the original tensor is not something a chain
+establishes.
+
+---
+
 ## Scalar Tensors
 
 A scalar tensor has `rank = 0`. Its shape is empty. It contains exactly one
@@ -178,6 +406,11 @@ error. A zero-length data buffer MAY be represented with a null pointer; the
   elements when `HAS_QUANTIZATION` is set.
 - **`interchange.md`** defines how dynamic dimensions are resolved during
   runtime tensor exchange.
+- **`buffer-protocol.md`** defines the buffers a representation's bytes live in,
+  and distinguishes ownership, referencing and aliasing
+  (§ Ownership, Referencing and Aliasing).
+- **`layouts/composite.md`** defines the composition that determines a composite
+  tensor's logical values.
 
 ---
 

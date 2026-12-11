@@ -48,13 +48,14 @@ workspace share one version and are released together.
   or was refused, so the carried facts stay true.
 
   Refused, each naming its reason: `float` → integer (quantization with a scale of 1,
-  whose scale, rounding and zero point belong to `quantization.md`); any conversion *into*
-  `bool`, a predicate rather than a representation; reinterpreting a signed integer's bits
-  as unsigned at the same width (`-1` and `255` are not the same number); and an integer
-  paired with a complex type. `bool` → float is refused for a different reason — every
-  floating-point **data** type the format defines holds 0 and 1 exactly, so the conversion
-  would be exact, and `element-types.md § Conversion Arithmetic` governs no such row:
-  [#313](https://github.com/pgillet/hurray/issues/313) proposes one.
+  whose scale, rounding and zero point belong to `quantization.md`); an integer → `bool`,
+  which this crate declines as policy rather than as a disagreement between the
+  representations; reinterpreting a signed integer's bits as unsigned at the same width
+  (`-1` and `255` are not the same number); and an integer paired with a complex type.
+  `bool` → float and float → `bool` are refused for a different reason again — neither is
+  governed by `element-types.md § Conversion Arithmetic` at all, and
+  [#313](https://github.com/pgillet/hurray/issues/313) proposes the row the first of them
+  ought to have.
 
   [Casting a Tensor's Element Type](docs/cookbook/casting-element-types.md) and
   `cargo run --example element_casts -p hurray-transcode` both cover the integer half.
@@ -343,6 +344,67 @@ workspace share one version and are released together.
   format's own addressing arithmetic is exactly what ADR-044 § 2 forbids.
 
 ### Changed
+
+- **Spec: `tensor`, `representation`, `variant` and `alias` are defined terms**
+  ([#315](https://github.com/pgillet/hurray/issues/315)). `data-model.md` gains
+  § Logical Value and Logical Equality and § Representation, Variant and Alias, giving a
+  normative anchor to the relation every conversion rests on. A **tensor** is the mapping
+  from an index space to values; a **representation** is how those values are encoded and
+  stored; a **variant** of a reference tensor is a tensor represented differently whose
+  logical value is either identical to the reference's or differs solely as the
+  specification's conversion arithmetic for the target representation prescribes; an
+  **alias** is a reference to the same physical storage. Logical equality is defined over
+  a single value domain shared by all element types and MUST NOT be inferred from whether
+  any conversion is defined or offered — which is the mistake the section exists to
+  prevent.
+
+  `variant` is deliberately **not** an equivalence relation: an *exact* variant is
+  logically equal to its reference tensor and a *lossy* one is not, and both are variants.
+  A lossy variant is a tensor in its own right with its own exact logical values, not an
+  imprecise description of its reference — the reading `element-types.md` § Dequantization
+  and Wider Targets already requires ("an interchange format defines one logical value per
+  descriptor"). The relation is anchored to a designated reference, is not symmetric for
+  lossy variants, and is not transitive.
+
+  A **group** composite is explicitly **not** a tensor under this definition: its members
+  are independent tensors under one head identity with no spatial and no ordering
+  semantics, and its head's `shape` and `type_tag` are advisory, so it has no index space
+  of its own and denotes no value. It is a collection of tensors, and the relations above
+  apply to its members individually. Partition and overlay composites *are* tensors — the
+  composition determines the value at every index of the head's space. ADR-044 § 7 already
+  relied on this ("they have no single logical tensor"); the specification now says it.
+
+  Two corrections fall out. `data-model.md § Tensor` claimed that "the element type and
+  shape fully determine the logical content of the tensor", which is false for a quantized
+  tensor — § Element Type says the element type is a *storage* type and the quantization
+  descriptor defines the mapping to values — and for a composite, whose values depend on
+  its `combine_op`. And `buffer-protocol.md` now distinguishes **ownership**, **referencing**
+  and **aliasing** in a new § Ownership, Referencing and Aliasing: exclusive ownership does
+  not imply exclusive access, several descriptors MAY reference one buffer, and § Reference
+  Counting already assumed as much. A consumer accordingly holds a **retained reference**
+  rather than owning the buffer — § In-Process said the consumer "then owns the buffer",
+  which cannot be read together with exactly-one-owner and multiple simultaneous
+  consumers. The obligations are unchanged; only the word is. No wire change either —
+  aliasing is an in-process relation between two handles, not a back-reference.
+
+- **Spec: `integer` → `bool` is governed conditionally, and its refusal is policy**
+  ([#315](https://github.com/pgillet/hurray/issues/315)). The conversion was listed among
+  the operations § Conversion Arithmetic does not govern, on the ground that it "maps many
+  values to one". That reasoning does not hold: `false` is the value 0 and `true` is the
+  value 1, so the conversion is value-preserving wherever every value is 0 or 1 — and the
+  same objection would equally condemn `int32` → `int8`, which *is* governed under exactly
+  that condition. It now has a table row of its own ("exact where every value is 0 or 1;
+  refused otherwise"), § Overflow covers a `bool` target explicitly, and the list it left
+  is down to two members.
+
+  `hurray-transcode` still refuses it, now as **conversion policy** rather than as a claim
+  about representations, published in `docs/impl/transcode-matrix.md`: `bool`'s domain holds
+  two values, so one element outside `{0, 1}` leaves the tensor with no `bool` form, and
+  survey-gating it would charge a pass over the data to establish what a caller almost
+  always already knows. The refusal messages say which kind of reason applies — an integer
+  source is policy, a float source is unspecified arithmetic, and neither claims the
+  conversion maps many values to one. No behaviour changes; ADR-044 § 14a carries an
+  amendment note.
 
 - **`hurray-transcode`: a survey answers several questions, not one.** `SurveyPlan::question()`
   becomes `SurveyPlan::questions()`, returning a slice. A conversion can need more than one

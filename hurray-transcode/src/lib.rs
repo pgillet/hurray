@@ -120,12 +120,18 @@
 //!
 //! Float-to-integer never will be here: a float rounded into an integer without a scale
 //! is quantization with a scale of 1, and the scale, the rounding and the zero point all
-//! belong to `quantization.md`. Nor is a conversion *into* `bool`, which is a predicate
-//! rather than a representation. `bool` into a float is the one absent rather than
-//! decided case — it would be exact, and the specification governs no such row
-//! ([#313](https://github.com/pgillet/hurray/issues/313)). `float8_e8m0` is refused as a
-//! data type — it is a power-of-two scale with no zero and no negative value — and
-//! `float128` for want of portable arithmetic.
+//! belong to `quantization.md`. An integer **into** `bool` is refused for a different
+//! kind of reason — this crate's policy rather than the representations disagreeing.
+//! `false` is the value 0 and `true` is the value 1, so an integer tensor holding only
+//! those *is* logically equal to the corresponding `bool` tensor and the specification
+//! governs the conversion conditionally; but `bool`'s domain holds two values, so one
+//! element outside `{0, 1}` leaves the tensor with no `bool` form at all, and surveying
+//! for that would charge a pass over the data to learn what the caller already knows.
+//! Two cases are absent from the specification rather than decided against, and are
+//! refused as such: `bool` into a float
+//! ([#313](https://github.com/pgillet/hurray/issues/313)), and a float into `bool`.
+//! `float8_e8m0` is refused as a data type — it is a power-of-two scale with no zero and
+//! no negative value — and `float128` for want of portable arithmetic.
 //!
 //! Everything else — the sparse families, quantization, sharding, composites, byte order
 //! and device staging — is in the crate's scope and not implemented yet. Each is refused
