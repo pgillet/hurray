@@ -325,10 +325,21 @@ distinguishes the three notions.
 
 #### In-Process
 
-In in-process exchange, the producer creates the buffer and holds ownership
-until the consumer signals that it has retained a reference (via the release
-callback mechanism described below). The consumer then owns the buffer for the
-duration of its use and MUST release it exactly once when done.
+In in-process exchange, the producer creates the buffer and owns it. A consumer
+signals that it has retained a **reference** via the release callback mechanism
+described below, holds that reference for the duration of its use, and MUST
+release it exactly once when done. A retained reference is a right of access, not
+ownership: the producer remains responsible for the memory and MUST NOT reclaim
+or mutate it while any reference is live (§ Zero-Copy Invariants), and it is the
+release of the **last** reference that ends the producer's obligation
+(§ Reference Counting).
+
+> **Note (non-normative):** An earlier revision said the consumer "then owns the
+> buffer for the duration of its use". That cannot be read together with the two
+> rules around it: § Ownership Model allows exactly one owner at any instant, and
+> § Reference Counting allows several simultaneous consumers. What each consumer
+> holds is a reference. The obligations are unchanged — release exactly once, no
+> access after releasing — only the word is.
 
 #### IPC
 

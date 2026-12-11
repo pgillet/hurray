@@ -366,6 +366,14 @@ workspace share one version and are released together.
   descriptor"). The relation is anchored to a designated reference, is not symmetric for
   lossy variants, and is not transitive.
 
+  A **group** composite is explicitly **not** a tensor under this definition: its members
+  are independent tensors under one head identity with no spatial and no ordering
+  semantics, and its head's `shape` and `type_tag` are advisory, so it has no index space
+  of its own and denotes no value. It is a collection of tensors, and the relations above
+  apply to its members individually. Partition and overlay composites *are* tensors — the
+  composition determines the value at every index of the head's space. ADR-044 § 7 already
+  relied on this ("they have no single logical tensor"); the specification now says it.
+
   Two corrections fall out. `data-model.md § Tensor` claimed that "the element type and
   shape fully determine the logical content of the tensor", which is false for a quantized
   tensor — § Element Type says the element type is a *storage* type and the quantization
@@ -373,8 +381,11 @@ workspace share one version and are released together.
   its `combine_op`. And `buffer-protocol.md` now distinguishes **ownership**, **referencing**
   and **aliasing** in a new § Ownership, Referencing and Aliasing: exclusive ownership does
   not imply exclusive access, several descriptors MAY reference one buffer, and § Reference
-  Counting already assumed as much. No wire change — aliasing is an in-process relation
-  between two handles, not a back-reference.
+  Counting already assumed as much. A consumer accordingly holds a **retained reference**
+  rather than owning the buffer — § In-Process said the consumer "then owns the buffer",
+  which cannot be read together with exactly-one-owner and multiple simultaneous
+  consumers. The obligations are unchanged; only the word is. No wire change either —
+  aliasing is an in-process relation between two handles, not a back-reference.
 
 - **Spec: `integer` → `bool` is governed conditionally, and its refusal is policy**
   ([#315](https://github.com/pgillet/hurray/issues/315)). The conversion was listed among
