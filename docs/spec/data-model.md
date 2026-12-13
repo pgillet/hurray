@@ -351,14 +351,22 @@ format addresses:
 | page | `layouts/block-paged.md` | two `block_table` entries naming one physical page |
 | buffer | `buffer-protocol.md` § Ownership, Referencing and Aliasing | two tensor descriptors referencing one buffer |
 
-Aliasing, variance and logical equality are **three independent questions**, and the
-terms MUST NOT be used interchangeably. Of any two descriptors one may ask:
+Aliasing, variance and logical equality are **three distinct relations**, and the terms
+MUST NOT be used interchangeably. Of any two descriptors one may ask:
 
 1. Do they denote the same tensor? (§ Logical Value and Logical Equality)
 2. Is one a variant of the other? (§ Variant)
 3. Do they reference the same physical storage? (this subsection)
 
-No answer determines another. Two descriptors MAY alias one buffer and denote different
+**Aliasing is independent of the other two**, in both directions: it neither establishes
+nor is established by logical equality or variance. **Logical equality and variance are
+not independent of each other**, and the definition is what ties them: for two descriptors
+with the same index space and different representations, logical equality and an *exact*
+variant relation are the same thing, and a *lossy* variant is by definition not logically
+equal to its reference. So question 1 answers the exact/lossy half of question 2, and
+question 3 answers neither.
+
+Two descriptors MAY alias one buffer and denote different
 tensors — a different shape, or an element type under which the same bytes mean something
 else. Two descriptors MAY alias one buffer and denote the same tensor, including under
 **different element types**: an `int8` descriptor and a `uint8` descriptor over bytes that
@@ -385,6 +393,11 @@ establishes nor precludes logical equality.
 > states no requirement. Every row names its **values**, because that is what two of the
 > three answers depend on — none of these rows generalises to a conversion, an element type
 > pair, or a layout pair on its own.
+>
+> The **Variant?** column reads left to right: it answers whether the *second* descriptor
+> is a variant of the *first*, the first being the reference tensor. The direction is
+> immaterial for an exact variant, logical equality being symmetric, and material for a
+> lossy one (§ Variant).
 
 | Two descriptors | Same tensor? | Variant? | Alias? |
 |---|---|---|---|
