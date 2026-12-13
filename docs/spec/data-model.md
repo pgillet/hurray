@@ -251,13 +251,43 @@ share: a reshape is therefore not a variant, and neither is a sub-region of a te
 A variant is **exact** when it is logically equal to its reference tensor, and **lossy**
 otherwise. Both are variants.
 
+Exactness is a property of the **pair of tensors**, not of any conversion that may relate
+them. A conversion that is capable of losing precision yields an exact variant whenever no
+value actually changes: a `float32` tensor holding `[1.0, 2.0]` converted to `float16` is
+an **exact** variant, because `float16` represents both values, even though the same
+conversion applied to other data would not be. So "lossy conversion" and "lossy variant"
+are different statements, and only the second is defined here.
+
+The two halves of the definition are also reached differently, and this matters when no
+conversion is in view:
+
+- The **first** disjunct — logical equality — stands on its own. Two descriptors that
+  denote the same tensor are exact variants of each other whatever arithmetic does or does
+  not relate their representations, and whether or not any implementation offers a
+  conversion between them. This follows from § Logical Value and Logical Equality, which
+  forbids making logical equality conditional on convertibility.
+- The **second** disjunct — a difference the target representation's prescribed arithmetic
+  accounts for — is the only one that requires governed arithmetic. Where the
+  specification governs no conversion between two representations, two descriptors over
+  them can still be exact variants, but they cannot be **lossy** variants: there is no
+  prescribed difference for the difference to be.
+
+> **Note (non-normative):** An implementation that must decide exactness from descriptors
+> alone, before reading any data, necessarily answers a *conservative* version of the
+> question — "does every value of the source representation survive into the target?" —
+> which is a property of the two representations. That is a sound way to establish
+> exactness and not a way to refute it: a representation pair that fails it still yields an
+> exact variant on data that happens not to round.
+
 A lossy variant is **not** an imprecise description of its reference tensor. It is a
 tensor in its own right, denoting its own logical values exactly; what differs is which
 tensor it denotes.
 
 A quantized tensor is the worked case. A `float32` tensor quantized under a per-tensor
-affine scheme is a **lossy** variant of the `float32` tensor it was derived from. Its own
-logical values are the `float32` values its scheme's dequantization arithmetic specifies
+affine scheme is a variant of the `float32` tensor it was derived from — **lossy** for data
+whose values do not all land on the scheme's representable grid, and exact for data whose
+values do. Its own logical values are the `float32` values its scheme's dequantization
+arithmetic specifies
 (`quantization.md`, and `element-types.md` § Dequantization and Wider Targets, which
 requires that `float32` result and forbids recomputing it at higher precision). So
 dequantizing it to `float32` yields an **exact** variant of the quantized tensor — exact
@@ -321,41 +351,72 @@ format addresses:
 | page | `layouts/block-paged.md` | two `block_table` entries naming one physical page |
 | buffer | `buffer-protocol.md` § Ownership, Referencing and Aliasing | two tensor descriptors referencing one buffer |
 
-Aliasing and variance are independent, and the terms MUST NOT be used
-interchangeably: two aliasing descriptors share bytes, while two variants of one tensor
-in general do not. A conversion that leaves every byte in place produces a variant that
-aliases its source; a conversion that changes the element type produces a variant that
-cannot.
+Aliasing, variance and logical equality are **three independent questions**, and the
+terms MUST NOT be used interchangeably. Of any two descriptors one may ask:
+
+1. Do they denote the same tensor? (§ Logical Value and Logical Equality)
+2. Is one a variant of the other? (§ Variant)
+3. Do they reference the same physical storage? (this subsection)
+
+No answer determines another. Two descriptors MAY alias one buffer and denote different
+tensors — a different shape, or an element type under which the same bytes mean something
+else. Two descriptors MAY alias one buffer and denote the same tensor, including under
+**different element types**: an `int8` descriptor and a `uint8` descriptor over bytes that
+are all at most `0x7F` denote the same values, so they are exact variants of each other
+*and* aliases. And two descriptors MAY be variants without aliasing, which is the ordinary
+case whenever bytes had to be rewritten.
+
+Aliasing depends on storage identity alone. In particular, an element type that differs
+between two descriptors neither establishes nor precludes aliasing, and neither
+establishes nor precludes logical equality.
+
+> **Note (non-normative):** The `int8` / `uint8` case is worth following through, because
+> it is the one where all three questions come apart. `element-types.md`
+> § Conversion Arithmetic refuses *reinterpreting* a signed integer's bits as unsigned,
+> on the ground that `-1` and `255` are not the same number — a statement about the
+> conversion in general, which is value-changing for some data. For bytes that are all at
+> most `0x7F` it changes nothing, and the two descriptors denote one tensor. A refused
+> conversion and a pair of logically equal descriptors are not in conflict: the first is
+> about what an implementation may compute, the second about what two descriptors mean.
 
 ### Examples
 
-> **Note (non-normative):** This subsection illustrates the three relations above; it
-> states no requirement. Each row assumes two descriptors over the same data unless it
-> says otherwise.
+> **Note (non-normative):** This subsection illustrates the three questions above; it
+> states no requirement. Every row names its **values**, because that is what two of the
+> three answers depend on — none of these rows generalises to a conversion, an element type
+> pair, or a layout pair on its own.
 
-| Pair | Variant? | Logically equal? | Aliases? |
+| Two descriptors | Same tensor? | Variant? | Alias? |
 |---|---|---|---|
-| row-major and column-major descriptions of one tensor's values | yes, exact | yes | no — the bytes differ |
-| `float16` tensor and the `float32` tensor it widens to | yes, exact | yes | no |
-| `bool` tensor `[true, false]` and `int8` tensor `[1, 0]` | yes, exact, both directions | yes | no |
-| `float32` tensor and the `float16` tensor it narrows to | yes, lossy | **no** | no |
-| `float32` tensor and the per-tensor affine `int8` tensor quantized from it | yes, lossy | **no** | no |
-| quantized `int8` tensor and the `float32` tensor dequantized from it | yes, exact | yes — against the specified `float32` interpretation (§ Variant) | no |
-| a tensor and itself, requested at an alignment its buffer already satisfies | yes, exact — nothing to convert | yes | **yes** — one buffer, no bytes moved |
-| two descriptors over one buffer with different shapes or element types | no | no | **yes** |
-| a tensor and a reshaped description of the same elements | **no** — a different index space is a different tensor (§ Tensor) | no | possibly |
-| `float32` tensor and an `int8` tensor rounded from it with no scale | **no** — no arithmetic the specification governs (`element-types.md` § Conversion Arithmetic) | no | no |
+| row-major and column-major over `[[1, 2], [3, 4]]` | yes | yes, exact | no — the two orders need different bytes |
+| row-major and column-major over a rank-1 tensor, or any shape with at most one axis of extent above 1 | yes | yes, exact | **yes, possible** — the two layouts address identically, so one buffer serves both |
+| `float16` `[1.0, 2.0]` and `float32` `[1.0, 2.0]` | yes | yes, exact | no |
+| `float32` `[1.0, 2.0]` and `float16` `[1.0, 2.0]` | yes | yes, **exact** — `float16` holds both values, so nothing rounds | no |
+| `float32` `[1.0, 65520.0]` and `float16` `[1.0, inf]` | no | yes, **lossy** — § Overflow prescribes the infinity | no |
+| `int8` `[1, 2, 3]` and `uint8` `[1, 2, 3]` over one buffer | yes | yes, exact | **yes** |
+| `int8` `[-1]` and `uint8` `[255]` over one buffer | no | no — no governed arithmetic produces one from the other, and they are not logically equal | **yes** |
+| `float32` `[1.0, 2.0]` and `int8` `[1, 2]` | yes | yes, **exact** — logical equality needs no governed conversion | no |
+| `float32` `[1.5]` and `int8` `[2]` | no | **no** — not logically equal, and no governed arithmetic prescribes the difference | no |
+| a `float32` tensor and the per-tensor affine `int8` tensor quantized from it, where at least one value does not land on the grid | no | yes, lossy | no |
+| a quantized `int8` tensor and the `float32` tensor dequantized from it | yes — against the specified `float32` interpretation (§ Variant) | yes, exact | no |
+| `[[1, 2], [3, 4]]` and a `[4]`-shaped description of the same four elements | no — a different index space is a different tensor (§ Tensor) | **no** | possibly, and irrelevant to the first two answers |
+| two descriptors over one buffer with different shapes | no | no | **yes** |
 
-The last two rows are the boundary: a variant has the **same index space** as its
-reference tensor, and a variant's values are produced by arithmetic the specification
-prescribes. A description that changes the index space is a description of a different
-tensor, however many bytes it shares; a value produced by arithmetic the specification does
-not govern is not a variant at all.
+Four readings the table is meant to prevent:
+
+- **"Narrowing is lossy."** Rows 4 and 5 differ only in their values. Whether a variant is
+  exact is decided by the tensors, not by the representations.
+- **"A different element type cannot alias."** Rows 6 and 7 share a buffer across a
+  signedness change; what differs between them is only whether the values agree.
+- **"Ungoverned arithmetic excludes a variant."** Rows 8 and 9 differ only in their values.
+  The absence of a governed conversion prevents a *lossy* variant, never an exact one.
+- **"A shared buffer means a shared tensor."** Rows 7, 12 and 13 alias and denote different
+  tensors.
 
 Successive conversions illustrate the transitivity caveat in § Variant. `float32` →
 `float16` → `float8_e5m2` produces a tensor that is a variant of the `float16` one for
-certain, and a variant of the `float32` one only where the two roundings happen to agree
-with rounding once. Nothing is wrong with the chain — each step is a conversion the
+certain, and a variant of the `float32` one only where the two roundings agree with
+rounding once. Nothing is wrong with the chain — each step is a conversion the
 specification governs — but the relation to the original tensor is not something a chain
 establishes.
 

@@ -399,8 +399,12 @@ arithmetic makes them value-preserving:
   target as if it were a cast: `2.5` to `int8`, `127.4` to `int8` and `-0.4` to `uint8`
   have no answer this section gives.
 - **Reinterpreting a signed integer's bits as unsigned** at the same width. `-1` and `255`
-  are not the same number, so this changes the logical value; a *value-preserving*
-  signed-to-unsigned conversion is the integer → integer row above.
+  are not the same number, so this changes the logical value for any source value whose
+  top bit is set; a *value-preserving* signed-to-unsigned conversion is the integer →
+  integer row above. (Where no such value is present the two descriptions denote one
+  tensor, which makes them exact variants of each other and, over one buffer, aliases —
+  `data-model.md` § Alias. That is a fact about two descriptors, not a conversion this
+  section governs.)
 
 > **Note (non-normative):** `integer` → `bool` was listed here in an earlier revision, on
 > the ground that it "maps many values to one". That reasoning does not hold: `false` is
