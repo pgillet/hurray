@@ -360,6 +360,11 @@ workspace share one version and are released together.
 
   `variant` is deliberately **not** an equivalence relation: an *exact* variant is
   logically equal to its reference tensor and a *lossy* one is not, and both are variants.
+  Exactness is a property of the **pair of tensors**, not of a conversion — a `float32`
+  tensor of `[1.0, 2.0]` has an *exact* `float16` variant, though the same conversion is
+  lossy on other data — and the logical-equality half of the definition needs no governed
+  arithmetic at all, so two descriptors the specification cannot convert between can still
+  be exact variants.
   A lossy variant is a tensor in its own right with its own exact logical values, not an
   imprecise description of its reference — the reading `element-types.md` § Dequantization
   and Wider Targets already requires ("an interchange format defines one logical value per
