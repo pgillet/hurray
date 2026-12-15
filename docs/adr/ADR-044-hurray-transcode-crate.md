@@ -917,7 +917,20 @@ also states the requantization boundary better than fidelity does: **requantizat
 rewrites the data buffer; a promotion does not.** NF4 and MXFP have no exact affine
 equivalent — a non-uniform grid and a power-of-two shared exponent are not an affine scale
 — so they are not in this set in either direction. Scale-type conversion is not available
-either: `scale_type_tag` MUST be `float32` in this version of every affine scheme.
+either, for a reason the amendment below corrects.
+
+> **Amendment (2026-12-15, pass 4a).** This section said `scale_type_tag` "MUST be
+> `float32` in this version of every affine scheme". That is true of per-tensor and
+> per-channel affine and **false of per-block affine**, which permits `float16`,
+> `bfloat16` and `float32` and requires a narrower scale to be widened losslessly before
+> the multiplication (`per-block-affine.md` § Binary Encoding, § Dequantization Formula);
+> `hurray-core` has enforced that set since the quantization-descriptor layer. The
+> **decision is unchanged** — scale-type conversion stays out — but the reason is now the
+> membership rule rather than an absent choice: rewriting a per-block scale array from
+> `float32` to `float16` re-rounds every scale, which changes the parameters rather than
+> the representation, and makes the loss a property of the path. Reading all three is a
+> dequantization's business and is supported. Found while implementing dequantization,
+> which has to read whichever of the three a descriptor declares.
 
 This family is not academic. It is what a consumer that implements only per-block affine
 needs in order to accept a per-tensor tensor at all, and it costs a metadata buffer rather
