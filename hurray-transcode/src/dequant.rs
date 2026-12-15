@@ -159,7 +159,10 @@ struct Array {
     /// Bytes from the buffer's start to the array's first entry. Zero, except for the
     /// scale and zero-point arrays sharing one buffer entry, where
     /// `quantization.md § Buffer Table Placement Rules` rule 3 makes the buffer the
-    /// concatenation `[scales | zero_points]`.
+    /// concatenation `[scales | zero_points]` — whose wording says both arrays start at
+    /// offset 0, which a concatenation cannot
+    /// ([#320](https://github.com/pgillet/hurray/issues/320)); the concatenation is what
+    /// the same rule requires a reader to interpret, so that is what this follows.
     base: usize,
     entry: Entry,
 }

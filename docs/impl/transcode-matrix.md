@@ -24,9 +24,11 @@ tiled, Morton and Hilbert — for every element type, packed sub-byte types incl
 re-places a buffer at a different alignment or `byte_offset`; and it converts the
 **element type** within the floating-point family, `complex64` ↔ `complex128` included,
 within the integer family, and out of `bool` or an integer type into either, under the
-arithmetic `element-types.md § Conversion Arithmetic` pins. Four dense variants
-are `deferred` on a specification question rather than on implementation work, each with
-its issue below. Every other implementable row reads `deferred`. The rows that read
+arithmetic `element-types.md § Conversion Arithmetic` pins. It **dequantizes** a tensor of
+any of the five schemes into a float type, which composes with all of the above in one
+pass. Four dense variants and one quantization-scheme shape are `deferred` on a
+specification question rather than on implementation work, each with its issue below.
+Every other implementable row reads `deferred`. The rows that read
 `refused` are decided and permanent, and the reason is recorded with each.
 
 Unlike [Implementation Status](implementation-status.md), this page is **hand-maintained**.
@@ -120,20 +122,33 @@ chunk's output offset is the exclusive prefix sum of the per-chunk counts (§ 6)
 | Conversion | Status | Since | Governed by |
 |---|---|---|---|
 | quantize: float → per-tensor / per-channel / per-block affine, NF4, MXFP | `deferred` | — | § 8, § 9, § 15 |
-| dequantize: any scheme → `float32` or `float64` | `deferred` | — | § 7, § 15 |
-| dequantize → narrower float | `deferred` | — | § 7 (dequantize, then a narrowing cast — lossy by composition) |
+| dequantize: any scheme → `float32` or `float64` | `supported` | 0.3.0 | § 7, § 15, each scheme's § Dequantization Formula. Exact: `float32` is what every formula produces and `float64` widens that result rather than recomputing the multiplication — which would be more accurate and a different answer (§ 15). Asked for with a float `Target::element_type`, a quantized tensor's `type_tag` being its *storage* type; composes with a layout, a cast and a placement in one pass. MXFP is pinned to `float32` where `mxfp.md` permits "`float32` (or higher)" ([#276](https://github.com/pgillet/hurray/issues/276)), and an affine difference is computed exactly where the specified `int32` can overflow for `int32`/`uint32` storage ([#319](https://github.com/pgillet/hurray/issues/319)). |
+| dequantize → narrower float (`bfloat16`, `float16`, either `float8`, the sub-byte floats) | `supported` | 0.3.0 | § 7 (dequantize, then a narrowing cast — lossy by composition, so the statistics section is dropped). Survey-gated into a target lacking a value the scheme can produce: an affine multiply can overflow to an infinity and MXFP's storage can hold a NaN, while NF4's grid — bounded by `[-1, 1]` times a finite scale — produces neither, so NF4 reaches `float4_e2m1` with no survey at all. |
+| dequantize a per-block affine or NF4 tensor with a **partial trailing block** | `deferred` | — | `per-block-affine.md § Padding` places a full block's storage at every outer position, and the layout descriptor — which addresses every element — carries no stride that reaches it; `memory-layout.md § Buffer Size` leaves no room for one either. The two readings disagree about where the next outer position starts, and the crate picks neither ([#318](https://github.com/pgillet/hurray/issues/318)). A quantized axis that divides into whole blocks is unambiguous and is supported above. MXFP forbids partial blocks outright, so it is unaffected. |
+| dequantize with the scale and zero-point arrays in **one shared buffer entry** | `supported` | 0.3.0 | `quantization.md § Buffer Table Placement Rules` rule 3, read as the concatenation `[scales \| zero_points]` that same rule requires a reader to interpret — its "both arrays start at byte offset 0" is unsatisfiable as written ([#320](https://github.com/pgillet/hurray/issues/320)). A shared entry's size is checked as a lower bound, a separate one's exactly. |
+| per-block affine scale in `float16` or `bfloat16` | `supported` | 0.3.0 | `per-block-affine.md § Dequantization Formula` — widened losslessly to `float32` before the multiplication. The other affine schemes lock `scale_type_tag` to `float32` in this version. |
+| move a quantized tensor unchanged (a layout, alignment or `byte_offset` change with the scheme carried) | `deferred` | — | § 14c's companion half: the storage buffer is remapped and the metadata buffers are aliased, where a promotion rewrites the metadata and leaves the storage alone. Refused by name today — a quantized source with no target element type — so that it cannot be mistaken for a dequantization. |
 | per-tensor affine → per-channel affine (scale and zero point replicated) | `deferred` | — | § 14c |
 | per-channel affine → per-block affine (each channel's scale replicated over its blocks) | `deferred` | — | § 14c |
 | symmetric → asymmetric (all-zero zero-point buffer) | `deferred` | — | § 14c |
 | per-channel → per-tensor, per-block → per-channel, asymmetric → symmetric | `deferred`, survey-gated | — | § 14c — admissible only if every replicated scale is in fact equal and every zero point in fact zero. |
 | requantization (any lossy scheme → scheme) | `refused` | — | The loss would be a property of the path, not of the target, and it compounds. A promotion leaves the storage buffer byte-identical; a requantization rewrites it — that is the test (§ 1, § 14c). |
 | NF4 or MXFP ↔ affine, in either direction | `refused` | — | A non-uniform grid and a power-of-two shared exponent have no exact affine equivalent (§ 14c). |
-| `scale_type_tag` conversion | `refused` | — | The specification requires `float32` for every affine scheme in this version (§ 14c, `quantization.md`). |
+| `scale_type_tag` conversion | `refused` | — | Per-tensor and per-channel affine lock `scale_type_tag` to `float32` in this version of the specification, so there is nothing to convert between; per-block affine permits `float16`, `bfloat16` and `float32`, and rewriting its scale array between them would change the parameters rather than the representation — a requantization by another name (§ 14c, `quantization.md`). Reading all three is supported above. |
 | quantization of an extension-typed tensor | `refused` | — | § 14g. |
 
 Quantization parameters are always derived from the data through a survey, never from the
 descriptor's advisory statistics (§ 8). A caller that supplies its own range gets saturation
 rather than an error, and the run reports how many elements saturated (§ 9).
+
+A dequantization reads its scheme's parameter buffers alongside the data, and a parameter
+value that contradicts its scheme — a scale that is zero or not finite, a zero point outside
+the storage type's range, a reserved `float8_e8m0` pattern — is **invalid data** raised
+before any destination byte is written, not a refusal: nothing is wrong with the request.
+`quantization/per-channel-affine.md § Validity Constraints` licenses exactly that placement,
+permitting a reader to defer the per-element parameter check "to the first dequantization
+attempt". NF4 is the one scheme for which a zero scale is valid, being a block's absolute
+maximum.
 
 ## Sharding and composition
 
