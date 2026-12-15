@@ -423,6 +423,9 @@ Each refusal is an `UnsupportedConversion` naming both ends and the reason.
 - [Buffer Alignment and Placement](buffer-placement.md) — alignment and `byte_offset`.
 - [Packed Sub-Byte Tensors](packed-sub-byte-tensors.md) — how a 4-bit or 6-bit destination
   is packed, and why its tail bits are cleared.
+- [Dequantizing a Tensor](dequantizing-tensors.md) — where a float target means something
+  else: on a quantized source it asks for the scheme's values, and a narrower float target
+  composes this cast after them.
 - `cargo run --example element_casts -p hurray-transcode` — every snippet on this page,
   runnable.
 - [Transcode Conversion Matrix](../impl/transcode-matrix.md) — which conversions this

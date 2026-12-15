@@ -252,6 +252,8 @@ assert t.statistics.value_mean is None
 
 ## See also
 
+- [Dequantizing a Tensor](dequantizing-tensors.md) — reading a descriptor built here back
+  as the float values it stands for
 - [Quantized Inference](quantized-inference.md) — choosing a scheme
 - [Multi-Buffer Tensors](multi-buffer-tensors.md) — how the scale buffer travels
 - [hurray-inspect CLI](hurray-inspect-cli.md) — reading a descriptor byte by byte
