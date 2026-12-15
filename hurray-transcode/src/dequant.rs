@@ -684,25 +684,26 @@ impl Params {
                 running = running.saturating_mul(dims[k]);
             }
         }
-        // One more than the largest slot any index maps to, derived from the same
-        // `strides` and `block_size` that map it — so an array's declared length cannot
-        // disagree with the addressing that reads it. `num_blocks_per_axis * product(
-        // shape[j] for j != axis)` falls out of it for a block scheme, and `shape[axis]`
-        // for a per-channel one, which is the number each scheme's § Referenced Buffers
-        // states.
-        let count = if dims.contains(&0) {
-            // An empty tensor has no index, so it has no slot: ADR-007's empty
-            // quantization axis requires a zero-byte parameter buffer, which this is what
-            // checks.
-            0
-        } else {
-            1 + dims
-                .iter()
-                .zip(strides.iter())
-                .fold(0u64, |acc, (&d, &stride)| {
-                    acc.saturating_add((d - 1).saturating_mul(stride))
-                })
-                + (dims[axis] - 1) / block_size
+        // Each scheme's § Referenced Buffers states this number, and it is **not** derived
+        // from the index space: a per-channel array holds one entry per index along its
+        // axis whatever the other axes are, so a tensor with an empty *other* axis has no
+        // elements and still declares its scales. A block array multiplies by those other
+        // axes, which is what makes ADR-007's empty-axis waiver — zero blocks, zero-byte
+        // buffers — fall out rather than need a case.
+        //
+        // That every index maps inside this count is the invariant the reads rely on, and
+        // it is asserted as a test over the same `strides` rather than used as the
+        // definition here: deriving the length from the largest slot got the per-channel
+        // empty-axis case wrong in exactly the direction that refuses a conforming
+        // descriptor.
+        let count = match grouping {
+            Grouping::Channel => dims[axis],
+            Grouping::Blocks(size) => dims[axis].div_ceil(size).saturating_mul(
+                dims.iter()
+                    .enumerate()
+                    .filter(|&(k, _)| k != axis)
+                    .fold(1u64, |acc, (_, &d)| acc.saturating_mul(d)),
+            ),
         };
         // The two arrays share one buffer entry exactly when both fields carry the same
         // index, and the buffer is then the concatenation `[scales | zero_points]`
@@ -1006,14 +1007,24 @@ mod tests {
         }
     }
 
-    /// An empty tensor has no index and therefore no parameter slot, which is what ADR-007
-    /// requires of its zero-byte scale buffer.
+    /// An empty axis zeroes a **block** scheme's parameter count — ADR-007's waiver, which
+    /// falls out of `num_blocks` multiplying by every other axis — and a per-channel
+    /// scheme's only when the empty axis is its own. A tensor with an empty *other* axis
+    /// has no elements and still declares one scale per channel, which is what
+    /// `per-channel-affine.md § Referenced Buffers` sizes its buffer from.
     #[test]
-    fn an_empty_axis_declares_no_parameters() {
-        let (_, _, _, count) = parts(&indexed(vec![0, 3], 0, Grouping::Blocks(4)));
+    fn an_empty_axis_zeroes_a_block_count_but_not_every_channel_count() {
+        // Blocks: zero either way, whichever axis is empty.
+        let (_, _, _, count) = parts(&indexed(vec![0, 8], 1, Grouping::Blocks(4)));
         assert_eq!(count, 0);
-        let (_, _, _, count) = parts(&indexed(vec![3, 0], 0, Grouping::Channel));
+        let (_, _, _, count) = parts(&indexed(vec![8, 0], 0, Grouping::Blocks(4)));
         assert_eq!(count, 0);
+
+        // Channel: its own axis empty is zero; another axis empty is not.
+        let (_, _, _, count) = parts(&indexed(vec![3, 0], 1, Grouping::Channel));
+        assert_eq!(count, 0);
+        let (_, _, _, count) = parts(&indexed(vec![0, 3], 1, Grouping::Channel));
+        assert_eq!(count, 3);
     }
 
     /// One scale entry is the width its `scale_type_tag` names, and a shared exponent is
