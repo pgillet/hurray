@@ -71,6 +71,7 @@ use hurray_core::layout::addressing::HilbertCoder;
 use hurray_core::{strides_provably_distinct, Distinctness, Shape, SubByteWidth};
 
 use crate::cast::{Cast, Gate, Refused};
+use crate::dequant::Dequant;
 use crate::dest::DestinationBytes;
 use crate::packed;
 use crate::width::ElementWidth;
@@ -713,6 +714,50 @@ impl Walk for AnyWalk<'_> {
     }
 }
 
+/// What the per-element leaf does, which is the one thing a conversion's four paths
+/// differ in.
+///
+/// A sum type rather than two `Option` fields, so that "a cast *and* a dequantization" is
+/// unrepresentable: a quantized tensor's storage type is not its logical type, so reading
+/// it as a value is the dequantization and never a cast of the stored integer.
+#[derive(Debug, Clone)]
+pub(crate) enum Work {
+    /// The bytes — or bits — move unchanged, and only their addresses differ.
+    Move,
+    /// Each element is decoded, converted and re-encoded
+    /// (`element-types.md § Conversion Arithmetic`).
+    Cast(Cast),
+    /// Each stored quantum is read as the value its quantization scheme says it stands
+    /// for (`quantization.md`).
+    Dequantize(Dequant),
+}
+
+impl Work {
+    /// The element width the output is written in, given the source's.
+    pub(crate) fn dst_width(&self, src_width: ElementWidth) -> ElementWidth {
+        match self {
+            Work::Move => src_width,
+            Work::Cast(cast) => cast.dst_storage().width(),
+            Work::Dequantize(dequant) => dequant.dst_storage().width(),
+        }
+    }
+
+    /// Whether every element keeps its exact value, which is what decides whether the
+    /// source's statistics survive (ADR-044 § 7).
+    pub(crate) fn is_exact(&self) -> bool {
+        match self {
+            Work::Move => true,
+            Work::Cast(cast) => cast.is_exact(),
+            Work::Dequantize(dequant) => dequant.is_exact(),
+        }
+    }
+
+    /// Whether the output bytes are the source's, which is what makes an alias possible.
+    pub(crate) fn moves_bytes_unchanged(&self) -> bool {
+        matches!(self, Work::Move)
+    }
+}
+
 /// A planned element move between two affine-strided layouts of one tensor.
 #[derive(Debug, Clone)]
 pub(crate) struct Remap {
@@ -737,14 +782,14 @@ pub(crate) struct Remap {
     dst_strides: Option<Vec<i64>>,
     src: Geometry,
     dst: Geometry,
-    /// The element-type conversion, or `None` when the two types are the same and only
-    /// addresses change.
+    /// What the leaf does to each element.
     ///
-    /// Its presence is what makes the two sides' element widths differ — `float32` to
-    /// `float4_e2m1` reads 32-bit byte ranges and writes 4-bit fields — and each side's
-    /// width lives in the [`Geometry`] that was *proved* with it, so there is one place
-    /// per side to read it from. A path that assumes the two equal says which it uses.
-    cast: Option<Cast>,
+    /// Anything but [`Work::Move`] is what makes the two sides' element widths differ —
+    /// `float32` to `float4_e2m1` reads 32-bit byte ranges and writes 4-bit fields, and a
+    /// dequantization reads `int4` quanta and writes `float32` — and each side's width
+    /// lives in the [`Geometry`] that was *proved* with it, so there is one place per side
+    /// to read it from. A path that assumes the two equal says which it uses.
+    work: Work,
     /// Elements in the output cover.
     total: u64,
     /// Elements one work item covers.
@@ -761,7 +806,7 @@ impl Remap {
         shape: &Shape,
         src_strides: Option<Vec<i64>>,
         dst_strides: Option<Vec<i64>>,
-        cast: Option<Cast>,
+        work: Work,
         src: Geometry,
         dst: Geometry,
     ) -> Result<Self> {
@@ -865,12 +910,12 @@ impl Remap {
             value: i128::from(items),
             limit: usize::MAX as i128,
         })?;
-        // A cast is per-element work — decode, convert, encode — so there is no byte range
-        // for a bulk copy to span, whatever the two layouts do.
-        let runs = if cast.is_some() {
-            Runs::Single
-        } else {
+        // A cast or a dequantization is per-element work — decode, convert, encode — so
+        // there is no byte range for a bulk copy to span, whatever the two layouts do.
+        let runs = if work.moves_bytes_unchanged() {
             run_policy(&src, &dst, out_dims.len(), src.width)
+        } else {
+            Runs::Single
         };
         Ok(Self {
             dims,
@@ -879,7 +924,7 @@ impl Remap {
             dst_strides,
             src,
             dst,
-            cast,
+            work,
             total,
             item_elements,
             item_count,
@@ -887,9 +932,15 @@ impl Remap {
         })
     }
 
-    /// What a survey must establish about this remap's cast, or `None` when there is
+    /// What the per-element leaf does, which the plan decided and two of its answers —
+    /// fidelity and aliasing — are read back from.
+    pub(crate) fn work(&self) -> &Work {
+        &self.work
+    }
+
+    /// What a survey must establish about this remap's values, or `None` when there is
     /// nothing to establish.
-    pub(crate) fn cast_gate(&self) -> Option<Gate> {
+    pub(crate) fn gate(&self) -> Option<Gate> {
         // An empty tensor holds no value that could be a NaN or out of range, so there is
         // nothing to establish and the plan is ready — the same reason `collapsed_axes`
         // gives for the repetition question. A survey over no elements would pass;
@@ -897,7 +948,11 @@ impl Remap {
         if self.total == 0 {
             return None;
         }
-        self.cast.as_ref()?.gate()
+        match &self.work {
+            Work::Move => None,
+            Work::Cast(cast) => cast.gate(),
+            Work::Dequantize(dequant) => dequant.gate(),
+        }
     }
 
     pub(crate) fn item_count(&self) -> usize {
@@ -996,7 +1051,7 @@ impl Remap {
     /// element is what the 2a measurement showed costs a path it has no business costing.
     pub(crate) fn run_items<D: DestinationBytes>(
         &self,
-        src: &[u8],
+        src: &[&[u8]],
         dst: &mut D,
         items: Range<usize>,
     ) -> RunReport {
@@ -1017,17 +1072,26 @@ impl Remap {
     #[inline]
     fn dispatch<D: DestinationBytes, S: Walk, T: Walk>(
         &self,
-        src: &[u8],
+        src: &[&[u8]],
         dst: &mut D,
         items: Range<usize>,
         src_walk: S,
         dst_walk: T,
     ) -> RunReport {
-        match (&self.cast, self.src.width) {
-            (Some(cast), _) => self.cast_items(src, dst, items, cast, src_walk, dst_walk),
-            (None, ElementWidth::Bytes(_)) => self.copy_items(src, dst, items, src_walk, dst_walk),
-            (None, ElementWidth::Packed(width)) => {
-                self.move_packed_items(src, dst, items, width, src_walk, dst_walk)
+        // The data buffer is index 0 for every dense layout, which is all this version
+        // plans (`quantization.md § Buffer Table Placement Rules` rule 1); the rest of the
+        // table is a quantization scheme's parameters, which only that path reads.
+        let data = src[0];
+        match (&self.work, self.src.width) {
+            (Work::Cast(cast), _) => self.cast_items(data, dst, items, cast, src_walk, dst_walk),
+            (Work::Dequantize(dequant), _) => {
+                self.dequant_items(src, dst, items, dequant, src_walk, dst_walk)
+            }
+            (Work::Move, ElementWidth::Bytes(_)) => {
+                self.copy_items(data, dst, items, src_walk, dst_walk)
+            }
+            (Work::Move, ElementWidth::Packed(width)) => {
+                self.move_packed_items(data, dst, items, width, src_walk, dst_walk)
             }
         }
     }
@@ -1117,6 +1181,47 @@ impl Remap {
         RunReport::new(elements, bits.div_ceil(8))
     }
 
+    /// The dequantization loop: one element at a time, each a stored quantum read, scaled
+    /// by its scheme's parameters, and written as a float.
+    ///
+    /// The fifth path (maintenance rule 3). It keeps every obligation the others have —
+    /// each address comes from [`Remap::address_with`], and nothing spans a run — and the
+    /// parameter reads add one of their own, discharged before the loop rather than in it:
+    /// `Dequant::validate_params` has bounded every parameter array against the buffers
+    /// this run was handed (`ReadyPlan::validate_inputs`).
+    fn dequant_items<D: DestinationBytes, S: Walk, T: Walk>(
+        &self,
+        src: &[&[u8]],
+        dst: &mut D,
+        items: Range<usize>,
+        dequant: &Dequant,
+        src_walk: S,
+        dst_walk: T,
+    ) -> RunReport {
+        let Some((start, end)) = self.item_bounds(&items) else {
+            return RunReport::default();
+        };
+        let data = src[0];
+        let mut idx = vec![0u64; self.out_dims.len()];
+        self.decode(start, &mut idx);
+        let mut elements = 0u64;
+        for _ in start..end {
+            let src_at = self.address_with(&src_walk, &self.src, &idx);
+            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            dequant.write(dst, dst_at, dequant.value(data, src, src_at, &idx));
+            self.advance(&mut idx, 1);
+            elements += 1;
+        }
+        // A packed destination — `float4_e2m1` or either `float6` — keeps the same
+        // obligation it has for a move: its unused tail bits MUST be zero. One work item
+        // covers a packed destination, so this runs once (`Remap::new`).
+        if self.dst.width.packed().is_some() && items.end >= self.item_count {
+            packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
+        }
+        let bits = elements.saturating_mul(self.dst.width.scale());
+        RunReport::new(elements, bits.div_ceil(8))
+    }
+
     /// The half-open range of cover elements work items `items` covers, or `None` when
     /// that range is empty.
     #[inline]
@@ -1174,7 +1279,7 @@ impl Remap {
     ///
     /// Reads the whole source: the claim is about every element, and a sampled check
     /// would make the conversion's exactness a probability.
-    pub(crate) fn verify_repetition(&self, src: &[u8]) -> Result<()> {
+    pub(crate) fn verify_repetition(&self, src: &[&[u8]]) -> Result<()> {
         let collapsed = self.collapsed_axes();
         if collapsed.is_empty() {
             return Ok(());
@@ -1205,17 +1310,28 @@ impl Remap {
                 .collect();
             let a = self.address_of(&self.src, &idx);
             let b = self.address_of(&self.src, &kept);
+            let data = src[0];
             // Compared as the storage the element occupies, in whichever unit the plan
             // addresses: a byte range, or the bit field itself. Comparing a packed
             // element's *byte* would compare its neighbours too, and two elements whose
             // bytes differ can still repeat.
-            let repeats = match self.src.width {
-                ElementWidth::Bytes(bytes) => {
-                    let eb = bytes as usize;
-                    src[a..a + eb] == src[b..b + eb]
+            //
+            // A quantized source is the exception, and comparing its bytes would be wrong:
+            // two elements in different blocks carry different scales, so equal quanta are
+            // not equal values and unequal quanta can be. The comparison is over the
+            // dequantized values, bitwise — which keeps a repeated NaN repeating, as the
+            // byte comparison does for every other source.
+            let repeats = match (&self.work, self.src.width) {
+                (Work::Dequantize(dequant), _) => {
+                    dequant.value(data, src, a, &idx).to_bits()
+                        == dequant.value(data, src, b, &kept).to_bits()
                 }
-                ElementWidth::Packed(width) => {
-                    packed::read(src, a as u64, width) == packed::read(src, b as u64, width)
+                (_, ElementWidth::Bytes(bytes)) => {
+                    let eb = bytes as usize;
+                    data[a..a + eb] == data[b..b + eb]
+                }
+                (_, ElementWidth::Packed(width)) => {
+                    packed::read(data, a as u64, width) == packed::read(data, b as u64, width)
                 }
             };
             if !repeats {
@@ -1238,20 +1354,31 @@ impl Remap {
     /// Reads the **cover** — the elements the conversion actually converts — rather than
     /// the full index space: an index a broadcast collapse discards is not written, and
     /// `verify_repetition` is what establishes that it carried the kept value anyway.
-    pub(crate) fn verify_representable(&self, src: &[u8]) -> Result<()> {
-        let Some(cast) = &self.cast else {
+    pub(crate) fn verify_representable(&self, src: &[&[u8]]) -> Result<()> {
+        let Some(gate) = self.gate() else {
             return Ok(());
         };
-        let Some(gate) = self.cast_gate() else {
-            return Ok(());
+        let data = src[0];
+        // What the gate's predicate is handed: a cast's gate tests the *stored* bits, and
+        // a dequantization's tests the value its formula computed — as the `float32` bits
+        // of that value, which is the form `Dequant::gate` built the predicate for.
+        let components = match &self.work {
+            Work::Cast(cast) => cast.components(),
+            Work::Move | Work::Dequantize(_) => 1,
         };
-        let from = cast.src_storage();
         let mut idx = vec![0u64; self.out_dims.len()];
         for flat in 0..self.total {
             self.decode(flat, &mut idx);
             let at = self.address_of(&self.src, &idx);
-            for component in 0..cast.components() {
-                let Some(refused) = gate.refuse(from.read(src, at, component)) else {
+            for component in 0..components {
+                let bits = match &self.work {
+                    Work::Cast(cast) => cast.src_storage().read(data, at, component),
+                    Work::Dequantize(dequant) => {
+                        u64::from((dequant.value(data, src, at, &idx) as f32).to_bits())
+                    }
+                    Work::Move => unreachable!("a move has no gate"),
+                };
+                let Some(refused) = gate.refuse(bits) else {
                     continue;
                 };
                 return Err(match refused {
@@ -1404,7 +1531,15 @@ mod tests {
             None,
         )
         .unwrap();
-        Remap::new(&shape, Some(src), Some(dst), None, source, destination).unwrap()
+        Remap::new(
+            &shape,
+            Some(src),
+            Some(dst),
+            Work::Move,
+            source,
+            destination,
+        )
+        .unwrap()
     }
 
     /// A remap between any two dense layouts.
@@ -1437,7 +1572,7 @@ mod tests {
             &shape,
             source.dense_element_strides(&shape).unwrap(),
             target.dense_element_strides(&shape).unwrap(),
-            None,
+            Work::Move,
             src_geometry,
             dst_geometry,
         )
@@ -1469,7 +1604,7 @@ mod tests {
             None,
         )
         .unwrap();
-        Remap::new(&shape, Some(src), None, None, source, destination).unwrap()
+        Remap::new(&shape, Some(src), None, Work::Move, source, destination).unwrap()
     }
 
     /// The addressing of any dense layout, by the same capability order `plan` uses.
@@ -1642,7 +1777,9 @@ mod tests {
     /// fourth run path.
     fn remap_casting(dims: Vec<u64>, src: Vec<i64>, dst: Vec<i64>) -> Remap {
         let (src_width, dst_width) = (bytes(4), bytes(2));
-        let cast = Cast::plan(ElementType::Float32, ElementType::Float16, src_width).unwrap();
+        let cast = Cast::plan(ElementType::Float32, ElementType::Float16, src_width)
+            .unwrap()
+            .expect("float32 and float16 are different types");
         let shape = Shape::new(dims.clone()).unwrap();
         let source = source_geometry(
             &dims,
@@ -1660,7 +1797,15 @@ mod tests {
             None,
         )
         .unwrap();
-        Remap::new(&shape, Some(src), Some(dst), cast, source, destination).unwrap()
+        Remap::new(
+            &shape,
+            Some(src),
+            Some(dst),
+            Work::Cast(cast),
+            source,
+            destination,
+        )
+        .unwrap()
     }
 
     /// The geometry bound holds on both paths, at several element widths, with reversed and

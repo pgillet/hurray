@@ -93,14 +93,14 @@ pub(crate) struct FloatRepr {
     mant_bits: u32,
     /// Whether the format has an infinity. False for `float8_e4m3` and every sub-byte
     /// float, which makes the top exponent field ordinary finite storage.
-    has_inf: bool,
+    pub(crate) has_inf: bool,
     /// Whether the format has a NaN.
-    has_nan: bool,
+    pub(crate) has_nan: bool,
 }
 
 impl FloatRepr {
-    const F64: Self = Self::ieee(11, 52);
-    const F32: Self = Self::ieee(8, 23);
+    pub(crate) const F64: Self = Self::ieee(11, 52);
+    pub(crate) const F32: Self = Self::ieee(8, 23);
     const F16: Self = Self::ieee(5, 10);
     const BF16: Self = Self::ieee(8, 7);
     const F8E5M2: Self = Self::ieee(5, 2);
@@ -234,8 +234,29 @@ impl FloatRepr {
         }
     }
 
+    /// Bytes one element of this format occupies. Whole bytes for every format a scale
+    /// may be stored in — `float16`, `bfloat16`, `float32` — which is what this is for.
+    pub(crate) const fn byte_width(self) -> usize {
+        ((1 + self.exp_bits + self.mant_bits) / 8) as usize
+    }
+
+    /// Whether every value `src` can hold is representable in this format exactly.
+    ///
+    /// Four comparisons, one per way a value can fail to survive: too many significand
+    /// bits to keep, a magnitude this format's exponent cannot reach, a subnormal below
+    /// its finest quantum, and a non-finite value it does not have. A NaN's payload is
+    /// not a value, so losing it does not make a conversion inexact — no statistic is a
+    /// function of it.
+    pub(crate) fn covers(self, src: Self) -> bool {
+        self.mant_bits >= src.mant_bits
+            && self.emax() >= src.emax()
+            && self.emin() - self.mant_bits as i32 <= src.emin() - src.mant_bits as i32
+            && (self.has_nan || !src.has_nan)
+            && (self.has_inf || !src.has_inf)
+    }
+
     /// The value a stored bit pattern denotes, exactly.
-    fn decode(self, bits: u64) -> f64 {
+    pub(crate) fn decode(self, bits: u64) -> f64 {
         // `float64` is the carrier, so decoding one is the identity — and the only case
         // whose subnormals are float64 subnormals, which `pow2` deliberately excludes.
         if self.is_f64() {
@@ -283,7 +304,7 @@ impl FloatRepr {
     ///
     /// Total for every finite input. A non-finite input is only reached where this format
     /// has the value in question, which is what the plan's survey establishes.
-    fn encode(self, value: f64) -> u64 {
+    pub(crate) fn encode(self, value: f64) -> u64 {
         // Before the sign is read: a NaN keeps neither its payload nor its sign.
         if value.is_nan() {
             return self.canonical_nan();
@@ -419,7 +440,7 @@ impl IntRepr {
     }
 
     /// The lowest value the format represents.
-    const fn min(self) -> i128 {
+    pub(crate) const fn min(self) -> i128 {
         if self.signed {
             -(1i128 << (self.bits - 1))
         } else {
@@ -428,7 +449,7 @@ impl IntRepr {
     }
 
     /// The highest value the format represents.
-    const fn max(self) -> i128 {
+    pub(crate) const fn max(self) -> i128 {
         if self.signed {
             (1i128 << (self.bits - 1)) - 1
         } else {
@@ -444,7 +465,7 @@ impl IntRepr {
 
     /// The value a stored bit pattern denotes, exactly. Two's complement for a signed
     /// type (`element-types.md § Integer Types`).
-    fn decode(self, bits: u64) -> i128 {
+    pub(crate) fn decode(self, bits: u64) -> i128 {
         let stored = u128::from(bits) & self.mask();
         if self.signed && (stored >> (self.bits - 1)) & 1 == 1 {
             stored as i128 - (1i128 << self.bits)
@@ -542,6 +563,11 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
+    /// One element of `width`, holding `components` of them — two for a complex type.
+    pub(crate) const fn new(width: ElementWidth, components: u32) -> Self {
+        Self { width, components }
+    }
+
     /// The element width this storage addresses in.
     pub(crate) fn width(&self) -> ElementWidth {
         self.width
@@ -807,18 +833,7 @@ impl Cast {
     /// target-declared loss drops it).
     pub(crate) fn is_exact(&self) -> bool {
         match self.kind {
-            // Four comparisons, one per way a value can fail to survive: too many
-            // significand bits to keep, a magnitude the target's exponent cannot reach, a
-            // subnormal below the target's finest quantum, and a non-finite value the
-            // target does not have. A NaN's payload is not a value, so losing it does not
-            // make a conversion inexact — no statistic is a function of it.
-            CastKind::Float { src, dst } => {
-                dst.mant_bits >= src.mant_bits
-                    && dst.emax() >= src.emax()
-                    && dst.emin() - dst.mant_bits as i32 <= src.emin() - src.mant_bits as i32
-                    && (dst.has_nan || !src.has_nan)
-                    && (dst.has_inf || !src.has_inf)
-            }
+            CastKind::Float { src, dst } => dst.covers(src),
             // Unconditionally true, and not because every integer pair is exact: an
             // integer conversion either reproduces the value or is **refused**, never
             // approximated, so a plan that runs at all converted every value exactly.
@@ -861,7 +876,7 @@ impl Cast {
 /// integer one: the specification's table governs `bool` → integer and nothing else out
 /// of a `bool`, and a form that merged the two would make that distinction unsayable.
 #[derive(Debug, Clone, Copy)]
-enum ValueForm {
+pub(crate) enum ValueForm {
     /// A floating-point format, and how many of them one element holds — two for a
     /// complex type, whose conversion is its component type's applied to each part.
     Float {
@@ -885,7 +900,7 @@ impl ValueForm {
 ///
 /// `None` for every type this version does not cast at all, each refused with its own
 /// reason by [`not_cast_here`].
-fn value_form(ty: ElementType) -> Option<ValueForm> {
+pub(crate) fn value_form(ty: ElementType) -> Option<ValueForm> {
     let float = |repr, components| Some(ValueForm::Float { repr, components });
     match ty {
         ElementType::Float64 => float(FloatRepr::F64, 1),

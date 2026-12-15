@@ -186,6 +186,7 @@
 // `plan` can then be the function it should be, rather than a module shadowing it.
 mod aligned;
 mod cast;
+mod dequant;
 mod dest;
 mod error;
 mod packed;

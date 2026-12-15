@@ -15,7 +15,8 @@ use hurray_core::{BufferHandle, DeviceTag, ElementType, LayoutDescriptor, SyncMo
 use hurray_core::layout::addressing::HilbertCoder;
 
 use crate::cast::{Cast, Gate};
-use crate::remap::{destination_geometry, source_geometry, Addressing, Remap};
+use crate::dequant::Dequant;
+use crate::remap::{destination_geometry, source_geometry, Addressing, Remap, Work};
 use crate::width::ElementWidth;
 use crate::{Error, Result};
 
@@ -715,10 +716,11 @@ impl ReadyPlan {
         Ok(remap.run_items(src, &mut dst, items))
     }
 
-    /// The input buffer the remap reads. Single-input, single-buffer for every conversion
-    /// this version plans; the nesting is in the signature because the arity
-    /// generalisation is not (ADR-044 § 5).
-    fn validate_inputs<'a>(&self, inputs: &[TensorBuffers<'a>]) -> Result<&'a [u8]> {
+    /// The input buffers the remap reads: the data buffer, and a quantization scheme's
+    /// parameter buffers where there is one. Single-input for every conversion this
+    /// version plans; the nesting is in the signature because the arity generalisation is
+    /// not (ADR-044 § 5).
+    fn validate_inputs<'a>(&self, inputs: &[TensorBuffers<'a>]) -> Result<&'a [&'a [u8]]> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::InputTensorCount {
                 expected: self.inputs.len(),
@@ -744,7 +746,17 @@ impl ReadyPlan {
                 }
             }
         }
-        Ok(inputs[0][0])
+        // A quantization scheme's parameters are **data**, so this is where they are
+        // checked: a scale that is zero or not finite, a zero point outside the storage
+        // type's range, a reserved `float8_e8m0` pattern. The specification puts the check
+        // exactly here — a reader "MAY defer the per-element validity check on the scale
+        // and zero-point arrays to the first dequantization attempt" — and every entry
+        // point that reads bytes passes through this function, so no run and no survey
+        // starts with parameters that contradict their scheme.
+        if let Some(Work::Dequantize(dequant)) = self.work.as_ref().map(Remap::work) {
+            dequant.validate_params(inputs[0])?;
+        }
+        Ok(inputs[0])
     }
 
     /// The destination the remap writes, or `None` when the plan produces no buffer at
@@ -874,15 +886,21 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
             .into());
         }
     }
-    if source.quantization.is_some() {
+    let quantized = source.quantization.is_some();
+    if quantized && target.element_type.is_none() {
         return Err(Error::UnsupportedConversion {
             from: "a quantized tensor".to_string(),
             to: format!("layout 0x{:02X}", target_layout.tag()),
-            reason: "a quantization scheme's metadata buffers are the quantization \
-                     pass's business; dequantize first",
+            reason: "this version converts a quantized tensor by dequantizing it, which a \
+                     target element type is what asks for; moving one as it stands, and \
+                     the exact scheme promotions, are the quantized-to-quantized pass's \
+                     business (ADR-044 § 14c)",
         });
     }
-    if source.buffers.len() != 1 {
+    // A quantized tensor's buffer table carries its scheme's parameter buffers beside the
+    // data, and how many is the scheme's business — `Dequant::plan` validates every index
+    // against the table. Anything else is single-buffer in this version.
+    if !quantized && source.buffers.len() != 1 {
         return Err(Error::UnsupportedConversion {
             from: format!("a {}-buffer tensor", source.buffers.len()),
             to: format!("layout 0x{:02X}", target_layout.tag()),
@@ -905,11 +923,18 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // as a width that could not be computed.
     let src_width = ElementWidth::from_type(source.element_type, source.extension_type.as_ref())?;
     let target_type = target.element_type.unwrap_or(source.element_type);
-    let cast = Cast::plan(source.element_type, target_type, src_width)?;
-    let dst_width = match &cast {
-        Some(cast) => cast.dst_storage().width(),
-        None => src_width,
+    // A quantized source's `type_tag` is its **storage** type, not its logical one, so a
+    // float target on it is a dequantization and never a cast of the stored integer: the
+    // scale is what the two differ by, and a cast would silently drop it.
+    let work = if quantized {
+        Work::Dequantize(Dequant::plan(source, target_type, src_width)?)
+    } else {
+        match Cast::plan(source.element_type, target_type, src_width)? {
+            Some(cast) => Work::Cast(cast),
+            None => Work::Move,
+        }
     };
+    let dst_width = work.dst_width(src_width);
 
     // Both layouts must be valid for this shape before their strides mean anything.
     source.layout.validate_against_shape(shape)?;
@@ -933,7 +958,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // A cast rewrites every element, so there is nothing to share however the two
     // layouts address — and the two sides' addresses are not even in the same unit when
     // the widths differ.
-    let aliases = cast.is_none()
+    let aliases = work.moves_bytes_unchanged()
         && keeps_placement
         && source_side
             .addressing
@@ -1034,16 +1059,12 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // all six groups — a small value rounds to zero and changes `nnz`, an overflow sets
     // `has_inf`, the range and the moments shift — and `metadata.md` has no encoding for
     // "approximately", so clearing beats carrying a bound.
-    let statistics = cast
-        .as_ref()
-        .is_none_or(Cast::is_exact)
-        .then(|| source.statistics.clone())
-        .flatten();
+    let statistics = work.is_exact().then(|| source.statistics.clone()).flatten();
     let remap = Remap::new(
         shape,
         source_side.strides,
         target_side.strides,
-        cast,
+        work,
         src_geometry,
         dst_geometry,
     )?;
@@ -1082,7 +1103,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     if !collapsed.is_empty() {
         questions.push(SurveyQuestion::BroadcastRepetition { axes: collapsed });
     }
-    match ready.work.as_ref().and_then(Remap::cast_gate) {
+    match ready.work.as_ref().and_then(Remap::gate) {
         Some(Gate::NonFinite { nan, infinity, .. }) => {
             questions.push(SurveyQuestion::NonFiniteValues { nan, infinity });
         }
