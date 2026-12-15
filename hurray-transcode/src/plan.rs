@@ -255,6 +255,25 @@ impl Target {
     /// `int8` being narrower by range at equal width. An integer into a float is never
     /// gated, an integer source carrying neither a NaN nor an infinity.
     ///
+    /// # On a quantized source, this asks for a dequantization
+    ///
+    /// A quantized tensor's `type_tag` is its **storage** type and its logical value is
+    /// what the scheme's dequantization formula computes, so a float target on one is a
+    /// dequantization rather than a cast of the stored integer — reading an `int8` quantum
+    /// as `-3` instead of as `scale * (-3 - zero_point)` would drop the scale and change
+    /// the value. All five schemes convert: per-tensor, per-channel and per-block affine,
+    /// NF4 and MXFP. `float32` is what every formula produces, `float64` widens that
+    /// result, and a narrower float rounds it — exact into the first two, and lossy into
+    /// the rest.
+    ///
+    /// A dequantization is survey-gated on the same question a cast is, asked of the
+    /// values the formula produces: an affine scheme's multiply can overflow to an
+    /// infinity, MXFP's storage can hold a NaN, and NF4's grid can produce neither, so
+    /// only the first two are gated and only into a target that lacks the value in
+    /// question. A quantized source with **no** target element type is refused: moving one
+    /// as it stands, and the exact scheme promotions, belong to the quantized-to-quantized
+    /// pass (ADR-044 § 14c).
+    ///
     /// Refused with [`Error::UnsupportedConversion`], each for its own reason the error
     /// states: float-to-integer, which is quantization with a scale of 1 rather than a
     /// cast; an integer into `bool`, which this crate declines as policy — the values 0
@@ -824,13 +843,21 @@ impl ReadyPlan {
 /// [`Error::UnresolvedShape`] for a dynamic dimension, [`Error::NonHostBuffer`] for device
 /// memory, [`Error::SourceBufferTooSmall`] for a descriptor whose buffer cannot hold the
 /// tensor it describes — padding included, for a tiled or Morton layout — and
-/// [`Error::UnsupportedConversion`] for a pair this version does not implement: a
-/// quantized source, a sparse, block-paged or composite layout, or one of the four dense
-/// variants whose buffer size the specification does not determine (a strided tile grid,
-/// strided intra-tile strides, a recursive tiling whose tile shape does not divide its
-/// parent's, and unequal `morton_bits`); and [`Error::BeyondHostLimit`] for a layout whose
-/// span this host cannot address — eight times sooner for a packed element type, whose
-/// addresses are bits.
+/// [`Error::UnsupportedConversion`] for a pair this version does not implement: a sparse,
+/// block-paged or composite layout, a quantized source with no target element type (which
+/// is what asks for the dequantization), a per-block affine or NF4 source with a partial
+/// trailing block, or one of the four dense variants whose buffer size the specification
+/// does not determine (a strided tile grid, strided intra-tile strides, a recursive tiling
+/// whose tile shape does not divide its parent's, and unequal `morton_bits`); and
+/// [`Error::BeyondHostLimit`] for a layout whose span this host cannot address — eight
+/// times sooner for a packed element type, whose addresses are bits.
+///
+/// A quantized source adds two more, both from its scheme's own requirements:
+/// [`Error::ParameterBufferSize`] for a scale or zero-point buffer whose declared size is
+/// not the one the scheme states, and [`Error::Core`] for a scheme descriptor that
+/// contradicts the tensor it annotates — a storage type the scheme forbids, an axis
+/// outside the rank, a parameter buffer index out of range, aliasing the data buffer, or
+/// on another device.
 ///
 /// A requested placement adds two: [`Error::LayoutReachesBelowBuffer`] for a `byte_offset`
 /// too low for the layout to fit above it, and [`Error::Core`] carrying

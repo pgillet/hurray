@@ -112,6 +112,33 @@
 //! and the placement together, and `float32` → `float4_e2m1` writes a packed destination
 //! whose unused tail bits are cleared like any other.
 //!
+//! A **quantized** tensor converts the same way, by asking for a float element type — all
+//! five schemes: per-tensor, per-channel and per-block affine, NF4 and MXFP. Its
+//! `type_tag` is its *storage* type and its logical value is what the scheme's
+//! dequantization formula computes, so a float target on one is a **dequantization**, and
+//! reading the stored integer as a number would drop the scale and change the value. Each
+//! formula is pinned where the specification pins it: the difference in exact integer
+//! arithmetic, the multiply in `float32`, and a `float64` target *widening* that `float32`
+//! result rather than recomputing the multiplication — which would be more accurate, and a
+//! different answer from every other implementation. A narrower float target is that value
+//! and then a cast, so `float32` and `float64` are the only exact destinations.
+//!
+//! What a dequantization reads beyond the data is the scheme's own parameter buffers,
+//! which arrive in the same buffer table and are validated before any byte is written: a
+//! scale that is zero or not finite, a zero point outside the storage type's range and a
+//! reserved `float8_e8m0` pattern are **invalid data** rather than refusals. The survey
+//! question is the cast's, asked of the values the formula produces — an affine multiply
+//! can overflow to an infinity and MXFP's storage can hold a NaN, while NF4's grid
+//! produces neither — so only a target lacking one of those values gates at all.
+//!
+//! Moving a quantized tensor *as it stands*, and the exact scheme promotions a consumer
+//! that implements one scheme needs, are the quantized-to-quantized pass's business and
+//! are refused by name. So is a per-block affine or NF4 tensor whose quantized axis does
+//! not divide into whole blocks: `per-block-affine.md § Padding` puts a full block's
+//! storage at every outer position, the layout descriptor that addresses every element
+//! carries no stride that reaches it, and the two readings disagree about where the next
+//! outer position starts ([#318](https://github.com/pgillet/hurray/issues/318)).
+//!
 //! Four layout variants are refused because the specification does not determine their
 //! buffer size: a tiled layout with strided outer or inner strides, a recursive tiling
 //! whose tile shape does not divide its parent's, and a Morton layout with unequal
@@ -133,9 +160,10 @@
 //! `float8_e8m0` is refused as a data type — it is a power-of-two scale with no zero and
 //! no negative value — and `float128` for want of portable arithmetic.
 //!
-//! Everything else — the sparse families, quantization, sharding, composites, byte order
-//! and device staging — is in the crate's scope and not implemented yet. Each is refused
-//! by name rather than silently mishandled.
+//! Everything else — the sparse families, quantizing a float tensor, the quantized-to-
+//! quantized promotions, sharding, composites, byte order and device staging — is in the
+//! crate's scope and not implemented yet. Each is refused by name rather than silently
+//! mishandled.
 //!
 //! ## Example
 //!

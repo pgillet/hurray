@@ -15,6 +15,58 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: dequantization, for all five quantization schemes**
+  ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 §§ 7, 15,
+  `quantization.md`). A quantized tensor converts to the float values it stands for:
+  per-tensor, per-channel and per-block affine, NF4 and MXFP, into `float32`, `float64`,
+  or — by composition with the element cast — any narrower float. It composes with the
+  layout and the placement like every other conversion, so one pass can dequantize an NF4
+  weight matrix into column-major `float32` at page alignment.
+
+  There is no `dequantize` call: a float `Target::element_type(…)` on a quantized source
+  *is* the dequantization. A quantized tensor's `type_tag` is its **storage** type while
+  its logical value is what the scheme's formula computes, so a cast of the stored integer
+  would drop the scale and change the value — the new internal `Work` sum type makes
+  choosing both unrepresentable rather than merely wrong.
+
+  The arithmetic is each scheme's own § Dequantization Formula, pinned rather than left to
+  the host: the difference in exact integer arithmetic, the multiply in `float32`, and a
+  `float64` target **widening that `float32` result** instead of recomputing the
+  multiplication at a higher precision — which would be more accurate, and a different
+  answer from every other implementation (ADR-044 § 15). So `float32` and `float64` are
+  the exact destinations and carry the source's statistics section; a narrower target
+  rounds and drops it.
+
+  Which conversions ask the data first follows from the arithmetic: an affine multiply can
+  overflow to an infinity, MXFP's storage can hold a NaN, and NF4's grid — bounded by
+  `[-1, 1]` times a finite scale — can produce neither, so NF4 reaches `float4_e2m1` with
+  no survey at all while an MXFP8 tensor into a `float6` is gated on both values.
+
+  A scheme's parameter buffers travel in the tensor's own buffer table and a run is handed
+  all of them. A parameter that contradicts its scheme — a scale that is zero or not
+  finite, a zero point outside the storage type's range, a reserved `float8_e8m0` pattern
+  — is **invalid data**, raised before any destination byte is written, through the new
+  `Error::InvalidQuantizationParameter`; a parameter buffer whose declared size is not the
+  one its scheme states is refused at plan time through the new
+  `Error::ParameterBufferSize`. NF4 is the one scheme for which a zero scale is valid,
+  being a block's absolute maximum. The scale and zero-point arrays sharing one buffer
+  entry is supported, and a per-block affine scale may be `float16` or `bfloat16`, widened
+  losslessly before the multiplication.
+
+  Three specification questions came out of implementing it, each raised rather than
+  decided: where a per-block affine or NF4 **partial trailing block**'s mandatory padding
+  sits, which no layout descriptor can address
+  ([#318](https://github.com/pgillet/hurray/issues/318)) — such a tensor is refused by
+  name, while a quantized axis that divides into whole blocks converts; that the affine
+  formula's `int32` subtraction **overflows** for `int32` and `uint32` storage
+  ([#319](https://github.com/pgillet/hurray/issues/319)), which the crate computes exactly
+  instead; and that a shared parameter buffer entry cannot satisfy its own "both arrays
+  start at byte offset 0" ([#320](https://github.com/pgillet/hurray/issues/320)).
+
+  [Dequantizing a Tensor](docs/cookbook/dequantizing-tensors.md),
+  `cargo run --example dequantization -p hurray-transcode`, and the
+  [conversion matrix](docs/impl/transcode-matrix.md).
+
 - **`hurray-transcode`: integer element-type conversion**
   ([#272](https://github.com/pgillet/hurray/issues/272),
   `element-types.md § Conversion Arithmetic`, § Overflow). `Target::element_type(…)` now
