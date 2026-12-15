@@ -882,6 +882,27 @@ fn an_empty_quantized_tensor_converts_to_nothing() {
 }
 
 #[test]
+fn an_empty_tensor_still_declares_its_per_channel_scales() {
+    // The quantized axis is not empty — another one is. `per-channel-affine.md`
+    // § Referenced Buffers sizes the scale array from `shape[axis]` and nothing else, so
+    // this tensor has three scales and no elements. (Per-block is the other way: ADR-007
+    // waives its buffers to zero bytes, because `num_blocks` multiplies by the empty
+    // axis.)
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(1, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![0, 3], &scheme, &[3 * 4]);
+    let scales = f32_bytes(&[1.0, 2.0, 4.0]);
+
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&[], &scales],
+    );
+    assert!(out.is_empty());
+    assert_eq!(ready.destinations(0)[0].byte_size, 0);
+}
+
+#[test]
 fn work_items_partition_the_output() {
     // § 6's invariant on this path: driving the items in pieces produces the same bytes as
     // one run, and the reports sum.
