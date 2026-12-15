@@ -953,8 +953,8 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // A quantized source's `type_tag` is its **storage** type, not its logical one, so a
     // float target on it is a dequantization and never a cast of the stored integer: the
     // scale is what the two differ by, and a cast would silently drop it.
-    let work = if quantized {
-        Work::Dequantize(Dequant::plan(source, target_type, src_width)?)
+    let work = if let Some(scheme) = source.quantization.as_deref() {
+        Work::Dequantize(Dequant::plan(source, scheme, target_type, src_width)?)
     } else {
         match Cast::plan(source.element_type, target_type, src_width)? {
             Some(cast) => Work::Cast(cast),
