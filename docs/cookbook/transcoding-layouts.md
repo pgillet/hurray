@@ -340,5 +340,7 @@ or waits.
 - [Casting a Tensor's Element Type](casting-element-types.md) — the element-type half, and
   the arithmetic a narrowing cast is held to
 - [Layer 3: Layout Descriptors](layer-3-layout-descriptors.md) — the layouts themselves
+- [Dequantizing a Tensor](dequantizing-tensors.md) — the same pass over a quantized
+  source, where the layout change comes with the scheme's own arithmetic
 - [Multi-Buffer Tensors](multi-buffer-tensors.md) — why a quantized or sparse tensor has
   more than one buffer, and what a conversion of one has to move
