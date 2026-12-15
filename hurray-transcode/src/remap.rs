@@ -758,6 +758,29 @@ impl Work {
     }
 }
 
+/// What a survey reads per element, with the work kind already resolved.
+///
+/// The same hoist [`Walk`] makes for an address: the form is a property of the plan, and a
+/// survey over a large tensor should not re-examine it per element.
+#[derive(Clone, Copy)]
+enum Probe<'a> {
+    /// A cast's gate tests the stored bits, one test per component.
+    Cast(crate::cast::Storage, u32),
+    /// A dequantization's gate tests the value its formula computed.
+    Dequantize(&'a Dequant),
+}
+
+impl Probe<'_> {
+    /// Components per element: 2 for a complex cast, 1 otherwise — a quantized tensor is
+    /// never complex, no scheme admitting a complex storage type.
+    const fn components(self) -> u32 {
+        match self {
+            Probe::Cast(_, components) => components,
+            Probe::Dequantize(_) => 1,
+        }
+    }
+}
+
 /// A planned element move between two affine-strided layouts of one tensor.
 #[derive(Debug, Clone)]
 pub(crate) struct Remap {
@@ -1355,28 +1378,30 @@ impl Remap {
     /// the full index space: an index a broadcast collapse discards is not written, and
     /// `verify_repetition` is what establishes that it carried the kept value anyway.
     pub(crate) fn verify_representable(&self, src: &[&[u8]]) -> Result<()> {
+        // What the gate's predicate is handed, resolved once: a cast's gate tests the
+        // *stored* bits, and a dequantization's tests the value its formula computed — as
+        // the `float32` bits of that value, which is the form `Dequant::gate` built the
+        // predicate for. A move has no gate and returns here rather than inside the loop,
+        // which is what keeps the match below total without an unreachable arm.
+        let probe = match &self.work {
+            Work::Move => return Ok(()),
+            Work::Cast(cast) => Probe::Cast(cast.src_storage(), cast.components()),
+            Work::Dequantize(dequant) => Probe::Dequantize(dequant),
+        };
         let Some(gate) = self.gate() else {
             return Ok(());
         };
         let data = src[0];
-        // What the gate's predicate is handed: a cast's gate tests the *stored* bits, and
-        // a dequantization's tests the value its formula computed — as the `float32` bits
-        // of that value, which is the form `Dequant::gate` built the predicate for.
-        let components = match &self.work {
-            Work::Cast(cast) => cast.components(),
-            Work::Move | Work::Dequantize(_) => 1,
-        };
         let mut idx = vec![0u64; self.out_dims.len()];
         for flat in 0..self.total {
             self.decode(flat, &mut idx);
             let at = self.address_of(&self.src, &idx);
-            for component in 0..components {
-                let bits = match &self.work {
-                    Work::Cast(cast) => cast.src_storage().read(data, at, component),
-                    Work::Dequantize(dequant) => {
+            for component in 0..probe.components() {
+                let bits = match probe {
+                    Probe::Cast(storage, _) => storage.read(data, at, component),
+                    Probe::Dequantize(dequant) => {
                         u64::from((dequant.value(data, src, at, &idx) as f32).to_bits())
                     }
-                    Work::Move => unreachable!("a move has no gate"),
                 };
                 let Some(refused) = gate.refuse(bits) else {
                     continue;

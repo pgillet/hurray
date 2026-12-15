@@ -119,10 +119,10 @@ enum Params {
         strides: Vec<u64>,
         /// Parameter entries, which both arrays have exactly one of.
         count: u64,
-        scale: Array,
+        scale: ScaleArray,
         /// Absent for a symmetric scheme, whose zero point is implicitly zero, and for
         /// NF4 and MXFP, which have none at all.
-        zero_point: Option<Array>,
+        zero_point: Option<ZeroPointArray>,
     },
 }
 
@@ -153,48 +153,61 @@ impl Grouping {
     }
 }
 
-/// Where a parameter array sits, and how one of its entries is stored.
+/// Where a scale array sits, and how one of its entries is stored.
+///
+/// Scales and zero points are separate types rather than one with an entry kind, so that
+/// "read this zero point as a scale" is not a state the code can reach: the two differ in
+/// width, in validity rule and in arithmetic, and only the scale's width varies.
 #[derive(Debug, Clone, Copy)]
-struct Array {
+struct ScaleArray {
     buffer: usize,
-    /// Bytes from the buffer's start to the array's first entry. Zero, except for the
-    /// scale and zero-point arrays sharing one buffer entry, where
-    /// `quantization.md § Buffer Table Placement Rules` rule 3 makes the buffer the
-    /// concatenation `[scales | zero_points]` — whose wording says both arrays start at
-    /// offset 0, which a concatenation cannot
-    /// ([#320](https://github.com/pgillet/hurray/issues/320)); the concatenation is what
-    /// the same rule requires a reader to interpret, so that is what this follows.
+    /// Bytes from the buffer's start to the array's first entry. Always zero for a scale:
+    /// a shared buffer entry puts the scales first
+    /// (`quantization.md § Buffer Table Placement Rules` rule 3).
     base: usize,
-    entry: Entry,
+    entry: ScaleEntry,
 }
 
-/// How one parameter entry is stored, which differs by scheme and by `scale_type_tag`.
+/// How one scale is stored, which differs by scheme and by `scale_type_tag`.
 #[derive(Debug, Clone, Copy)]
-enum Entry {
+enum ScaleEntry {
     /// An affine or NF4 scale: `float32`, or — for per-block affine alone — a `float16`
     /// or `bfloat16` widened losslessly to `float32` before the multiplication
     /// (`quantization/per-block-affine.md § Dequantization Formula`).
-    Scale(FloatRepr),
+    Float(FloatRepr),
     /// MXFP's shared exponent: one `float8_e8m0` byte denoting `2^(e - 127)`.
     SharedExponent,
-    /// A zero point: `int32`, whatever the storage type's width
-    /// (`quantization/per-channel-affine.md § Referenced Buffers`).
-    ZeroPoint,
 }
 
-impl Entry {
+/// Where a zero-point array sits. Its entries are `int32` whatever the storage type's
+/// width (`quantization/per-channel-affine.md § Referenced Buffers`).
+#[derive(Debug, Clone, Copy)]
+struct ZeroPointArray {
+    buffer: usize,
+    /// Bytes from the buffer's start to the array's first entry. Zero, except where the
+    /// two arrays share one buffer entry, which rule 3 makes the concatenation
+    /// `[scales | zero_points]` — whose wording says both arrays start at offset 0, which
+    /// a concatenation cannot ([#320](https://github.com/pgillet/hurray/issues/320)); the
+    /// concatenation is what the same rule requires a reader to interpret, so that is
+    /// what this follows.
+    base: usize,
+}
+
+/// Bytes one zero point occupies.
+const ZERO_POINT_BYTES: usize = 4;
+
+impl ScaleEntry {
     /// Bytes one entry occupies.
     const fn bytes(self) -> usize {
         match self {
-            Entry::Scale(repr) => repr.byte_width(),
-            Entry::SharedExponent => 1,
-            Entry::ZeroPoint => 4,
+            ScaleEntry::Float(repr) => repr.byte_width(),
+            ScaleEntry::SharedExponent => 1,
         }
     }
 }
 
-impl Array {
-    /// The byte range entry `slot` occupies.
+impl ScaleArray {
+    /// Where entry `slot` starts.
     #[inline]
     fn at(&self, slot: u64) -> usize {
         self.base + self.entry.bytes() * slot as usize
@@ -206,11 +219,11 @@ impl Array {
     /// [`Dequant::validate_params`], which every entry point to a run or a survey passes
     /// through, and the slot by the distinctness proof that bounds every logical index.
     #[inline]
-    fn scale(&self, buffers: &[&[u8]], slot: u64) -> f32 {
+    fn read(&self, buffers: &[&[u8]], slot: u64) -> f32 {
         let at = self.at(slot);
         let bytes = &buffers[self.buffer][at..at + self.entry.bytes()];
         match self.entry {
-            Entry::Scale(repr) => {
+            ScaleEntry::Float(repr) => {
                 let mut raw = [0u8; 4];
                 raw[..bytes.len()].copy_from_slice(bytes);
                 // Lossless for all three permitted scale types: `float16` and `bfloat16`
@@ -221,17 +234,24 @@ impl Array {
             // The format's own encoding, read through `hurray-core` rather than
             // re-derived here: `validate_params` has refused the two reserved patterns it
             // is not defined for.
-            Entry::SharedExponent => Mxfp::scale_value(bytes[0]),
-            Entry::ZeroPoint => unreachable!("a zero-point array read as a scale"),
+            ScaleEntry::SharedExponent => Mxfp::scale_value(bytes[0]),
         }
     }
+}
 
-    /// The zero point at `slot`.
+impl ZeroPointArray {
+    /// Where entry `slot` starts.
     #[inline]
-    fn zero_point(&self, buffers: &[&[u8]], slot: u64) -> i128 {
+    fn at(&self, slot: u64) -> usize {
+        self.base + ZERO_POINT_BYTES * slot as usize
+    }
+
+    /// The zero point at `slot`, bounded as [`ScaleArray::read`]'s scale is.
+    #[inline]
+    fn read(&self, buffers: &[&[u8]], slot: u64) -> i128 {
         let at = self.at(slot);
-        let mut raw = [0u8; 4];
-        raw.copy_from_slice(&buffers[self.buffer][at..at + 4]);
+        let mut raw = [0u8; ZERO_POINT_BYTES];
+        raw.copy_from_slice(&buffers[self.buffer][at..at + ZERO_POINT_BYTES]);
         i128::from(i32::from_le_bytes(raw))
     }
 }
@@ -251,14 +271,14 @@ impl Dequant {
     /// for a parameter buffer whose declared size is not the one its scheme requires.
     pub(crate) fn plan(
         source: &TensorDescriptor,
+        scheme: &[u8],
         to: ElementType,
         src_width: ElementWidth,
     ) -> Result<Self> {
-        let bytes = source
-            .quantization
-            .as_deref()
-            .expect("a dequantization planned for an unquantized tensor");
-        let (scheme, _) = QuantizationDescriptor::decode(bytes)?;
+        // The section's bytes are an argument rather than a field read, so that "a
+        // dequantization of an unquantized tensor" is not a state this function has to
+        // have an answer for.
+        let (scheme, _) = QuantizationDescriptor::decode(scheme)?;
         let shape = &source.shape;
         let storage = source.element_type;
 
@@ -286,24 +306,13 @@ impl Dequant {
             ));
         };
         if !scheme.is_valid_storage_type(storage) {
-            return Err(hurray_core::Error::InvalidQuantization(format!(
-                "element type {storage} is not a valid storage type for quantization \
-                 scheme 0x{:02X}",
-                scheme.scheme_tag().tag()
-            ))
-            .into());
+            return Err(invalid_storage(&scheme, storage));
         }
         // Buffer 0 holds the tensor data for every dense layout, and this version plans
         // dense layouts only (`quantization.md § Buffer Table Placement Rules` rule 1).
         validate_buffer_placement(&scheme, &source.buffers, 0)?;
 
-        let kind = match &scheme {
-            QuantizationDescriptor::PerTensorAffine(_)
-            | QuantizationDescriptor::PerChannelAffine(_)
-            | QuantizationDescriptor::PerBlockAffine(_) => Kind::Affine(integer_quantum(storage)),
-            QuantizationDescriptor::Nf4(_) => Kind::Nf4,
-            QuantizationDescriptor::Mxfp(_) => Kind::Mxfp(mxfp_quantum(storage)),
-        };
+        let kind = quantum_of(&scheme, storage)?;
         let params = Self::params(&scheme, shape, storage, &refuse)?;
         params.validate_sizes(source)?;
 
@@ -337,7 +346,7 @@ impl Dequant {
                     shape,
                     axis,
                     Grouping::Channel,
-                    Entry::Scale(scale_repr(q.scale_type())),
+                    ScaleEntry::Float(scale_repr(q.scale_type())?),
                     q.scale_buffer_index(),
                     q.zero_point_buffer_index(),
                 ))
@@ -350,7 +359,7 @@ impl Dequant {
                     shape,
                     axis,
                     Grouping::Blocks(u64::from(q.block_size())),
-                    Entry::Scale(scale_repr(q.scale_type())),
+                    ScaleEntry::Float(scale_repr(q.scale_type())?),
                     q.scale_buffer_index(),
                     q.zero_point_buffer_index(),
                 ))
@@ -364,7 +373,7 @@ impl Dequant {
                     axis,
                     Grouping::Blocks(u64::from(q.block_size())),
                     // NF4's scale is the block's absmax, a `float32` (`nf4.md`).
-                    Entry::Scale(FloatRepr::F32),
+                    ScaleEntry::Float(FloatRepr::F32),
                     q.scale_buffer_index(),
                     None,
                 ))
@@ -378,7 +387,7 @@ impl Dequant {
                     shape,
                     axis,
                     Grouping::Blocks(u64::from(q.block_size())),
-                    Entry::SharedExponent,
+                    ScaleEntry::SharedExponent,
                     q.scale_buffer_index(),
                     None,
                 ))
@@ -502,65 +511,57 @@ impl Dequant {
             // time. There is nothing in a buffer to check.
             return Ok(());
         };
-        let storage = match self.kind {
-            Kind::Affine(repr) => Some(repr),
-            Kind::Nf4 | Kind::Mxfp(_) => None,
-        };
-        for (array, role) in [
-            (Some(scale), Role::Scale),
-            (zero_point.as_ref(), Role::ZeroPoint),
-        ] {
-            let Some(array) = array else { continue };
-            let bytes = buffers
-                .get(array.buffer)
-                .ok_or(Error::ParameterBufferSize {
-                    buffer: array.buffer,
-                    role: role.name(),
-                    expected: array.at(*count),
-                    found: 0,
-                })?;
-            if bytes.len() < array.at(*count) {
-                return Err(Error::ParameterBufferSize {
-                    buffer: array.buffer,
-                    role: role.name(),
-                    expected: array.at(*count),
-                    found: bytes.len(),
+
+        let scales = array_bytes(buffers, scale.buffer, Role::Scale, scale.at(*count))?;
+        for slot in 0..*count {
+            let invalid = match scale.entry {
+                // `0x00` and `0xFF` are reserved NaN patterns of `float8_e8m0`, and MXFP
+                // forbids both in a scale buffer (`mxfp.md`, OCP MX v1.0 § 5.6). Checked
+                // on the stored byte, because reading one turns it into `0.0` or an
+                // infinity — neither of which is a scale, and both of which would
+                // otherwise pass a finiteness test in one direction or the other.
+                ScaleEntry::SharedExponent => matches!(scales[scale.at(slot)], 0x00 | 0xFF),
+                ScaleEntry::Float(_) => {
+                    let value = scale.read(buffers, slot);
+                    // Affine: finite and non-zero. NF4: finite and non-negative — its
+                    // scale is a block's absolute maximum (`nf4.md`), so zero is the
+                    // valid encoding of an all-zero block.
+                    !value.is_finite()
+                        || match self.kind {
+                            Kind::Nf4 => value < 0.0,
+                            _ => value == 0.0,
+                        }
+                }
+            };
+            if invalid {
+                return Err(Error::InvalidQuantizationParameter {
+                    buffer: scale.buffer,
+                    role: Role::Scale.name(),
+                    slot,
                 });
             }
-            for slot in 0..*count {
-                let invalid = match (role, array.entry) {
-                    // `0x00` and `0xFF` are reserved NaN patterns of `float8_e8m0`, and
-                    // MXFP forbids both in a scale buffer (`mxfp.md`, OCP MX v1.0 § 5.6).
-                    // Checked before the read, which turns one into `0.0` or an infinity.
-                    (Role::Scale, Entry::SharedExponent) => {
-                        matches!(bytes[array.at(slot)], 0x00 | 0xFF)
-                    }
-                    (Role::Scale, _) => {
-                        let scale = array.scale(buffers, slot);
-                        // Affine: finite and non-zero. NF4: finite and non-negative —
-                        // the scale is a block's absolute maximum (`nf4.md`), and a zero
-                        // one is the valid encoding of an all-zero block.
-                        !scale.is_finite()
-                            || match self.kind {
-                                Kind::Nf4 => scale < 0.0,
-                                _ => scale == 0.0,
-                            }
-                    }
-                    // A zero point is subtracted from a stored quantum, so a value
-                    // outside the storage type's range is one no element could have been
-                    // quantized against.
-                    (Role::ZeroPoint, _) => storage.is_some_and(|repr| {
-                        let zp = array.zero_point(buffers, slot);
-                        zp < repr.min() || zp > repr.max()
-                    }),
-                };
-                if invalid {
-                    return Err(Error::InvalidQuantizationParameter {
-                        buffer: array.buffer,
-                        role: role.name(),
-                        slot,
-                    });
-                }
+        }
+
+        // A zero point is subtracted from a stored quantum, so one outside the storage
+        // type's range is a value no element could have been quantized against. Only the
+        // affine schemes have one at all.
+        let (Some(zero_point), Kind::Affine(storage)) = (zero_point, self.kind) else {
+            return Ok(());
+        };
+        array_bytes(
+            buffers,
+            zero_point.buffer,
+            Role::ZeroPoint,
+            zero_point.at(*count),
+        )?;
+        for slot in 0..*count {
+            let value = zero_point.read(buffers, slot);
+            if value < storage.min() || value > storage.max() {
+                return Err(Error::InvalidQuantizationParameter {
+                    buffer: zero_point.buffer,
+                    role: Role::ZeroPoint.name(),
+                    slot,
+                });
             }
         }
         Ok(())
@@ -649,8 +650,8 @@ impl Params {
             } => {
                 let slot = slot_of(*axis, *block_size, strides, idx);
                 (
-                    scale.scale(buffers, slot),
-                    zero_point.map_or(0, |zp| zp.zero_point(buffers, slot)),
+                    scale.read(buffers, slot),
+                    zero_point.map_or(0, |zp| zp.read(buffers, slot)),
                 )
             }
         }
@@ -661,7 +662,7 @@ impl Params {
         shape: &Shape,
         axis: usize,
         grouping: Grouping,
-        scale: Entry,
+        scale: ScaleEntry,
         scale_buffer: u32,
         zero_point_buffer: Option<u32>,
     ) -> Self {
@@ -712,19 +713,18 @@ impl Params {
             block_size,
             strides,
             count,
-            scale: Array {
+            scale: ScaleArray {
                 buffer: scale_buffer as usize,
                 base: 0,
                 entry: scale,
             },
-            zero_point: zero_point_buffer.map(|buffer| Array {
+            zero_point: zero_point_buffer.map(|buffer| ZeroPointArray {
                 buffer: buffer as usize,
                 base: if shared {
                     scale.bytes() * count as usize
                 } else {
                     0
                 },
-                entry: Entry::ZeroPoint,
             }),
         }
     }
@@ -747,7 +747,7 @@ impl Params {
             return Ok(());
         };
         let scales = scale.entry.bytes() * *count as usize;
-        let zero_points = Entry::ZeroPoint.bytes() * *count as usize;
+        let zero_points = ZERO_POINT_BYTES * *count as usize;
         match zero_point {
             // Rule 3's shared entry, holding both arrays end to end. A lower bound,
             // because that rule asks only that the entry *accommodate* them.
@@ -771,6 +771,29 @@ impl Params {
             None => declares(source, scale.buffer, Role::Scale, scales, Bound::Exactly),
         }
     }
+}
+
+/// The buffer an array lives in, checked long enough to hold it.
+///
+/// A run's buffers were already matched against the descriptor's handles, and the handles
+/// against the scheme's own requirement at plan time — so this cannot fail in a
+/// conforming call, and it is what lets every read below index rather than `get`.
+fn array_bytes<'a>(
+    buffers: &'a [&'a [u8]],
+    buffer: usize,
+    role: Role,
+    needed: usize,
+) -> Result<&'a [u8]> {
+    let found = buffers.get(buffer).map_or(0, |bytes| bytes.len());
+    if found < needed {
+        return Err(Error::ParameterBufferSize {
+            buffer,
+            role: role.name(),
+            expected: needed,
+            found,
+        });
+    }
+    Ok(buffers[buffer])
 }
 
 /// Whether a parameter buffer must be its array's size exactly, or merely hold it.
@@ -804,35 +827,60 @@ fn declares(
     })
 }
 
-/// The integer form of an affine scheme's storage type.
+/// How a scheme reads one stored quantum, from the scheme and the storage type together.
 ///
-/// Total: every storage type the three affine schemes permit is an integer one, which
-/// [`Dequant::plan`] has already established against the scheme's own list.
-fn integer_quantum(storage: ElementType) -> IntRepr {
-    match value_form(storage) {
-        Some(ValueForm::Int(repr)) => repr,
-        _ => unreachable!("an affine scheme's storage type is an integer type"),
-    }
-}
-
-/// The form of an MXFP storage type, which may be either an integer or a float one.
-fn mxfp_quantum(storage: ElementType) -> Quantum {
-    match value_form(storage) {
-        Some(ValueForm::Int(repr)) => Quantum::Int(repr),
-        Some(ValueForm::Float { repr, .. }) => Quantum::Float(repr),
-        _ => unreachable!("an MXFP storage type is an integer or a float type"),
-    }
+/// Fallible rather than total, and the error is the same one
+/// [`QuantizationDescriptor::is_valid_storage_type`] raises: that check has already passed
+/// when this runs, so the arms below cannot fail — but saying so with an error rather than
+/// a panic is what keeps the two lists' agreement a fact to be rechecked instead of an
+/// assumption to be crashed on.
+fn quantum_of(scheme: &QuantizationDescriptor, storage: ElementType) -> Result<Kind> {
+    let form = value_form(storage);
+    let kind = match (scheme, form) {
+        (
+            QuantizationDescriptor::PerTensorAffine(_)
+            | QuantizationDescriptor::PerChannelAffine(_)
+            | QuantizationDescriptor::PerBlockAffine(_),
+            Some(ValueForm::Int(repr)),
+        ) => Kind::Affine(repr),
+        // NF4's storage is `uint4`, and the code is an index rather than a number — the
+        // grid is what gives it a value, so no integer form is needed.
+        (QuantizationDescriptor::Nf4(_), Some(ValueForm::Int(_))) => Kind::Nf4,
+        (QuantizationDescriptor::Mxfp(_), Some(ValueForm::Int(repr))) => {
+            Kind::Mxfp(Quantum::Int(repr))
+        }
+        (QuantizationDescriptor::Mxfp(_), Some(ValueForm::Float { repr, .. })) => {
+            Kind::Mxfp(Quantum::Float(repr))
+        }
+        _ => return Err(invalid_storage(scheme, storage)),
+    };
+    Ok(kind)
 }
 
 /// The float form of a `scale_type_tag`.
 ///
 /// `float32` for per-tensor and per-channel affine, which this version of the
-/// specification locks to it, and one of three for per-block affine.
-fn scale_repr(scale_type: ElementType) -> FloatRepr {
+/// specification locks to it, and one of `float16`, `bfloat16` or `float32` for per-block
+/// affine — a set `hurray-core` enforces when the scheme decodes, which is why the error
+/// here is unreachable rather than a case a caller meets.
+fn scale_repr(scale_type: ElementType) -> Result<FloatRepr> {
     match value_form(scale_type) {
-        Some(ValueForm::Float { repr, .. }) => repr,
-        _ => unreachable!("a scale type is float16, bfloat16 or float32"),
+        Some(ValueForm::Float { repr, .. }) => Ok(repr),
+        _ => Err(hurray_core::Error::InvalidQuantization(format!(
+            "element type {scale_type} is not a scale type any quantization scheme defines"
+        ))
+        .into()),
     }
+}
+
+/// The error a storage type the scheme does not permit raises.
+fn invalid_storage(scheme: &QuantizationDescriptor, storage: ElementType) -> Error {
+    hurray_core::Error::InvalidQuantization(format!(
+        "element type {storage} is not a valid storage type for quantization scheme \
+         0x{:02X}",
+        scheme.scheme_tag().tag()
+    ))
+    .into()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -860,7 +908,7 @@ mod tests {
             &Shape::new(dims).unwrap(),
             axis,
             grouping,
-            Entry::Scale(FloatRepr::F32),
+            ScaleEntry::Float(FloatRepr::F32),
             1,
             None,
         )
@@ -972,10 +1020,16 @@ mod tests {
     /// one byte.
     #[test]
     fn an_entry_is_the_width_its_scheme_stores() {
-        assert_eq!(Entry::Scale(FloatRepr::F32).bytes(), 4);
-        assert_eq!(Entry::Scale(scale_repr(ElementType::Float16)).bytes(), 2);
-        assert_eq!(Entry::Scale(scale_repr(ElementType::BFloat16)).bytes(), 2);
-        assert_eq!(Entry::SharedExponent.bytes(), 1);
-        assert_eq!(Entry::ZeroPoint.bytes(), 4);
+        assert_eq!(ScaleEntry::Float(FloatRepr::F32).bytes(), 4);
+        assert_eq!(
+            ScaleEntry::Float(scale_repr(ElementType::Float16).unwrap()).bytes(),
+            2
+        );
+        assert_eq!(
+            ScaleEntry::Float(scale_repr(ElementType::BFloat16).unwrap()).bytes(),
+            2
+        );
+        assert_eq!(ScaleEntry::SharedExponent.bytes(), 1);
+        assert_eq!(ZERO_POINT_BYTES, 4);
     }
 }
