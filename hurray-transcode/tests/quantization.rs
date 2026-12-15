@@ -580,6 +580,45 @@ fn dequantization_composes_with_a_padded_layout() {
     assert_eq!(values[6], 60.0);
 }
 
+#[test]
+fn dequantization_composes_with_a_requested_placement() {
+    // The page claims one pass converts the element type, the layout *and* the placement;
+    // this is the placement half, which nothing else here exercises. The tensor is asked
+    // for at a page-aligned buffer and 64 bytes above its base.
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(0.5, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![4], &scheme, &[]);
+    let data: Vec<u8> = vec![2i8, 4, 6, 8].into_iter().map(|q| q as u8).collect();
+
+    let Planned::Ready(ready) = plan(
+        &source,
+        &Target::element_type(ElementType::Float32)
+            .with_alignment(hurray_core::PAGE_ALIGNMENT)
+            .with_byte_offset(64),
+    )
+    .unwrap() else {
+        panic!("no survey is needed");
+    };
+
+    let destination = ready.destinations(0)[0];
+    assert_eq!(destination.alignment, hurray_core::PAGE_ALIGNMENT);
+    // 64 bytes of slack below the tensor, then four float32 elements.
+    assert_eq!(destination.byte_size, 64 + 4 * 4);
+    assert_eq!(ready.outputs()[0].byte_offset, 64);
+
+    let mut out = AlignedDestination::zeroed(destination.byte_size, destination.alignment).unwrap();
+    ready
+        .run(&[&[&data]], &mut [&mut [out.as_mut_slice()]])
+        .unwrap();
+
+    // The slack is the caller's, left as allocated; the values start at the offset.
+    assert!(out.as_slice()[..64].iter().all(|&b| b == 0));
+    let values: Vec<f32> = out.as_slice()[64..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(values, vec![1.0, 2.0, 3.0, 4.0]);
+}
+
 // ── Surveys ───────────────────────────────────────────────────────────────────
 
 #[test]
