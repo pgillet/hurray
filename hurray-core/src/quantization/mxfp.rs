@@ -290,6 +290,45 @@ impl Mxfp {
         Ok(())
     }
 
+    /// Returns the shared-exponent scale a `float8_e8m0` byte denotes: `2^(e - 127)`.
+    ///
+    /// Per `docs/spec/quantization/mxfp.md § Dequantization Formula`. The result is
+    /// exact: it is the `float32` whose exponent field is `e` and whose significand is
+    /// zero, which is `2^(e - 127)` for every byte the specification permits — `0x01`
+    /// through `0xFE`.
+    ///
+    /// Total, so that a dequantization loop needs no per-element fallible path. The two
+    /// **reserved** patterns are outside the formula's domain and their results are not
+    /// usable scales: `0x00` gives `0.0` and `0xFF` gives an infinity, where `2^-127` and
+    /// `2^128` would be the formula's values. A caller establishes that a scale buffer
+    /// holds neither with [`Mxfp::validate_scale_bytes`], which is where that check
+    /// belongs — one pass over the parameters rather than a branch per element.
+    ///
+    /// WHY a bit pattern rather than `powf`: the scale is a power of two by construction,
+    /// so assembling the exponent field is exact on every host and needs no floating-point
+    /// unit. `2f32.powi(e - 127)` would be correct and would make the format's encoding a
+    /// property of the host's `powi`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::Mxfp;
+    ///
+    /// assert_eq!(Mxfp::scale_value(127), 1.0); // 2^0
+    /// assert_eq!(Mxfp::scale_value(131), 16.0); // 2^4
+    /// assert_eq!(Mxfp::scale_value(125), 0.25); // 2^-2
+    /// assert_eq!(Mxfp::scale_value(1), 2f32.powi(-126)); // the smallest permitted
+    /// assert_eq!(Mxfp::scale_value(254), 2f32.powi(127)); // the largest permitted
+    ///
+    /// // The reserved patterns are outside the formula's domain.
+    /// assert_eq!(Mxfp::scale_value(0x00), 0.0);
+    /// assert!(Mxfp::scale_value(0xFF).is_infinite());
+    /// ```
+    #[inline]
+    pub fn scale_value(byte: u8) -> f32 {
+        f32::from_bits(u32::from(byte) << 23)
+    }
+
     /// Returns the set of storage [`ElementType`]s that are valid for this scheme.
     ///
     /// Per `docs/spec/quantization/mxfp.md § Valid Storage Types`.
@@ -410,6 +449,36 @@ fn validate_block_size(block_size: u32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{ElementType, Error};
+
+    // ── Mxfp::scale_value ─────────────────────────────────────────────────────
+
+    /// Every byte the specification permits denotes `2^(e - 127)` exactly, checked against
+    /// an independent power rather than against the bit assembly under test.
+    #[test]
+    fn every_permitted_scale_byte_is_its_own_power_of_two() {
+        for byte in 0x01..=0xFEu8 {
+            let exponent = i32::from(byte) - 127;
+            assert_eq!(
+                Mxfp::scale_value(byte),
+                2f32.powi(exponent),
+                "byte {byte:#04X} is 2^{exponent}"
+            );
+            // Every one of them is finite, normal, and positive — which is what makes the
+            // scale usable at all.
+            assert!(Mxfp::scale_value(byte).is_normal());
+        }
+    }
+
+    /// The two reserved patterns are outside the formula's domain, and what they give
+    /// instead is documented rather than accidental.
+    #[test]
+    fn the_reserved_scale_bytes_are_not_usable_scales() {
+        assert_eq!(Mxfp::scale_value(0x00), 0.0);
+        assert!(Mxfp::scale_value(0xFF).is_infinite());
+        let q = Mxfp::new(0, 32, 1).unwrap();
+        assert!(q.validate_scale_bytes(&[0x00]).is_err());
+        assert!(q.validate_scale_bytes(&[0xFF]).is_err());
+    }
 
     // ── Mxfp::new ─────────────────────────────────────────────────────────────
 

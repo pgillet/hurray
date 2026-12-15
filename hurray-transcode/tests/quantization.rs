@@ -15,7 +15,7 @@
 //!   asserted to happen before any destination is allocated.
 
 use hurray_core::descriptor::{Statistics, StatisticsMask, TensorDescriptor};
-use hurray_core::layout::StridedLayout;
+use hurray_core::layout::{StridedLayout, TiledLayout};
 use hurray_core::{
     buffer_size_bytes, BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Mxfp, Nf4,
     PerBlockAffine, PerChannelAffine, PerTensorAffine, QuantizationDescriptor, Shape, SyncMode,
@@ -537,6 +537,47 @@ fn dequantization_into_a_packed_float_clears_the_unused_tail_bits() {
     assert_eq!(out[0] >> 4, 0x0);
     assert_eq!(out[1] & 0x0F, 0xC);
     assert_eq!(out[1] >> 4, 0x4);
+}
+
+#[test]
+fn dequantization_composes_with_a_padded_layout() {
+    // A tiled destination, whose addressing is separable rather than affine — the other
+    // dispatch path — and which holds whole tiles, so the destination is larger than the
+    // tensor and its padding is left as the caller allocated it.
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 3], &scheme, &[2 * 4]);
+    let data: Vec<u8> = vec![1i8, 2, 3, 4, 5, 6]
+        .into_iter()
+        .map(|q| q as u8)
+        .collect();
+    let scales = f32_bytes(&[1.0, 10.0]);
+    let tiled = LayoutDescriptor::Tiled(Box::new(
+        TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
+    ));
+
+    let Planned::Ready(ready) = plan(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(tiled),
+    )
+    .unwrap() else {
+        panic!("no survey is needed");
+    };
+    // Two tiles of 2×2 for a 2×3 tensor: eight float32 slots for six elements.
+    assert_eq!(ready.destinations(0)[0].byte_size, 8 * 4);
+
+    let destination = ready.destinations(0)[0];
+    let mut out = AlignedDestination::zeroed(destination.byte_size, destination.alignment).unwrap();
+    ready
+        .run(&[&[&data, &scales]], &mut [&mut [out.as_mut_slice()]])
+        .unwrap();
+
+    // Tile (0,0) holds [0,0], [0,1], [1,0], [1,1]; tile (0,1) holds [0,2] and [1,2] with
+    // its other two cells unaddressed.
+    let values: Vec<f32> = (0..8).map(|i| f32_at(out.as_slice(), i)).collect();
+    assert_eq!(values[..4], [1.0, 2.0, 40.0, 50.0]);
+    assert_eq!(values[4], 3.0);
+    assert_eq!(values[6], 60.0);
 }
 
 // ── Surveys ───────────────────────────────────────────────────────────────────
