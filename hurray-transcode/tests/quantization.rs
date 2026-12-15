@@ -1,0 +1,904 @@
+//! Dequantization: a quantized tensor converted to the float values it stands for.
+//!
+//! The arithmetic under test is each scheme's own § Dequantization Formula in
+//! `docs/spec/quantization/`, and these tests are written against **it**:
+//!
+//! - **Expectations are hand-computed**, from the scale and zero point the fixture puts in
+//!   the buffer, never by running the conversion twice. Where a scheme's own table is the
+//!   definition — NF4's sixteen levels — the table is transcribed here from `nf4.md`
+//!   rather than imported from `hurray-core`, so a wrong table cannot agree with itself.
+//! - **The carrier is asserted as bits.** `float32` is what every formula produces and a
+//!   `float64` target *widens* that result; recomputing the multiplication in `float64`
+//!   would be more accurate and would be a different answer, so the test that separates
+//!   them compares the exact `float64` bit pattern.
+//! - **A refusal is asserted by its variant**, not by a message, and the plan-time ones are
+//!   asserted to happen before any destination is allocated.
+
+use hurray_core::descriptor::{Statistics, StatisticsMask, TensorDescriptor};
+use hurray_core::layout::StridedLayout;
+use hurray_core::{
+    buffer_size_bytes, BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Mxfp, Nf4,
+    PerBlockAffine, PerChannelAffine, PerTensorAffine, QuantizationDescriptor, Shape, SyncMode,
+    MIN_BUFFER_ALIGNMENT,
+};
+use hurray_transcode::{
+    plan, AlignedDestination, Error, Planned, ReadyPlan, RunReport, SurveyQuestion, Target,
+};
+
+// ── The specification's own NF4 table, transcribed from `nf4.md § Lookup Table` ──
+
+// Transcribed with the specification's own digits, which is more precision than float32
+// needs: the table is normative and "MUST be used verbatim", so the literals say what
+// `nf4.md` says rather than the shortest form that round-trips.
+#[allow(clippy::excessive_precision)]
+const NF4_LEVELS: [f32; 16] = [
+    -1.0,
+    -0.696_192_800_998_687_7,
+    -0.525_073_051_452_636_7,
+    -0.394_917_488_098_144_53,
+    -0.284_441_381_692_886_35,
+    -0.184_773_430_228_233_34,
+    -0.091_050_036_251_544_95,
+    0.0,
+    0.079_580_299_556_255_34,
+    0.160_930_201_411_247_25,
+    0.246_112_301_945_686_34,
+    0.337_915_241_718_292_24,
+    0.440_709_829_330_444_34,
+    0.562_617_003_917_694_1,
+    0.722_956_836_223_602_3,
+    1.0,
+];
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────
+
+/// A row-major quantized tensor: a data buffer sized by core's own rule, then one buffer
+/// per entry in `param_bytes`, in buffer-table order.
+fn quantized(
+    storage: ElementType,
+    dims: Vec<u64>,
+    scheme: &QuantizationDescriptor,
+    param_bytes: &[u64],
+) -> TensorDescriptor {
+    quantized_with(
+        storage,
+        dims,
+        scheme,
+        param_bytes,
+        None,
+        LayoutDescriptor::RowMajor,
+    )
+}
+
+fn quantized_with(
+    storage: ElementType,
+    dims: Vec<u64>,
+    scheme: &QuantizationDescriptor,
+    param_bytes: &[u64],
+    statistics: Option<Statistics>,
+    layout: LayoutDescriptor,
+) -> TensorDescriptor {
+    let shape = Shape::new(dims).unwrap();
+    let data = buffer_size_bytes(storage, shape.element_count().unwrap());
+    let buffers: Vec<BufferHandle> = std::iter::once(data)
+        .chain(param_bytes.iter().copied())
+        .map(|byte_size| {
+            BufferHandle::new(
+                byte_size,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced,
+            )
+            .unwrap()
+        })
+        .collect();
+    TensorDescriptor::new(
+        1,
+        0,
+        storage,
+        shape,
+        0,
+        layout,
+        buffers,
+        Some(scheme.encode_to_vec()),
+        None,
+        statistics,
+        None,
+    )
+    .unwrap()
+}
+
+/// Plans a conversion that needs no survey and runs it, returning the output bytes.
+fn convert(source: &TensorDescriptor, target: &Target, buffers: &[&[u8]]) -> (Vec<u8>, ReadyPlan) {
+    let Planned::Ready(ready) = plan(source, target).expect("a plannable conversion") else {
+        panic!("this conversion is decidable from the descriptors alone");
+    };
+    let out = run(&ready, buffers).0;
+    (out, ready)
+}
+
+fn run(ready: &ReadyPlan, buffers: &[&[u8]]) -> (Vec<u8>, RunReport) {
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    let report = ready
+        .run(&[buffers], &mut [&mut [out.as_mut_slice()]])
+        .expect("a validated destination");
+    (out.as_slice().to_vec(), report)
+}
+
+fn f32_at(bytes: &[u8], index: usize) -> f32 {
+    f32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+}
+
+fn f64_at(bytes: &[u8], index: usize) -> f64 {
+    f64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap())
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn i32_bytes(values: &[i32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Two `uint4` elements to a byte: element `2k` in the low nibble
+/// (`element-types.md § Sub-Byte Types`).
+fn nibbles(values: &[u8]) -> Vec<u8> {
+    values
+        .chunks(2)
+        .map(|pair| pair[0] | (pair.get(1).copied().unwrap_or(0) << 4))
+        .collect()
+}
+
+// ── The formulas ──────────────────────────────────────────────────────────────
+
+#[test]
+fn per_tensor_affine_applies_one_scale_and_zero_point_to_every_element() {
+    // scale 0.5, zero point -3: both exact in float32, so the expectations are exact
+    // decimals rather than bit patterns.
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(0.5, -3).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 3], &scheme, &[]);
+    let data: Vec<u8> = vec![0i8, 1, -1, 5, -128, 127]
+        .into_iter()
+        .map(|q| q as u8)
+        .collect();
+
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data],
+    );
+
+    assert_eq!(ready.outputs()[0].element_type, ElementType::Float32);
+    // The quantization section is gone: the output is an ordinary float tensor, and its
+    // buffer table has nothing but its data.
+    assert!(ready.outputs()[0].quantization.is_none());
+    assert_eq!(ready.outputs()[0].buffers.len(), 1);
+    for (index, q) in [0i32, 1, -1, 5, -128, 127].into_iter().enumerate() {
+        assert_eq!(
+            f32_at(&out, index),
+            0.5 * (q - (-3)) as f32,
+            "element {index}"
+        );
+    }
+}
+
+#[test]
+fn per_channel_affine_applies_each_channel_s_own_parameters() {
+    // Axis 0 of a 2×3 tensor: two channels, each a row.
+    let scheme = QuantizationDescriptor::PerChannelAffine(
+        PerChannelAffine::new_asymmetric(0, 1, 2).unwrap(),
+    );
+    let source = quantized(ElementType::Uint8, vec![2, 3], &scheme, &[2 * 4, 2 * 4]);
+    let data = vec![10u8, 20, 30, 40, 50, 60];
+    let scales = f32_bytes(&[0.25, 2.0]);
+    let zero_points = i32_bytes(&[8, 100]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales, &zero_points],
+    );
+
+    for (index, q) in [10i32, 20, 30].into_iter().enumerate() {
+        assert_eq!(f32_at(&out, index), 0.25 * (q - 8) as f32, "row 0, {index}");
+    }
+    for (index, q) in [40i32, 50, 60].into_iter().enumerate() {
+        assert_eq!(
+            f32_at(&out, 3 + index),
+            2.0 * (q - 100) as f32,
+            "row 1, {index}"
+        );
+    }
+}
+
+#[test]
+fn per_channel_affine_indexes_the_axis_it_names_and_not_the_first_one() {
+    // Axis 1 of the same 2×3 tensor: three channels, each a column. A scheme that keyed
+    // on the wrong axis would still read three scales and apply them to the wrong
+    // elements, so the two rows carry different quanta.
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(1, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 3], &scheme, &[3 * 4]);
+    let data: Vec<u8> = vec![1i8, 2, 3, 4, 5, 6]
+        .into_iter()
+        .map(|q| q as u8)
+        .collect();
+    let scales = f32_bytes(&[1.0, 10.0, 100.0]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+
+    // A symmetric scheme's zero point is implicitly zero, with no buffer for it.
+    assert_eq!(f32_at(&out, 0), 1.0);
+    assert_eq!(f32_at(&out, 1), 20.0);
+    assert_eq!(f32_at(&out, 2), 300.0);
+    assert_eq!(f32_at(&out, 3), 4.0);
+    assert_eq!(f32_at(&out, 4), 50.0);
+    assert_eq!(f32_at(&out, 5), 600.0);
+}
+
+#[test]
+fn per_block_affine_blocks_along_the_quantized_axis_at_every_outer_position() {
+    // Shape [2, 8] with block_size 4 along axis 1: four blocks, in the order
+    // `outer * num_blocks_per_axis + i_axis / block_size`
+    // (`per-block-affine.md § Block Layout`).
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(1, 4, 1, ElementType::Float32).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![2, 8], &scheme, &[4 * 4]);
+    let data: Vec<u8> = (1..=16u8).collect();
+    let scales = f32_bytes(&[1.0, 2.0, 4.0, 8.0]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+
+    for (index, q) in (1..=16i32).enumerate() {
+        let block = index / 4;
+        let scale = f32::from(1u8 << block);
+        assert_eq!(f32_at(&out, index), scale * q as f32, "element {index}");
+    }
+}
+
+#[test]
+fn a_per_block_scale_may_be_float16_and_is_widened_losslessly() {
+    // `scale_type_tag` is one of three for per-block affine alone, and a float16 scale is
+    // widened to float32 before the multiplication. 0.25 and 48.0 are exact in float16.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(0, 2, 1, ElementType::Float16).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![4], &scheme, &[2 * 2]);
+    let data: Vec<u8> = vec![2i8, 4, 6, 8].into_iter().map(|q| q as u8).collect();
+    // float16 0.25 = 0x3400, 48.0 = 0x5200.
+    let scales: Vec<u8> = [0x3400u16, 0x5200]
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+
+    assert_eq!(f32_at(&out, 0), 0.5);
+    assert_eq!(f32_at(&out, 1), 1.0);
+    assert_eq!(f32_at(&out, 2), 288.0);
+    assert_eq!(f32_at(&out, 3), 384.0);
+}
+
+#[test]
+fn the_scale_and_zero_point_arrays_may_share_one_buffer_entry() {
+    // `quantization.md § Buffer Table Placement Rules` rule 3: one entry holding the
+    // concatenation `[scales | zero_points]`, expressed by writing the same index into
+    // both fields.
+    let scheme = QuantizationDescriptor::PerChannelAffine(
+        PerChannelAffine::new_asymmetric(0, 1, 1).unwrap(),
+    );
+    let source = quantized(ElementType::Uint8, vec![2, 2], &scheme, &[2 * 4 + 2 * 4]);
+    let data = vec![4u8, 6, 8, 10];
+    let mut shared = f32_bytes(&[0.5, 0.25]);
+    shared.extend(i32_bytes(&[4, 2]));
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &shared],
+    );
+
+    assert_eq!(f32_at(&out, 0), 0.0); // 0.5 * (4 - 4)
+    assert_eq!(f32_at(&out, 1), 1.0); // 0.5 * (6 - 4)
+    assert_eq!(f32_at(&out, 2), 1.5); // 0.25 * (8 - 2)
+    assert_eq!(f32_at(&out, 3), 2.0); // 0.25 * (10 - 2)
+}
+
+#[test]
+fn nf4_reads_the_format_s_own_grid() {
+    // Every one of the sixteen codes, against the table transcribed from the
+    // specification at the top of this file.
+    let scheme = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap());
+    let source = quantized(ElementType::Uint4, vec![16], &scheme, &[2 * 4]);
+    let data = nibbles(&(0..16u8).collect::<Vec<_>>());
+    let scales = f32_bytes(&[2.0, 0.5]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+
+    for (q, &level) in NF4_LEVELS.iter().enumerate() {
+        let scale = if q < 8 { 2.0 } else { 0.5 };
+        assert_eq!(f32_at(&out, q), scale * level, "code {q}");
+    }
+}
+
+#[test]
+fn mxfp_scales_a_float_storage_block_by_a_shared_power_of_two() {
+    // `e = 130` is `2^3 = 8`; `e = 125` is `2^-2 = 0.25`.
+    let scheme = QuantizationDescriptor::Mxfp(Mxfp::new(0, 16, 1).unwrap());
+    let source = quantized(ElementType::Float8E4M3, vec![32], &scheme, &[2]);
+    // float8_e4m3: 0x38 = 1.0, 0x40 = 2.0, 0x3C = 1.5, 0xB8 = -1.0.
+    let mut data = vec![0x38u8; 16];
+    data[1] = 0x40;
+    data[2] = 0x3C;
+    data[3] = 0xB8;
+    data.extend(std::iter::repeat_n(0x38u8, 16));
+    let scales = vec![130u8, 125];
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+
+    assert_eq!(f32_at(&out, 0), 8.0);
+    assert_eq!(f32_at(&out, 1), 16.0);
+    assert_eq!(f32_at(&out, 2), 12.0);
+    assert_eq!(f32_at(&out, 3), -8.0);
+    assert_eq!(f32_at(&out, 16), 0.25);
+}
+
+#[test]
+fn mxfp_integer_storage_is_the_same_formula_over_an_integer_value() {
+    // MXINT8: the shared exponent times the signed integer value.
+    let scheme = QuantizationDescriptor::Mxfp(Mxfp::new(0, 16, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![16], &scheme, &[1]);
+    let data: Vec<u8> = (0..16i8).map(|q| (q - 8) as u8).collect();
+    let scales = vec![129u8]; // 2^2 = 4
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+
+    for (index, q) in (-8i32..8).enumerate() {
+        assert_eq!(f32_at(&out, index), 4.0 * q as f32, "element {index}");
+    }
+}
+
+// ── The carrier ───────────────────────────────────────────────────────────────
+
+#[test]
+fn a_float64_target_widens_the_float32_result_rather_than_recomputing_it() {
+    // The one assertion that separates "widen the float32 result" from "recompute the
+    // multiplication in float64". With scale = float32(0.1) and q - z = 3:
+    //
+    //   float32:  0.1f32 * 3 → 0x3E99999A, widened to 0x3FD3333340000000
+    //   float64:  0.1f32 as f64 * 3 →        0x3FD3333338000000
+    //
+    // The second is the more accurate answer and the wrong one: it is not the value the
+    // specification defines, and every other implementation would disagree with it
+    // (ADR-044 § 15).
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(0.1, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![1], &scheme, &[]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float64),
+        &[&[3u8]],
+    );
+
+    assert_eq!(f64_at(&out, 0).to_bits(), 0x3FD3_3333_4000_0000);
+    assert_ne!(f64_at(&out, 0).to_bits(), 0x3FD3_3333_3800_0000);
+}
+
+#[test]
+fn dequantization_to_a_float32_or_float64_target_carries_the_statistics() {
+    // ADR-044 § 7: the section's fields are properties of the *logical value*, which a
+    // dequantization to the type its formula produces reproduces exactly — so an exact
+    // plan carries the section through, mask and all, and a narrowing one drops it.
+    let statistics = Statistics {
+        computed_mask: StatisticsMask(StatisticsMask::VALUE_RANGE_VALID),
+        nnz: 0,
+        sparsity_ratio: 0.0,
+        value_min: -8.0,
+        value_max: 8.0,
+        value_abs_max: 8.0,
+        value_mean: 0.0,
+        value_stddev: 0.0,
+        nm_n: 0,
+        nm_m: 0,
+        has_nan: false,
+        has_inf: false,
+    };
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(1.0, 0).unwrap());
+    let source = quantized_with(
+        ElementType::Int8,
+        vec![4],
+        &scheme,
+        &[],
+        Some(statistics),
+        LayoutDescriptor::RowMajor,
+    );
+
+    for (target, carried) in [
+        (ElementType::Float32, true),
+        (ElementType::Float64, true),
+        (ElementType::Float16, false),
+        (ElementType::BFloat16, false),
+    ] {
+        let Planned::Ready(ready) = plan(&source, &Target::element_type(target)).unwrap() else {
+            panic!("no survey is needed for {target}");
+        };
+        assert_eq!(
+            ready.outputs()[0].statistics.is_some(),
+            carried,
+            "statistics on a {target} output"
+        );
+    }
+}
+
+// ── Composition ───────────────────────────────────────────────────────────────
+
+#[test]
+fn dequantization_composes_with_a_layout_change_in_one_pass() {
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 3], &scheme, &[2 * 4]);
+    let data: Vec<u8> = vec![1i8, 2, 3, 4, 5, 6]
+        .into_iter()
+        .map(|q| q as u8)
+        .collect();
+    let scales = f32_bytes(&[1.0, 10.0]);
+
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(LayoutDescriptor::ColMajor),
+        &[&data, &scales],
+    );
+
+    assert_eq!(ready.outputs()[0].layout, LayoutDescriptor::ColMajor);
+    // Column-major: [0,0], [1,0], [0,1], [1,1], [0,2], [1,2] — with row 1's scale of 10.
+    assert_eq!(
+        (0..6).map(|i| f32_at(&out, i)).collect::<Vec<_>>(),
+        vec![1.0, 40.0, 2.0, 50.0, 3.0, 60.0]
+    );
+}
+
+#[test]
+fn dequantization_composes_with_a_reversed_axis() {
+    // A negative stride, which is where the source's base address is not the lowest
+    // address it reads — composed with a per-block scheme, whose block index is a property
+    // of the logical index and not of the address.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(0, 2, 1, ElementType::Float32).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![4], &scheme, &[2 * 4]);
+    let data: Vec<u8> = vec![1i8, 2, 3, 4].into_iter().map(|q| q as u8).collect();
+    let scales = f32_bytes(&[1.0, 100.0]);
+    let reversed = LayoutDescriptor::Strided(StridedLayout::new(vec![-1]));
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(reversed),
+        &[&data, &scales],
+    );
+
+    // Logical [0] and [1] are block 0, [2] and [3] block 1; the destination stores them in
+    // reverse order, so its first element is logical [3].
+    assert_eq!(
+        (0..4).map(|i| f32_at(&out, i)).collect::<Vec<_>>(),
+        vec![400.0, 300.0, 2.0, 1.0]
+    );
+}
+
+#[test]
+fn dequantization_into_a_packed_float_clears_the_unused_tail_bits() {
+    // NF4 into `float4_e2m1`: a packed destination, one work item, and the final group's
+    // unused bits cleared as `element-types.md` requires. NF4 needs no survey for a target
+    // with neither a NaN nor an infinity — its grid is bounded by its own scale.
+    let scheme = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap());
+    let source = quantized(ElementType::Uint4, vec![8], &scheme, &[4]);
+    // Codes 15 (1.0), 7 (0.0), 0 (-1.0), 15, then four more zeros.
+    let data = nibbles(&[15, 7, 0, 15, 7, 7, 7, 7]);
+    let scales = f32_bytes(&[2.0]);
+
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float4E2M1),
+        &[&data, &scales],
+    );
+
+    assert_eq!(
+        ready.work_item_count(),
+        1,
+        "a packed destination is one item"
+    );
+    // float4_e2m1: 2.0 is 0x4, 0.0 is 0x0, -2.0 is 0xC.
+    assert_eq!(out[0] & 0x0F, 0x4);
+    assert_eq!(out[0] >> 4, 0x0);
+    assert_eq!(out[1] & 0x0F, 0xC);
+    assert_eq!(out[1] >> 4, 0x4);
+}
+
+// ── Surveys ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_affine_scheme_is_gated_only_on_the_infinity_its_multiply_can_reach() {
+    // float8_e4m3 has a NaN and no infinity. An affine scheme cannot produce a NaN — a
+    // finite non-zero scale times an integer difference — but it can overflow to an
+    // infinity, so exactly one of the two questions is asked.
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(1e38, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![2], &scheme, &[]);
+
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float8E4M3)).unwrap()
+    else {
+        panic!("a target without an infinity gates an affine scheme");
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::NonFiniteValues {
+            nan: false,
+            infinity: true
+        }]
+    );
+
+    // 1e38 * 1 is finite; 1e38 * 100 is not.
+    assert!(survey.survey(&[&[&[1u8, 0]]]).is_ok());
+    let refused = survey.survey(&[&[&[1u8, 100]]]).unwrap_err();
+    assert!(
+        matches!(&refused, Error::NonFiniteNotRepresentable { index, .. } if *index == vec![1]),
+        "got {refused:?}"
+    );
+}
+
+#[test]
+fn mxfp_storage_that_holds_a_nan_gates_on_it() {
+    // The one scheme whose storage can carry a NaN: MXFP over a float8 type. A float6
+    // target has neither a NaN nor an infinity, so both questions are asked.
+    let scheme = QuantizationDescriptor::Mxfp(Mxfp::new(0, 16, 1).unwrap());
+    let source = quantized(ElementType::Float8E4M3, vec![16], &scheme, &[1]);
+    let mut data = vec![0x38u8; 16]; // 1.0
+    let scales = vec![127u8]; // 2^0
+
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float6E2M3)).unwrap()
+    else {
+        panic!("a float6 target gates on both values");
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::NonFiniteValues {
+            nan: true,
+            infinity: true
+        }]
+    );
+    assert!(survey.survey(&[&[&data, &scales]]).is_ok());
+
+    data[5] = 0x7F; // float8_e4m3's canonical NaN
+    let refused = survey.survey(&[&[&data, &scales]]).unwrap_err();
+    assert!(
+        matches!(&refused, Error::NonFiniteNotRepresentable { found, index } if *found == "a NaN" && *index == vec![5]),
+        "got {refused:?}"
+    );
+}
+
+#[test]
+fn nf4_needs_no_survey_even_for_a_target_with_neither_value() {
+    let scheme = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap());
+    let source = quantized(ElementType::Uint4, vec![8], &scheme, &[4]);
+    assert!(matches!(
+        plan(&source, &Target::element_type(ElementType::Float4E2M1)).unwrap(),
+        Planned::Ready(_)
+    ));
+}
+
+// ── Refusals, and data that contradicts its descriptor ────────────────────────
+
+#[test]
+fn a_partial_trailing_block_is_refused_with_the_contradiction_named() {
+    // `shape[axis] = 6` with `block_size = 4`: the specification requires a full block's
+    // storage at every outer position and the layout has nowhere to put it (#318).
+    for scheme in [
+        QuantizationDescriptor::PerBlockAffine(
+            PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
+        ),
+        QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap()),
+    ] {
+        let (dims, storage, scale_bytes) = match scheme {
+            QuantizationDescriptor::Nf4(_) => (vec![12u64], ElementType::Uint4, 2 * 4),
+            _ => (vec![6u64], ElementType::Int8, 2 * 4),
+        };
+        let source = quantized(storage, dims, &scheme, &[scale_bytes]);
+        let refused = plan(&source, &Target::element_type(ElementType::Float32)).unwrap_err();
+        assert!(
+            matches!(&refused, Error::UnsupportedConversion { reason, .. }
+                if reason.contains("partial trailing block")),
+            "got {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_whole_block_axis_is_what_makes_the_same_scheme_convertible() {
+    // The companion to the refusal above: eight elements in blocks of four is the case the
+    // two readings of § Padding agree on, and it converts.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![8], &scheme, &[2 * 4]);
+    assert!(matches!(
+        plan(&source, &Target::element_type(ElementType::Float32)).unwrap(),
+        Planned::Ready(_)
+    ));
+}
+
+#[test]
+fn a_target_that_is_not_a_float_type_is_refused() {
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(0.5, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![4], &scheme, &[]);
+    for target in [
+        ElementType::Int32,
+        ElementType::Uint8,
+        ElementType::Bool,
+        ElementType::Complex64,
+    ] {
+        let refused = plan(&source, &Target::element_type(target)).unwrap_err();
+        assert!(
+            matches!(refused, Error::UnsupportedConversion { .. }),
+            "{target} should be refused, got {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quantized_source_with_no_target_element_type_is_refused() {
+    // Moving a quantized tensor as it stands — a layout change with the scheme carried —
+    // is the quantized-to-quantized pass's business, not this one's.
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(0.5, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[]);
+    let refused = plan(&source, &Target::layout(LayoutDescriptor::ColMajor)).unwrap_err();
+    assert!(
+        matches!(&refused, Error::UnsupportedConversion { from, .. } if from.contains("quantized")),
+        "got {refused:?}"
+    );
+}
+
+#[test]
+fn a_parameter_buffer_of_the_wrong_size_is_refused_at_plan_time() {
+    // One scale per channel, and this table declares room for three of them on a
+    // two-channel axis. Refused from the buffer table alone, before a destination is
+    // allocated.
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[3 * 4]);
+    let refused = plan(&source, &Target::element_type(ElementType::Float32)).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::ParameterBufferSize {
+                buffer: 1,
+                role: "scale",
+                expected: 8,
+                found: 12
+            }
+        ),
+        "got {refused:?}"
+    );
+}
+
+#[test]
+fn a_storage_type_the_scheme_forbids_is_rejected() {
+    // Per-block affine permits int8 and narrower; int16 is per-channel's business.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(0, 2, 1, ElementType::Float32).unwrap(),
+    );
+    let source = quantized(ElementType::Int16, vec![4], &scheme, &[2 * 4]);
+    let refused = plan(&source, &Target::element_type(ElementType::Float32)).unwrap_err();
+    assert!(matches!(refused, Error::Core(_)), "got {refused:?}");
+}
+
+#[test]
+fn parameter_values_that_contradict_their_scheme_are_invalid_data() {
+    let scheme = QuantizationDescriptor::PerChannelAffine(
+        PerChannelAffine::new_asymmetric(0, 1, 2).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[2 * 4, 2 * 4]);
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("no survey is needed");
+    };
+    let data = vec![1u8, 2, 3, 4];
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+
+    for (scales, zero_points, role, slot) in [
+        // A scale that is zero, not finite, or a NaN.
+        (f32_bytes(&[1.0, 0.0]), i32_bytes(&[0, 0]), "scale", 1),
+        (
+            f32_bytes(&[f32::INFINITY, 1.0]),
+            i32_bytes(&[0, 0]),
+            "scale",
+            0,
+        ),
+        (f32_bytes(&[f32::NAN, 1.0]), i32_bytes(&[0, 0]), "scale", 0),
+        // A zero point outside int8's range: no element could have been quantized
+        // against it.
+        (
+            f32_bytes(&[1.0, 1.0]),
+            i32_bytes(&[0, 300]),
+            "zero point",
+            1,
+        ),
+    ] {
+        let failed = ready
+            .run(
+                &[&[&data, &scales, &zero_points]],
+                &mut [&mut [out.as_mut_slice()]],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failed, Error::InvalidQuantizationParameter { role: r, slot: s, .. }
+                if *r == role && *s == slot),
+            "got {failed:?}"
+        );
+    }
+}
+
+#[test]
+fn an_mxfp_reserved_scale_byte_is_invalid_data() {
+    // 0x00 and 0xFF are float8_e8m0's reserved patterns, which `mxfp.md` forbids in a
+    // scale buffer — and which would otherwise decode to zero and to an infinity.
+    let scheme = QuantizationDescriptor::Mxfp(Mxfp::new(0, 16, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![16], &scheme, &[1]);
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("no survey is needed");
+    };
+    let data = vec![1u8; 16];
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    for reserved in [0x00u8, 0xFF] {
+        let failed = ready
+            .run(&[&[&data, &[reserved]]], &mut [&mut [out.as_mut_slice()]])
+            .unwrap_err();
+        assert!(
+            matches!(failed, Error::InvalidQuantizationParameter { slot: 0, .. }),
+            "got {failed:?} for {reserved:#04X}"
+        );
+    }
+}
+
+#[test]
+fn an_nf4_scale_of_zero_is_an_all_zero_block_and_not_an_error() {
+    // NF4's scale is a block's absolute maximum, so zero is its valid encoding of an
+    // all-zero block — where an affine scale of zero is invalid. A negative one is not.
+    let scheme = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap());
+    let source = quantized(ElementType::Uint4, vec![8], &scheme, &[4]);
+    let data = nibbles(&[15, 15, 15, 15, 15, 15, 15, 15]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &f32_bytes(&[0.0])],
+    );
+    assert_eq!(f32_at(&out, 0), 0.0);
+
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("no survey is needed");
+    };
+    let mut dest = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    let failed = ready
+        .run(
+            &[&[&data, &f32_bytes(&[-1.0])]],
+            &mut [&mut [dest.as_mut_slice()]],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            failed,
+            Error::InvalidQuantizationParameter { role: "scale", .. }
+        ),
+        "got {failed:?}"
+    );
+}
+
+// ── Invariants ────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_empty_quantized_tensor_converts_to_nothing() {
+    // ADR-007's empty quantization axis: no blocks, a zero-byte scale buffer, and no
+    // element to dequantize.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![0, 3], &scheme, &[0]);
+    let (out, ready) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&[], &[]],
+    );
+    assert!(out.is_empty());
+    assert_eq!(ready.destinations(0)[0].byte_size, 0);
+}
+
+#[test]
+fn work_items_partition_the_output() {
+    // § 6's invariant on this path: driving the items in pieces produces the same bytes as
+    // one run, and the reports sum.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(1, 16, 1, ElementType::Float32).unwrap(),
+    );
+    // Over one work item's worth of output: 256 KiB is what a plan aims at per item.
+    let blocks = 16 * 1024;
+    let source = quantized(ElementType::Int8, vec![16, 16384], &scheme, &[blocks * 4]);
+    let data: Vec<u8> = (0..16 * 16384).map(|i| (i % 251) as u8).collect();
+    let scales = f32_bytes(&(0..blocks).map(|b| 1.0 + b as f32).collect::<Vec<_>>());
+
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("no survey is needed");
+    };
+    let (whole, report) = run(&ready, &[&data, &scales]);
+    assert!(ready.work_item_count() > 1, "this plan should partition");
+
+    let mut piecewise = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    let mut total = RunReport::default();
+    for item in 0..ready.work_item_count() {
+        total = total.combine(
+            ready
+                .run_range(
+                    &[&[&data, &scales]],
+                    &mut [&mut [piecewise.as_mut_slice()]],
+                    item..item + 1,
+                )
+                .unwrap(),
+        );
+    }
+    assert_eq!(piecewise.as_slice(), whole.as_slice());
+    assert_eq!(total, report);
+}
+
+#[cfg(feature = "rayon")]
+#[test]
+fn a_parallel_run_is_byte_identical_to_a_serial_one() {
+    let scheme = QuantizationDescriptor::PerChannelAffine(
+        PerChannelAffine::new_asymmetric(0, 1, 2).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![64, 512], &scheme, &[64 * 4, 64 * 4]);
+    let data: Vec<u8> = (0..64 * 512).map(|i| (i % 253) as u8).collect();
+    let scales = f32_bytes(&(0..64).map(|c| 0.5 + c as f32).collect::<Vec<_>>());
+    let zero_points = i32_bytes(&(0..64).map(|c| c - 32).collect::<Vec<_>>());
+
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    else {
+        panic!("no survey is needed");
+    };
+    let (serial, _) = run(&ready, &[&data, &scales, &zero_points]);
+    let mut parallel = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    ready
+        .run_parallel(
+            &[&[&data, &scales, &zero_points]],
+            &mut [&mut [parallel.as_mut_slice()]],
+        )
+        .unwrap();
+    assert_eq!(parallel.as_slice(), serial.as_slice());
+}
