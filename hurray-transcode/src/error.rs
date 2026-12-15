@@ -357,6 +357,51 @@ pub enum Error {
         index: Vec<u64>,
     },
 
+    /// A quantization-parameter buffer's declared size is not the one its scheme
+    /// requires: one entry per channel, per block, or — for the scale and zero-point
+    /// arrays sharing one buffer entry — room for both end to end
+    /// (`quantization.md § Buffer Table Placement Rules`).
+    ///
+    /// Raised at plan time, from the buffer table alone, so a conversion whose metadata
+    /// cannot hold its own parameters is refused before a caller allocates anything.
+    #[error(
+        "the {role} buffer (index {buffer}) holds {found} bytes, where its quantization \
+         scheme requires {expected}"
+    )]
+    ParameterBufferSize {
+        /// Index in the source's buffer table.
+        buffer: usize,
+        /// Which array: `"scale"` or `"zero point"`.
+        role: &'static str,
+        /// Bytes the scheme requires — exactly, unless the two arrays share the entry.
+        expected: usize,
+        /// Bytes the handle declares.
+        found: usize,
+    },
+
+    /// A quantization-parameter value contradicts its scheme: a scale that is zero, not
+    /// finite, or negative where the scheme defines it as a magnitude, a zero point
+    /// outside the storage type's range, or a reserved `float8_e8m0` pattern in an MXFP
+    /// scale buffer.
+    ///
+    /// The payload contradicts its descriptor, so this is *invalid data* and not a
+    /// refusal: the remedy is a repair, not a different target (ADR-044 § 13). It is
+    /// raised before any destination is written, which is what the specification's licence
+    /// to defer the per-element parameter check "to the first dequantization attempt"
+    /// allows.
+    #[error(
+        "the {role} at index {slot} of buffer {buffer} is not a value its quantization \
+         scheme permits"
+    )]
+    InvalidQuantizationParameter {
+        /// Index in the source's buffer table.
+        buffer: usize,
+        /// Which array: `"scale"` or `"zero point"`.
+        role: &'static str,
+        /// The entry's position in that array — a channel index, or a block index.
+        slot: u64,
+    },
+
     /// Everything `hurray-core` rejects: an invalid descriptor, an invalid layout for a
     /// shape, address arithmetic that overflows.
     #[error(transparent)]
