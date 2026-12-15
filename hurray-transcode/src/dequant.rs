@@ -33,7 +33,8 @@
 
 use hurray_core::descriptor::TensorDescriptor;
 use hurray_core::{
-    validate_axis, validate_buffer_placement, ElementType, QuantizationDescriptor, Shape, NF4_LUT,
+    validate_axis, validate_buffer_placement, ElementType, Mxfp, QuantizationDescriptor, Shape,
+    NF4_LUT,
 };
 
 use crate::cast::{value_form, FloatRepr, Gate, IntRepr, Storage, ValueForm};
@@ -217,10 +218,10 @@ impl Array {
                 // "widened losslessly" requires.
                 repr.decode(u64::from(u32::from_le_bytes(raw))) as f32
             }
-            // `2^(e - 127)` is the `float32` whose exponent field is `e` and whose
-            // significand is zero — exact for every `e` in `[1, 254]`, and
-            // `validate_params` has refused `0x00` and `0xFF`.
-            Entry::SharedExponent => f32::from_bits(u32::from(bytes[0]) << 23),
+            // The format's own encoding, read through `hurray-core` rather than
+            // re-derived here: `validate_params` has refused the two reserved patterns it
+            // is not defined for.
+            Entry::SharedExponent => Mxfp::scale_value(bytes[0]),
             Entry::ZeroPoint => unreachable!("a zero-point array read as a scale"),
         }
     }

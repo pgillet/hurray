@@ -63,6 +63,12 @@ workspace share one version and are released together.
   instead; and that a shared parameter buffer entry cannot satisfy its own "both arrays
   start at byte offset 0" ([#320](https://github.com/pgillet/hurray/issues/320)).
 
+  `hurray-core` gains `Mxfp::scale_value(byte)`, the shared exponent's own encoding —
+  `2^(e - 127)`, assembled as a bit pattern and therefore exact on every host. It belongs
+  there rather than in the conversion loop for the reason `rust-reference.md` gives: a
+  second implementation of the format's arithmetic living beside the first is the failure
+  that rule prevents.
+
   [Dequantizing a Tensor](docs/cookbook/dequantizing-tensors.md),
   `cargo run --example dequantization -p hurray-transcode`, and the
   [conversion matrix](docs/impl/transcode-matrix.md).
