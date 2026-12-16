@@ -768,7 +768,7 @@ impl Work {
     pub(crate) fn value_depends_on_index(&self) -> bool {
         match self {
             Work::Move | Work::Cast(_) => false,
-            Work::Dequantize(dequant) => dequant.surveys_parameters(),
+            Work::Dequantize(dequant) => dequant.value_depends_on_index(),
         }
     }
 }

@@ -505,9 +505,32 @@ impl Dequant {
         })
     }
 
-    /// Whether this scheme's parameters live in buffers, and therefore need a survey.
+    /// Whether this scheme's parameter *values* live in buffers, and therefore need a
+    /// survey to establish that they are values the scheme permits.
     pub(crate) fn surveys_parameters(&self) -> bool {
         matches!(self.params, Params::Indexed { .. })
+    }
+
+    /// Whether an element's value is selected by its logical **index** as well as by the
+    /// element it stores — which is what decides whether one stored quantum shared by
+    /// several indices is one value or several
+    /// ([`crate::remap::Work::value_depends_on_index`]).
+    ///
+    /// A different question from [`Dequant::surveys_parameters`], and deliberately its own
+    /// method although every scheme this version supports answers both the same way: a
+    /// scheme keeps its parameters in buffers *because* it has one per channel or per
+    /// block, so today "surveyed" and "index-selected" coincide. They are not the same
+    /// property — a future scheme could carry per-index parameters inline, or buffered
+    /// parameters that apply uniformly — and conflating them would make whichever one
+    /// stopped being true the harder to find.
+    pub(crate) fn value_depends_on_index(&self) -> bool {
+        match &self.params {
+            // One pair for the whole tensor: the index selects nothing.
+            Params::Tensor { .. } => false,
+            // The slot is computed from the index (`slot_of`), so two indices sharing a
+            // stored quantum need not share a value.
+            Params::Indexed { .. } => true,
+        }
     }
 
     /// Establishes that each parameter array **fits** the buffer it was given.
