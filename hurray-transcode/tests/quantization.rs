@@ -746,13 +746,13 @@ fn a_collapse_asks_for_logical_equality_of_the_dequantized_values() {
 }
 
 #[test]
-fn a_collapse_keeps_signed_zeros_distinct_and_treats_every_nan_as_one_value() {
-    // Two rules from the same section, and they pull in opposite directions.
-    //
-    // **Signed zeros are distinct values**, so `-0.0` beside `+0.0` does not repeat — a
-    // comparison written as `==` would call them equal and collapse away the sign. A
-    // negative scale is what produces one here: 0.5 * -0 is -0.0, and the quantum -0 does
-    // not exist in two's complement, so the two rows differ by the *scale's* sign.
+fn a_negative_scale_produces_a_negative_zero_and_every_nan_collapses_as_one_value() {
+    // **A negative zero is a value a dequantization reaches**, which is what makes the
+    // signed-zero half of logical equality more than theoretical: the quantum `-0` does
+    // not exist in two's complement, so a negative *scale* is the way there. Whether two
+    // such zeros of opposite sign may be collapsed together is
+    // `a_collapse_over_zeros_is_refused_when_the_scales_differ_in_sign` below — this half
+    // only establishes that the value arrives, sign intact.
     let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(-0.5, 0).unwrap());
     let source = quantized(ElementType::Int8, vec![2], &scheme, &[]);
     let (out, _) = convert(
@@ -1143,4 +1143,138 @@ fn a_parameter_count_beyond_this_host_is_refused_rather_than_overflowing() {
         ),
         "got {refused:?}"
     );
+}
+
+#[test]
+fn a_broadcast_source_whose_scale_varies_along_the_axis_is_not_one_value() {
+    // The storage broadcasts axis 0 — one stored quantum per column, shared by both rows —
+    // while the scheme scales each row differently, so the *logical* values along that
+    // axis differ. A target that broadcasts the same axis can hold only one of them, so
+    // the conversion must be refused rather than silently keeping the first.
+    //
+    // The shortcut this guards against is a real one and was taken: a source that
+    // broadcasts the axis the target collapses holds a single stored element along it, and
+    // for a move or a cast that is a single value. It is not, when the value depends on the
+    // index as well as on the element.
+    let scales = f32_bytes(&[1.0, 10.0]);
+    let data = vec![1u8, 2];
+    let refused = collapse_a_broadcast_source(&data, &scales).unwrap_err();
+    assert!(
+        matches!(&refused, Error::RepetitionNotHeld { dim: 0, index } if *index == vec![1, 0]),
+        "got {refused:?}"
+    );
+
+    // Equal scales make the values equal, and then the collapse is exactly what it claims.
+    let uniform = f32_bytes(&[7.0, 7.0]);
+    assert!(collapse_a_broadcast_source(&data, &uniform).is_ok());
+}
+
+#[test]
+fn materialising_a_broadcast_quantized_source_applies_each_channel_s_own_scale() {
+    // The other direction of the same descriptor: the storage broadcasts axis 0 and the
+    // target does not, so one stored quantum becomes one value per channel — which is the
+    // behaviour that makes the collapse above a refusal rather than a no-op.
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
+    let handle = |n: u64| {
+        BufferHandle::new(
+            n,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()
+    };
+    let source = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Int8,
+        Shape::new(vec![2, 2]).unwrap(),
+        0,
+        LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1])),
+        vec![handle(2), handle(2 * 4)],
+        Some(scheme.encode_to_vec()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let data = vec![1u8, 2];
+    let scales = f32_bytes(&[1.0, 10.0]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(LayoutDescriptor::RowMajor),
+        &[&data, &scales],
+    );
+    assert_eq!(
+        (0..4).map(|i| f32_at(&out, i)).collect::<Vec<_>>(),
+        vec![1.0, 2.0, 10.0, 20.0]
+    );
+}
+
+#[test]
+fn a_collapse_over_zeros_is_refused_when_the_scales_differ_in_sign() {
+    // Zero quanta under scales of opposite sign: every value is a zero, and the two rows'
+    // zeros differ in *sign*. `data-model.md § Logical Value and Logical Equality` makes
+    // those distinct values, so the collapse is refused — where a comparison written as
+    // `==` would have called them equal and collapsed the sign away.
+    let signed = f32_bytes(&[0.5, -0.5]);
+    let zeros = vec![0u8, 0];
+    let refused = collapse_a_broadcast_source(&zeros, &signed).unwrap_err();
+    assert!(
+        matches!(&refused, Error::RepetitionNotHeld { dim: 0, .. }),
+        "got {refused:?}"
+    );
+
+    // Same sign, same zero, one value: collapsing is value-preserving.
+    let same = f32_bytes(&[0.5, 0.25]);
+    assert!(collapse_a_broadcast_source(&zeros, &same).is_ok());
+}
+
+/// A 2×2 per-channel tensor whose *storage* broadcasts axis 0, dequantized into a target
+/// that broadcasts the same axis. Returns what the survey says.
+fn collapse_a_broadcast_source(data: &[u8], scales: &[u8]) -> Result<(), Error> {
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
+    let broadcast = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    let handle = |n: u64| {
+        BufferHandle::new(
+            n,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()
+    };
+    let source = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Int8,
+        Shape::new(vec![2, 2]).unwrap(),
+        0,
+        broadcast.clone(),
+        vec![handle(2), handle(2 * 4)],
+        Some(scheme.encode_to_vec()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let Planned::NeedsSurvey(survey) = plan(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(broadcast),
+    )
+    .unwrap() else {
+        panic!("collapsing an axis whose values may differ is survey-gated");
+    };
+    assert!(
+        survey
+            .questions()
+            .contains(&SurveyQuestion::BroadcastRepetition { axes: vec![0] }),
+        "the collapsed axis must be surveyed even though the storage broadcasts it: {:?}",
+        survey.questions()
+    );
+    survey.survey(&[&[data, scales]]).map(|_| ())
 }

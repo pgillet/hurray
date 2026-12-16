@@ -756,6 +756,21 @@ impl Work {
     pub(crate) fn moves_bytes_unchanged(&self) -> bool {
         matches!(self, Work::Move)
     }
+
+    /// Whether an element's value depends on **where** it is as well as on what it stores.
+    ///
+    /// True only for a dequantization whose scheme keeps its parameters in buffers: the
+    /// scale and zero point are selected by the logical index, so two indices sharing one
+    /// stored quantum need not share a value. A move, a cast and a per-tensor
+    /// dequantization are functions of the stored element alone, which is what lets
+    /// [`Remap::collapsed_axes`] treat a broadcast source as a single value along the axis
+    /// it broadcasts.
+    pub(crate) fn value_depends_on_index(&self) -> bool {
+        match self {
+            Work::Move | Work::Cast(_) => false,
+            Work::Dequantize(dequant) => dequant.surveys_parameters(),
+        }
+    }
 }
 
 /// What a survey reads per element, with the work kind already resolved.
@@ -992,14 +1007,28 @@ impl Remap {
     /// source holds along it, never on how the source addresses them. Only the **target**
     /// needs a stride vector here — a zero stride is the whole collapse mechanism, and no
     /// other layout has one — while the source's form matters for exactly one shortcut:
-    /// an affine source with a zero stride on the same axis already holds one value there,
-    /// so there is nothing to establish. Every other source addresses each index
-    /// distinctly, so only the data can say whether the values repeat, and the axis must
-    /// go to the survey.
+    /// an affine source with a zero stride on the same axis stores one *element* there,
+    /// and where an element's value is a function of that element alone, one element is
+    /// one value. Every other source addresses each index distinctly, so only the data can
+    /// say whether the values repeat, and the axis goes to the survey.
     ///
-    /// Reading this off `src_strides.is_some()` instead was a silent value loss: a tiled
-    /// `[[1, 2], [3, 4]]` into a target with strides `[0, 1]` planned as `Ready` and
-    /// produced `[[1, 2]]`, discarding 3 and 4.
+    /// # The shortcut has been wrong twice, both times the same way
+    ///
+    /// Each time, something that identifies *storage* was read as if it identified
+    /// *values*:
+    ///
+    /// - Reading the shortcut off `src_strides.is_some()` lost values outright: a tiled
+    ///   `[[1, 2], [3, 4]]` into a target with strides `[0, 1]` planned as `Ready` and
+    ///   produced `[[1, 2]]`, discarding 3 and 4.
+    /// - Applying it to a **dequantization** whose parameters are indexed lost them again:
+    ///   a per-channel source with strides `[0, 1]`, quanta `[1, 2]` and scales
+    ///   `[1.0, 10.0]` denotes `[[1.0, 2.0], [10.0, 20.0]]`, and collapsing axis 0 silently
+    ///   published `[[1.0, 2.0], [1.0, 2.0]]`. One stored quantum, two values — because the
+    ///   scale is selected by the index ([`Work::value_depends_on_index`]).
+    ///
+    /// Both are regression-tested, and the rule the second one forced is the one stated
+    /// above: the shortcut needs *one element* **and** a value that depends on nothing
+    /// else.
     pub(crate) fn collapsed_axes(&self) -> Vec<u32> {
         // An empty tensor has no values, so there is no repetition to establish — and the
         // canonical strides of a shape with a zero extent carry a zero stride that is an
@@ -1017,8 +1046,18 @@ impl Remap {
             .filter(|&(k, &dst)| dst == 0 && self.dims[k] > 1)
             .filter(|&(k, _)| match &self.src_strides {
                 // The one source that needs no survey: it broadcasts the same axis, so it
-                // holds a single value along it by construction.
-                Some(src) => src[k] != 0,
+                // holds a single stored element along it — and where an element's value is
+                // a function of that element alone, one element is one value.
+                //
+                // Which is **not** so for a dequantization whose scheme keeps its
+                // parameters in buffers: the scale is selected by the logical index, so a
+                // single stored quantum broadcast along an axis stands for a different
+                // value at every channel or block along it. Taking the shortcut there
+                // silently wrote one of those values for all of them. Such an axis is
+                // surveyed like any other, and `verify_repetition` compares the values —
+                // which agree exactly when the parameters make them agree, as for an
+                // all-zero block or equal scales.
+                Some(src) => src[k] != 0 || self.work.value_depends_on_index(),
                 None => true,
             })
             .map(|(k, _)| k as u32)

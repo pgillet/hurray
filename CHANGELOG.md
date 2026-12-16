@@ -59,6 +59,14 @@ workspace share one version and are released together.
   supported, and a per-block affine scale may be `float16` or `bfloat16`, widened
   losslessly before the multiplication.
 
+  One shortcut in the broadcast machinery had to go with it. Collapsing an axis the source
+  *also* broadcasts needed no survey, on the ground that one stored element is one value —
+  true where an element's value is a function of that element alone, and false for a
+  dequantization whose parameters are indexed: a per-channel source with strides `[0, 1]`,
+  quanta `[1, 2]` and scales `[1.0, 10.0]` denotes `[[1.0, 2.0], [10.0, 20.0]]`, and the
+  shortcut published `[[1.0, 2.0], [1.0, 2.0]]`. Such an axis is now surveyed like any
+  other, and the repetition question is asked of the **values**.
+
   Three specification questions came out of implementing it, each raised rather than
   decided: where a per-block affine or NF4 **partial trailing block**'s mandatory padding
   sits, which no layout descriptor can address
