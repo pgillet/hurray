@@ -124,12 +124,17 @@
 //! and then a cast, so `float32` and `float64` are the only exact destinations.
 //!
 //! What a dequantization reads beyond the data is the scheme's own parameter buffers,
-//! which arrive in the same buffer table and are validated before any byte is written: a
-//! scale that is zero or not finite, a zero point outside the storage type's range and a
-//! reserved `float8_e8m0` pattern are **invalid data** rather than refusals. The survey
-//! question is the cast's, asked of the values the formula produces — an affine multiply
-//! can overflow to an infinity and MXFP's storage can hold a NaN, while NF4's grid
-//! produces neither — so only a target lacking one of those values gates at all.
+//! which arrive in the same buffer table. Whether they hold values their scheme permits —
+//! a scale that is neither zero nor infinite, a zero point inside the storage type's
+//! range, no reserved `float8_e8m0` pattern — is a question about *data*, so it is a
+//! **survey**, asked once for every scheme that keeps its parameters in buffers, which is
+//! every scheme but per-tensor affine. A failure there is **invalid data** rather than a
+//! refusal: nothing is wrong with the request, and the remedy is a repair. What every run
+//! still checks is that each array fits its buffer, which is what bounds the reads.
+//!
+//! The second question is the cast's, asked of the values the formula produces — an affine
+//! multiply can overflow to an infinity and MXFP's storage can hold a NaN, while NF4's
+//! grid produces neither — so only a target lacking one of those values raises it.
 //!
 //! Moving a quantized tensor *as it stands*, and the exact scheme promotions a consumer
 //! that implements one scheme needs, are the quantized-to-quantized pass's business and

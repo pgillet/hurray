@@ -43,14 +43,20 @@ workspace share one version and are released together.
   no survey at all while an MXFP8 tensor into a `float6` is gated on both values.
 
   A scheme's parameter buffers travel in the tensor's own buffer table and a run is handed
-  all of them. A parameter that contradicts its scheme — a scale that is zero or not
-  finite, a zero point outside the storage type's range, a reserved `float8_e8m0` pattern
-  — is **invalid data**, raised before any destination byte is written, through the new
-  `Error::InvalidQuantizationParameter`; a parameter buffer whose declared size is not the
-  one its scheme states is refused at plan time through the new
-  `Error::ParameterBufferSize`. NF4 is the one scheme for which a zero scale is valid,
-  being a block's absolute maximum. The scale and zero-point arrays sharing one buffer
-  entry is supported, and a per-block affine scale may be `float16` or `bfloat16`, widened
+  all of them. Whether they hold values their scheme permits is a question about data, so
+  it is a **survey** — the new `SurveyQuestion::QuantizationParameters`, asked by every
+  scheme that keeps its parameters in buffers, which is every one but per-tensor affine. A
+  scale that is zero or not finite, a zero point outside the storage type's range or a
+  reserved `float8_e8m0` pattern is **invalid data** through the new
+  `Error::InvalidQuantizationParameter`: nothing is wrong with the request, and the remedy
+  is a repair. Paid once rather than per run — a caller driving the work items itself would
+  otherwise re-read every scale for every item, which grows with the tensor — while every
+  run still checks the cheap half, that each array fits its buffer. A parameter buffer
+  whose *declared* size is not the one its scheme states is refused at plan time through
+  the new `Error::ParameterBufferSize`, and one whose span this host cannot address through
+  `Error::BeyondHostLimit`. NF4 is the one scheme for which a zero scale is valid, being a
+  block's absolute maximum. The scale and zero-point arrays sharing one buffer entry is
+  supported, and a per-block affine scale may be `float16` or `bfloat16`, widened
   losslessly before the multiplication.
 
   Three specification questions came out of implementing it, each raised rather than

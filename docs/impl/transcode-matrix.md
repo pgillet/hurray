@@ -141,14 +141,17 @@ Quantization parameters are always derived from the data through a survey, never
 descriptor's advisory statistics (§ 8). A caller that supplies its own range gets saturation
 rather than an error, and the run reports how many elements saturated (§ 9).
 
-A dequantization reads its scheme's parameter buffers alongside the data, and a parameter
-value that contradicts its scheme — a scale that is zero or not finite, a zero point outside
-the storage type's range, a reserved `float8_e8m0` pattern — is **invalid data** raised
-before any destination byte is written, not a refusal: nothing is wrong with the request.
+A dequantization reads its scheme's parameter buffers alongside the data, and whether those
+hold values the scheme permits is **survey-gated**: every scheme but per-tensor affine keeps
+its parameters in buffers, so every one of them asks that question before a destination is
+touched. A scale that is zero or not finite, a zero point outside the storage type's range
+or a reserved `float8_e8m0` pattern is **invalid data** rather than a refusal — nothing is
+wrong with the request, and the remedy is a repair.
 `quantization/per-channel-affine.md § Validity Constraints` licenses exactly that placement,
 permitting a reader to defer the per-element parameter check "to the first dequantization
-attempt". NF4 is the one scheme for which a zero scale is valid, being a block's absolute
-maximum.
+attempt", and the cost is why it is a survey: one pass over the parameters, paid once
+instead of on every call. NF4 is the one scheme for which a zero scale is valid, being a
+block's absolute maximum.
 
 ## Sharding and composition
 

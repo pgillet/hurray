@@ -1345,10 +1345,19 @@ impl Remap {
             // dequantized values, bitwise — which keeps a repeated NaN repeating, as the
             // byte comparison does for every other source.
             let repeats = match (&self.work, self.src.width) {
-                (Work::Dequantize(dequant), _) => {
-                    dequant.value(data, src, a, &idx).to_bits()
-                        == dequant.value(data, src, b, &kept).to_bits()
-                }
+                (Work::Dequantize(dequant), _) => logically_equal(
+                    dequant.value(data, src, a, &idx),
+                    dequant.value(data, src, b, &kept),
+                ),
+                // A move or a cast compares **encodings**, which `data-model.md`
+                // § Logical Value and Logical Equality makes *stronger* than logical
+                // equality: two NaNs with different payloads are one value and two
+                // encodings, so a collapse whose discarded elements differ only in a NaN's
+                // payload or sign is refused although it would have been value-preserving.
+                // Conservative in the safe direction — a refusal, never a wrong value —
+                // and the remedy needs the source's value form here, which a `Remap`
+                // does not carry ([#322](https://github.com/pgillet/hurray/issues/322)).
+                // The dequantization arm above is exact because it has the value already.
                 (_, ElementWidth::Bytes(bytes)) => {
                     let eb = bytes as usize;
                     data[a..a + eb] == data[b..b + eb]
@@ -1491,6 +1500,26 @@ impl Remap {
             idx[k] += 1;
         }
     }
+}
+
+/// Whether two dequantized values are **one logical value**, which is what makes
+/// collapsing a broadcast axis over them value-preserving.
+///
+/// Neither `==` nor bit equality, and `data-model.md § Logical Value and Logical Equality`
+/// is why both would be wrong:
+///
+/// - a positive and a negative zero are **distinct** values, which `==` calls equal;
+/// - all NaNs are **one** value whatever their sign or payload, which bit equality calls
+///   distinct.
+///
+/// Bits, or both NaN, is exactly the relation that section defines. Whether two NaNs
+/// reaching here differ in bits at all is the host's business — this crate's arithmetic
+/// drops a NaN's payload, so only its sign can vary, and whether a `float32` multiply
+/// preserves that sign is implementation-defined. The rule holds either way, which is the
+/// point of stating it over values rather than over encodings.
+#[inline]
+fn logically_equal(one: f64, other: f64) -> bool {
+    one.to_bits() == other.to_bits() || (one.is_nan() && other.is_nan())
 }
 
 /// Decodes a flat row-major position into a multi-dimensional index over `dims`.
@@ -1683,6 +1712,33 @@ mod tests {
     /// Which layout pairs take which execution path. A new path, or a path that stops being
     /// reachable, shows up here rather than as a quiet loss of coverage (rule 3 in this
     /// module's maintenance notes).
+    /// The relation `data-model.md § Logical Value and Logical Equality` defines, checked
+    /// directly: the plumbing test for it cannot cover the NaN arm on a host whose
+    /// `float32` multiply canonicalises a NaN's sign, and the rule is the same either way.
+    #[test]
+    fn logical_equality_is_neither_numeric_nor_bitwise() {
+        // Distinct values that `==` would call equal.
+        assert!(!logically_equal(0.0, -0.0));
+        assert!(!logically_equal(-0.0, 0.0));
+
+        // One value that bit equality would call distinct: every NaN, whatever its sign
+        // or payload.
+        assert!(logically_equal(f64::NAN, -f64::NAN));
+        assert!(logically_equal(
+            f64::from_bits(0x7FF8_0000_0000_0001),
+            f64::from_bits(0xFFF8_0000_DEAD_BEEF)
+        ));
+
+        // Everything else is the ordinary answer.
+        assert!(logically_equal(0.0, 0.0));
+        assert!(logically_equal(-0.0, -0.0));
+        assert!(logically_equal(1.5, 1.5));
+        assert!(logically_equal(f64::INFINITY, f64::INFINITY));
+        assert!(!logically_equal(f64::INFINITY, f64::NEG_INFINITY));
+        assert!(!logically_equal(1.5, 1.5000000000000002));
+        assert!(!logically_equal(f64::NAN, f64::INFINITY));
+    }
+
     #[test]
     fn path_selection_is_explicit() {
         // Bulk copy: both layouts advance the last axis by one element, so a whole row of

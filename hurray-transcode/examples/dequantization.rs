@@ -166,16 +166,15 @@ fn refusals() -> Result<(), Error> {
     report(plan(&source, &Target::element_type(ElementType::Int16)));
 
     // A scale of zero is invalid *data* rather than a refusal: nothing is wrong with the
-    // request, and the remedy is a repair.
+    // request, and the remedy is a repair. The survey is where it surfaces — before a
+    // destination is allocated, let alone written.
     let scheme = QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1)?);
     let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[2 * 4]);
-    if let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32))? {
-        let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+    if let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float32))?
+    {
         let scales: Vec<u8> = [1.0f32, 0.0].iter().flat_map(|s| s.to_le_bytes()).collect();
-        report(ready.run(
-            &[&[&[1u8, 2, 3, 4], &scales]],
-            &mut [&mut [out.as_mut_slice()]],
-        ));
+        report(survey.survey(&[&[&[1u8, 2, 3, 4], &scales]]));
     }
     Ok(())
 }
@@ -227,9 +226,9 @@ fn dequantize(
 ) -> Result<Vec<u8>, Error> {
     let ready = match plan(source, &Target::element_type(to))? {
         Planned::Ready(ready) => ready,
-        // An affine or MXFP source converted into a format that lacks a NaN or an
-        // infinity is gated on the data; none of the examples above needs that, but the
-        // caller is the one who decides to pay for the pass.
+        // Every scheme that keeps its parameters in buffers surveys them — a scale that is
+        // zero or not finite is data, and no descriptor check could have caught it. The
+        // same call answers whichever other questions the target raises.
         Planned::NeedsSurvey(survey) => survey.survey(&[buffers])?,
     };
     let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
