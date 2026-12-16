@@ -1164,9 +1164,10 @@ fn a_broadcast_source_whose_scale_varies_along_the_axis_is_not_one_value() {
         "got {refused:?}"
     );
 
-    // Equal scales make the values equal, and then the collapse is exactly what it claims.
+    // Equal scales make the values equal, and then the collapse is exactly what it claims:
+    // one row standing for both, holding the values both rows denote.
     let uniform = f32_bytes(&[7.0, 7.0]);
-    assert!(collapse_a_broadcast_source(&data, &uniform).is_ok());
+    assert_eq!(collapsed_row(&data, &uniform), vec![7.0, 14.0]);
 }
 
 #[test]
@@ -1227,14 +1228,21 @@ fn a_collapse_over_zeros_is_refused_when_the_scales_differ_in_sign() {
         "got {refused:?}"
     );
 
-    // Same sign, same zero, one value: collapsing is value-preserving.
+    // Same sign, same zero, one value: collapsing is value-preserving, and the zero it
+    // keeps is the positive one both rows denote.
     let same = f32_bytes(&[0.5, 0.25]);
-    assert!(collapse_a_broadcast_source(&zeros, &same).is_ok());
+    let kept = collapsed_row(&zeros, &same);
+    assert_eq!(kept, vec![0.0, 0.0]);
+    assert!(
+        kept.iter().all(|z| z.is_sign_positive()),
+        "0.5 * 0 and 0.25 * 0 are both +0.0"
+    );
 }
 
 /// A 2×2 per-channel tensor whose *storage* broadcasts axis 0, dequantized into a target
-/// that broadcasts the same axis. Returns what the survey says.
-fn collapse_a_broadcast_source(data: &[u8], scales: &[u8]) -> Result<(), Error> {
+/// that broadcasts the same axis. Returns the surveyed plan, so a caller can run an
+/// accepted collapse and read what it wrote.
+fn collapse_a_broadcast_source(data: &[u8], scales: &[u8]) -> Result<ReadyPlan, Error> {
     let scheme =
         QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
     let broadcast = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
@@ -1276,5 +1284,14 @@ fn collapse_a_broadcast_source(data: &[u8], scales: &[u8]) -> Result<(), Error> 
         "the collapsed axis must be surveyed even though the storage broadcasts it: {:?}",
         survey.questions()
     );
-    survey.survey(&[&[data, scales]]).map(|_| ())
+    survey.survey(&[&[data, scales]])
+}
+
+/// Runs an accepted collapse and returns the one row it kept.
+fn collapsed_row(data: &[u8], scales: &[u8]) -> Vec<f32> {
+    let ready = collapse_a_broadcast_source(data, scales).expect("an accepted collapse");
+    let out = run(&ready, &[data, scales]).0;
+    // The cover is one row of two: a collapsed axis writes each repeat once.
+    assert_eq!(ready.destinations(0)[0].byte_size, 2 * 4);
+    (0..2).map(|i| f32_at(&out, i)).collect()
 }
