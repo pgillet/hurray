@@ -165,6 +165,9 @@ struct ScaleArray {
     /// a shared buffer entry puts the scales first
     /// (`quantization.md § Buffer Table Placement Rules` rule 3).
     base: usize,
+    /// Bytes every entry occupies together, derived once under a check so that no later
+    /// read has to multiply a count by a width again (see [`array_span`]).
+    span: usize,
     entry: ScaleEntry,
 }
 
@@ -184,6 +187,8 @@ enum ScaleEntry {
 #[derive(Debug, Clone, Copy)]
 struct ZeroPointArray {
     buffer: usize,
+    /// Bytes every entry occupies together. See [`ScaleArray::span`].
+    span: usize,
     /// Bytes from the buffer's start to the array's first entry. Zero, except where the
     /// two arrays share one buffer entry, which rule 3 makes the concatenation
     /// `[scales | zero_points]` — whose wording says both arrays start at offset 0, which
@@ -207,10 +212,17 @@ impl ScaleEntry {
 }
 
 impl ScaleArray {
-    /// Where entry `slot` starts.
+    /// Where entry `slot` starts. In bounds for every `slot` below the count the span was
+    /// derived from, which is what [`array_span`]'s check established.
     #[inline]
     fn at(&self, slot: u64) -> usize {
         self.base + self.entry.bytes() * slot as usize
+    }
+
+    /// One past the array's last byte.
+    #[inline]
+    const fn end(&self) -> usize {
+        self.base + self.span
     }
 
     /// The scale at `slot`, in the formula's `float32`.
@@ -240,10 +252,16 @@ impl ScaleArray {
 }
 
 impl ZeroPointArray {
-    /// Where entry `slot` starts.
+    /// Where entry `slot` starts. Bounded as [`ScaleArray::at`] is.
     #[inline]
     fn at(&self, slot: u64) -> usize {
         self.base + ZERO_POINT_BYTES * slot as usize
+    }
+
+    /// One past the array's last byte.
+    #[inline]
+    const fn end(&self) -> usize {
+        self.base + self.span
     }
 
     /// The zero point at `slot`, bounded as [`ScaleArray::read`]'s scale is.
@@ -342,33 +360,33 @@ impl Dequant {
             }
             QuantizationDescriptor::PerChannelAffine(q) => {
                 let axis = Self::axis(q.axis(), shape)?;
-                Ok(Params::indexed(
+                Params::indexed(
                     shape,
                     axis,
                     Grouping::Channel,
                     ScaleEntry::Float(scale_repr(q.scale_type())?),
                     q.scale_buffer_index(),
                     q.zero_point_buffer_index(),
-                ))
+                )
             }
             QuantizationDescriptor::PerBlockAffine(q) => {
                 let axis = Self::axis(q.axis(), shape)?;
                 q.validate_against_shape_axis(shape.dims()[axis])?;
                 Self::whole_blocks(shape.dims()[axis], q.block_size(), refuse)?;
-                Ok(Params::indexed(
+                Params::indexed(
                     shape,
                     axis,
                     Grouping::Blocks(u64::from(q.block_size())),
                     ScaleEntry::Float(scale_repr(q.scale_type())?),
                     q.scale_buffer_index(),
                     q.zero_point_buffer_index(),
-                ))
+                )
             }
             QuantizationDescriptor::Nf4(q) => {
                 let axis = Self::axis(q.axis(), shape)?;
                 q.validate_against_shape_axis(shape.dims()[axis])?;
                 Self::whole_blocks(shape.dims()[axis], q.block_size(), refuse)?;
-                Ok(Params::indexed(
+                Params::indexed(
                     shape,
                     axis,
                     Grouping::Blocks(u64::from(q.block_size())),
@@ -376,21 +394,21 @@ impl Dequant {
                     ScaleEntry::Float(FloatRepr::F32),
                     q.scale_buffer_index(),
                     None,
-                ))
+                )
             }
             QuantizationDescriptor::Mxfp(q) => {
                 let axis = Self::axis(q.axis(), shape)?;
                 // MXFP forbids a partial trailing block outright, so its own validation
                 // is the whole-block check the other two block schemes need separately.
                 q.validate_against_shape_axis(shape.dims()[axis])?;
-                Ok(Params::indexed(
+                Params::indexed(
                     shape,
                     axis,
                     Grouping::Blocks(u64::from(q.block_size())),
                     ScaleEntry::SharedExponent,
                     q.scale_buffer_index(),
                     None,
-                ))
+                )
             }
         }
     }
@@ -487,18 +505,50 @@ impl Dequant {
         })
     }
 
-    /// Establishes that the parameter buffers hold what their scheme requires.
+    /// Whether this scheme's parameters live in buffers, and therefore need a survey.
+    pub(crate) fn surveys_parameters(&self) -> bool {
+        matches!(self.params, Params::Indexed { .. })
+    }
+
+    /// Establishes that each parameter array **fits** the buffer it was given.
     ///
-    /// Called from every entry point that reads bytes, so a run or a survey either has
-    /// conforming parameters or has not started. The specification licenses exactly this:
-    /// a reader "MAY defer the per-element validity check on the scale and zero-point
-    /// arrays to the first dequantization attempt"
-    /// (`quantization/per-channel-affine.md § Validity Constraints`), which is where the
-    /// values are — they are data, and no descriptor check could have caught them.
+    /// `O(1)` per array, and checked on every call that reads bytes, because it is what
+    /// bounds every parameter read in the run loop: those index rather than `get`, and a
+    /// buffer shorter than its array would otherwise reach them.
+    pub(crate) fn validate_bounds(&self, buffers: &[&[u8]]) -> Result<()> {
+        let Params::Indexed {
+            scale, zero_point, ..
+        } = &self.params
+        else {
+            return Ok(());
+        };
+        array_bytes(buffers, scale.buffer, Role::Scale, scale.end())?;
+        if let Some(zero_point) = zero_point {
+            array_bytes(
+                buffers,
+                zero_point.buffer,
+                Role::ZeroPoint,
+                zero_point.end(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Establishes that the parameter *values* are ones their scheme permits.
     ///
-    /// The cost is one pass over the parameters, which is the element count divided by the
-    /// block size: a caller driving work items itself pays it per call.
-    pub(crate) fn validate_params(&self, buffers: &[&[u8]]) -> Result<()> {
+    /// A **survey**, and for the reason ADR-044 § 13 gives for every other data-level
+    /// check: this is one pass over the parameters — the element count divided by the
+    /// block size — and paying it on every run would tax the conforming case, quadratically
+    /// so for a caller driving the work items itself. The specification puts it exactly
+    /// here: a reader "MAY defer the per-element validity check on the scale and
+    /// zero-point arrays to the first dequantization attempt"
+    /// (`quantization/per-channel-affine.md § Validity Constraints`).
+    ///
+    /// What a run does afterwards is what ADR-044 § 4 says of any surveyed plan: against
+    /// the bytes surveyed it is exact, and against parameters mutated since it produces a
+    /// **wrong value** — never a read outside a buffer, which [`Dequant::validate_bounds`]
+    /// keeps true on every call.
+    pub(crate) fn validate_values(&self, buffers: &[&[u8]]) -> Result<()> {
         let Params::Indexed {
             count,
             scale,
@@ -512,7 +562,7 @@ impl Dequant {
             return Ok(());
         };
 
-        let scales = array_bytes(buffers, scale.buffer, Role::Scale, scale.at(*count))?;
+        let scales = array_bytes(buffers, scale.buffer, Role::Scale, scale.end())?;
         for slot in 0..*count {
             let invalid = match scale.entry {
                 // `0x00` and `0xFF` are reserved NaN patterns of `float8_e8m0`, and MXFP
@@ -552,7 +602,7 @@ impl Dequant {
             buffers,
             zero_point.buffer,
             Role::ZeroPoint,
-            zero_point.at(*count),
+            zero_point.end(),
         )?;
         for slot in 0..*count {
             let value = zero_point.read(buffers, slot);
@@ -665,7 +715,7 @@ impl Params {
         scale: ScaleEntry,
         scale_buffer: u32,
         zero_point_buffer: Option<u32>,
-    ) -> Self {
+    ) -> Result<Self> {
         let dims = shape.dims();
         let block_size = grouping.block_size();
         let mut strides = vec![0u64; dims.len()];
@@ -705,11 +755,29 @@ impl Params {
                     .fold(1u64, |acc, (_, &d)| acc.saturating_mul(d)),
             ),
         };
+        // Both spans are derived here, under a check: a shape may declare a parameter
+        // count whose byte span this host cannot address — and the planner reaches this
+        // *before* it proves the tensor's own addresses representable, so there is no
+        // earlier proof to lean on.
+        let scale_span = array_span(scale.bytes(), count, "a scale array's byte span")?;
+        let zero_point_span =
+            array_span(ZERO_POINT_BYTES, count, "a zero-point array's byte span")?;
         // The two arrays share one buffer entry exactly when both fields carry the same
         // index, and the buffer is then the concatenation `[scales | zero_points]`
         // (`quantization.md § Buffer Table Placement Rules` rule 3).
         let shared = zero_point_buffer == Some(scale_buffer);
-        Params::Indexed {
+        let base = if shared { scale_span } else { 0 };
+        // The concatenation has to fit too, and its sum is one more place a count can
+        // leave the host's address space.
+        if base.checked_add(zero_point_span).is_none() {
+            return Err(Error::BeyondHostLimit {
+                what: "a shared parameter buffer's byte span",
+                value: i128::try_from(base).unwrap_or(i128::MAX)
+                    + i128::try_from(zero_point_span).unwrap_or(i128::MAX),
+                limit: usize::MAX as i128,
+            });
+        }
+        Ok(Params::Indexed {
             axis,
             block_size,
             strides,
@@ -717,17 +785,15 @@ impl Params {
             scale: ScaleArray {
                 buffer: scale_buffer as usize,
                 base: 0,
+                span: scale_span,
                 entry: scale,
             },
             zero_point: zero_point_buffer.map(|buffer| ZeroPointArray {
                 buffer: buffer as usize,
-                base: if shared {
-                    scale.bytes() * count as usize
-                } else {
-                    0
-                },
+                base,
+                span: zero_point_span,
             }),
-        }
+        })
     }
 
     /// Checks the parameter buffers' **declared** sizes against the scheme's requirement,
@@ -739,26 +805,19 @@ impl Params {
     /// and is therefore checked as a lower bound.
     fn validate_sizes(&self, source: &TensorDescriptor) -> Result<()> {
         let Params::Indexed {
-            count,
-            scale,
-            zero_point,
-            ..
+            scale, zero_point, ..
         } = self
         else {
             return Ok(());
         };
-        let scales = scale.entry.bytes() * *count as usize;
-        let zero_points = ZERO_POINT_BYTES * *count as usize;
+        let scales = scale.span;
+        let zero_points = zero_point.map_or(0, |zp| zp.span);
         match zero_point {
             // Rule 3's shared entry, holding both arrays end to end. A lower bound,
             // because that rule asks only that the entry *accommodate* them.
-            Some(zp) if zp.buffer == scale.buffer => declares(
-                source,
-                scale.buffer,
-                Role::Scale,
-                scales + zero_points,
-                Bound::AtLeast,
-            ),
+            Some(zp) if zp.buffer == scale.buffer => {
+                declares(source, scale.buffer, Role::Scale, zp.end(), Bound::AtLeast)
+            }
             Some(zp) => {
                 declares(source, scale.buffer, Role::Scale, scales, Bound::Exactly)?;
                 declares(
@@ -772,6 +831,26 @@ impl Params {
             None => declares(source, scale.buffer, Role::Scale, scales, Bound::Exactly),
         }
     }
+}
+
+/// The byte span `count` entries of `entry_bytes` occupy, or a refusal where this host
+/// cannot address it.
+///
+/// `count` comes from the **shape** rather than from the index space (see
+/// [`Params::indexed`]), so it is bounded by what a descriptor may declare and not by what
+/// a buffer may hold: a rank-2 shape with one enormous channel axis reaches this with a
+/// span past `usize` while the tensor itself has few elements.
+fn array_span(entry_bytes: usize, count: u64, what: &'static str) -> Result<usize> {
+    let span = u64::try_from(entry_bytes)
+        .ok()
+        .and_then(|width| count.checked_mul(width))
+        .and_then(|span| usize::try_from(span).ok());
+    span.ok_or(Error::BeyondHostLimit {
+        what,
+        // Exact in `i128`: a `uint64` count times a width of at most four bytes.
+        value: i128::from(count) * i128::try_from(entry_bytes).unwrap_or(i128::MAX),
+        limit: usize::MAX as i128,
+    })
 }
 
 /// The buffer an array lives in, checked long enough to hold it.
@@ -905,6 +984,10 @@ mod tests {
     }
 
     fn indexed(dims: Vec<u64>, axis: usize, grouping: Grouping) -> Params {
+        indexed_or_err(dims, axis, grouping).expect("a span this host can address")
+    }
+
+    fn indexed_or_err(dims: Vec<u64>, axis: usize, grouping: Grouping) -> Result<Params> {
         Params::indexed(
             &Shape::new(dims).unwrap(),
             axis,

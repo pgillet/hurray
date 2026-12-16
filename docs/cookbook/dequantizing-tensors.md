@@ -78,8 +78,11 @@ let data = [16u8, 128, 240, 16, 128, 240];
 let scales: Vec<u8> = [0.01f32, 0.5].iter().flat_map(|s| s.to_le_bytes()).collect();
 let zero_points: Vec<u8> = [128i32, 16].iter().flat_map(|z| z.to_le_bytes()).collect();
 
-let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32))?
-else { panic!("an affine scheme into float32 needs no survey") };
+// A scheme whose parameters live in buffers surveys them first: whether a scale is a
+// scale is a question about *data*, and the survey is where this crate asks one.
+let Planned::NeedsSurvey(survey) = plan(&source, &Target::element_type(ElementType::Float32))?
+else { panic!("a per-channel scheme surveys its parameter arrays") };
+let ready = survey.survey(&[&[&data, &scales, &zero_points]])?;
 
 let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
 ready.run(
@@ -128,8 +131,10 @@ let source = TensorDescriptor::new(
     Some(scheme.encode_to_vec()), None, None, None,
 ).unwrap();
 
+// Per-tensor affine keeps its scale and zero point in the *descriptor*, so there is
+// nothing in a buffer to survey and the plan is ready as it stands.
 let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float64))?
-else { panic!("an affine scheme into float64 needs no survey") };
+else { panic!("a per-tensor scheme has no parameter buffers") };
 let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
 ready.run(&[&[&[3u8]]], &mut [&mut [out.as_mut_slice()]])?;
 
@@ -178,10 +183,11 @@ an axis or writing column-major does not move it.
 let data: Vec<u8> = [1i8, 2, 3, 4, 5, 6].iter().map(|q| *q as u8).collect();
 let scales: Vec<u8> = [1.0f32, 10.0].iter().flat_map(|s| s.to_le_bytes()).collect();
 
-let Planned::Ready(ready) = plan(
+let Planned::NeedsSurvey(survey) = plan(
     &source,
     &Target::element_type(ElementType::Float32).with_layout(LayoutDescriptor::ColMajor),
-)? else { panic!("no survey is needed") };
+)? else { panic!("the scale array is surveyed") };
+let ready = survey.survey(&[&[&data, &scales]])?;
 
 let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
 ready.run(&[&[&data, &scales]], &mut [&mut [out.as_mut_slice()]])?;
@@ -209,8 +215,9 @@ and which values a scheme can produce is a property of its arithmetic:
 | NF4 | no | no — the grid lies in `[-1, 1]`, so the product never exceeds the scale |
 | MXFP | only if its storage type has one (`float8_e4m3`, `float8_e5m2`) | yes, a shared exponent reaching `2^127` |
 
-So dequantizing NF4 into `float4_e2m1` is ready from the descriptors alone, while an MXFP8
-tensor into either `float6` asks about both values and refuses data carrying one. Clamping
+So dequantizing NF4 into `float4_e2m1` asks nothing about the *values* at all — only about
+its scale array, as every buffer-backed scheme does — while an MXFP8 tensor into either
+`float6` asks about both non-finite values as well, and refuses data carrying one. Clamping
 an infinity to the largest finite magnitude would substitute a value the target never
 declared, which is a loss belonging to the conversion rather than to the representation.
 
@@ -218,16 +225,24 @@ declared, which is a loss belonging to the conversion rather than to the represe
 
 A scale of zero, a scale that is not finite, a zero point outside the storage type's range,
 a reserved `float8_e8m0` pattern in an MXFP scale buffer: each is a value its scheme
-forbids, and none of them is visible in a descriptor. They are checked before any byte of a
-destination is written — which is exactly where `quantization.md` permits a reader to check
-them, deferring "the per-element validity check on the scale and zero-point arrays to the
-first dequantization attempt".
+forbids, and none of them is visible in a descriptor. Establishing that they conform is
+therefore a **survey** — `SurveyQuestion::QuantizationParameters`, asked whenever a scheme
+keeps its parameters in buffers, which is every scheme but per-tensor affine. The
+specification puts the check exactly there, permitting a reader to defer "the per-element
+validity check on the scale and zero-point arrays to the first dequantization attempt".
 
-The error says so: `InvalidQuantizationParameter` names the buffer, the array and the slot,
-and it is **invalid data** rather than a refused conversion. Nothing is wrong with the
-request; the remedy is a repair, not a different target. The cost is one pass over the
-parameters — the element count divided by the block size — paid per call to a run or a
-survey.
+It is one pass over the parameters — the element count divided by the block size — paid
+**once**, not per run. That is the whole reason it is a survey rather than a precondition
+of every call: a caller driving the work items itself would otherwise re-read every scale
+for every item, which grows with the tensor rather than staying beside it.
+
+What a run checks on every call is the cheap half: that each parameter array *fits* the
+buffer it was handed, which is what keeps every parameter read in bounds. Running a
+surveyed plan against parameters mutated since gets what any surveyed plan gets — a wrong
+value, never a read outside a buffer.
+
+The error names the buffer, the array and the slot, and it is **invalid data** rather than
+a refused conversion: nothing is wrong with the request, and the remedy is a repair.
 
 NF4 is the exception worth knowing: its scale is a block's absolute maximum, so **zero is
 valid** there and encodes an all-zero block, while a negative one is not.

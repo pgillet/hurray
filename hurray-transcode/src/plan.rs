@@ -266,11 +266,13 @@ impl Target {
     /// result, and a narrower float rounds it — exact into the first two, and lossy into
     /// the rest.
     ///
-    /// A dequantization is survey-gated on the same question a cast is, asked of the
-    /// values the formula produces: an affine scheme's multiply can overflow to an
-    /// infinity, MXFP's storage can hold a NaN, and NF4's grid can produce neither, so
-    /// only the first two are gated and only into a target that lacks the value in
-    /// question. A quantized source with **no** target element type is refused: moving one
+    /// A dequantization is survey-gated twice over. Every scheme that keeps its
+    /// parameters in buffers — all but per-tensor affine — asks
+    /// [`SurveyQuestion::QuantizationParameters`], because whether a scale is a scale is a
+    /// question about data. And the cast's own question is asked of the values the formula
+    /// produces: an affine scheme's multiply can overflow to an infinity, MXFP's storage
+    /// can hold a NaN, and NF4's grid can produce neither, so only the first two raise it
+    /// and only into a target that lacks the value in question. A quantized source with **no** target element type is refused: moving one
     /// as it stands, and the exact scheme promotions, belong to the quantized-to-quantized
     /// pass (ADR-044 § 14c).
     ///
@@ -570,6 +572,21 @@ pub enum SurveyQuestion {
         /// The target has no infinity, so an infinity in the data refuses the conversion.
         infinity: bool,
     },
+    /// Are the quantization scheme's parameters ones it permits — every scale finite and
+    /// non-zero (non-negative for NF4, whose scale is a block's absolute maximum), every
+    /// zero point inside the storage type's range, and no reserved `float8_e8m0` pattern
+    /// in an MXFP scale buffer?
+    ///
+    /// Asked whenever a scheme keeps its parameters in buffers, because those are **data**
+    /// and no descriptor check could have caught them. One pass over the parameters —
+    /// the element count divided by the block size — paid once here rather than on every
+    /// run (ADR-044 § 13).
+    ///
+    /// Unlike the other questions this one is about the *input's conformance* rather than
+    /// about whether the target fits: a refusal here is
+    /// [`Error::InvalidQuantizationParameter`], whose remedy is a repair and not a
+    /// different target.
+    QuantizationParameters,
     /// Does every value fit the target integer type's range? An integer type declares no
     /// out-of-range behaviour, so neither wrapping nor saturating is the target's own and
     /// the conversion is admissible only once the values are known to fit
@@ -618,6 +635,9 @@ impl SurveyPlan {
     pub fn survey(&self, inputs: &[TensorBuffers<'_>]) -> Result<ReadyPlan> {
         let src = self.plan.validate_inputs(inputs)?;
         if let Some(remap) = &self.plan.work {
+            if let Work::Dequantize(dequant) = remap.work() {
+                dequant.validate_values(src)?;
+            }
             remap.verify_repetition(src)?;
             remap.verify_representable(src)?;
         }
@@ -765,15 +785,13 @@ impl ReadyPlan {
                 }
             }
         }
-        // A quantization scheme's parameters are **data**, so this is where they are
-        // checked: a scale that is zero or not finite, a zero point outside the storage
-        // type's range, a reserved `float8_e8m0` pattern. The specification puts the check
-        // exactly here — a reader "MAY defer the per-element validity check on the scale
-        // and zero-point arrays to the first dequantization attempt" — and every entry
-        // point that reads bytes passes through this function, so no run and no survey
-        // starts with parameters that contradict their scheme.
+        // A scheme's parameter arrays must *fit* their buffers before anything reads one:
+        // the run loop indexes rather than bounds-checks, so this is what keeps every
+        // parameter read inside the buffer it was handed. Whether those parameters are
+        // *values the scheme permits* is a separate, more expensive question, and it is a
+        // survey — see `Dequant::validate_values`.
         if let Some(Work::Dequantize(dequant)) = self.work.as_ref().map(Remap::work) {
-            dequant.validate_params(inputs[0])?;
+            dequant.validate_bounds(inputs[0])?;
         }
         Ok(inputs[0])
     }
@@ -1129,6 +1147,13 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         .unwrap_or_default();
     if !collapsed.is_empty() {
         questions.push(SurveyQuestion::BroadcastRepetition { axes: collapsed });
+    }
+    // Asked first, because it is the cheapest and because a scale that is not a scale
+    // makes every other answer about the data meaningless.
+    if let Some(Work::Dequantize(dequant)) = ready.work.as_ref().map(Remap::work) {
+        if dequant.surveys_parameters() {
+            questions.insert(0, SurveyQuestion::QuantizationParameters);
+        }
     }
     match ready.work.as_ref().and_then(Remap::gate) {
         Some(Gate::NonFinite { nan, infinity, .. }) => {

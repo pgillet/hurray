@@ -108,13 +108,21 @@ fn quantized_with(
     .unwrap()
 }
 
-/// Plans a conversion that needs no survey and runs it, returning the output bytes.
+/// Plans a conversion and runs it, surveying first where the plan asks for it — which a
+/// scheme keeping its parameters in buffers always does, since their *values* are data.
 fn convert(source: &TensorDescriptor, target: &Target, buffers: &[&[u8]]) -> (Vec<u8>, ReadyPlan) {
-    let Planned::Ready(ready) = plan(source, target).expect("a plannable conversion") else {
-        panic!("this conversion is decidable from the descriptors alone");
-    };
+    let ready = ready(source, target, buffers);
     let out = run(&ready, buffers).0;
     (out, ready)
+}
+
+fn ready(source: &TensorDescriptor, target: &Target, buffers: &[&[u8]]) -> ReadyPlan {
+    match plan(source, target).expect("a plannable conversion") {
+        Planned::Ready(ready) => ready,
+        Planned::NeedsSurvey(survey) => survey
+            .survey(&[buffers])
+            .expect("conforming parameters and representable values"),
+    }
 }
 
 fn run(ready: &ReadyPlan, buffers: &[&[u8]]) -> (Vec<u8>, RunReport) {
@@ -556,13 +564,11 @@ fn dequantization_composes_with_a_padded_layout() {
         TiledLayout::new(vec![2, 2], 0x01, 0x01, None, None, None).unwrap(),
     ));
 
-    let Planned::Ready(ready) = plan(
+    let ready = ready(
         &source,
         &Target::element_type(ElementType::Float32).with_layout(tiled),
-    )
-    .unwrap() else {
-        panic!("no survey is needed");
-    };
+        &[&data, &scales],
+    );
     // Two tiles of 2×2 for a 2×3 tensor: eight float32 slots for six elements.
     assert_eq!(ready.destinations(0)[0].byte_size, 8 * 4);
 
@@ -667,10 +673,13 @@ fn mxfp_storage_that_holds_a_nan_gates_on_it() {
     };
     assert_eq!(
         survey.questions(),
-        [SurveyQuestion::NonFiniteValues {
-            nan: true,
-            infinity: true
-        }]
+        [
+            SurveyQuestion::QuantizationParameters,
+            SurveyQuestion::NonFiniteValues {
+                nan: true,
+                infinity: true
+            }
+        ]
     );
     assert!(survey.survey(&[&[&data, &scales]]).is_ok());
 
@@ -683,13 +692,133 @@ fn mxfp_storage_that_holds_a_nan_gates_on_it() {
 }
 
 #[test]
-fn nf4_needs_no_survey_even_for_a_target_with_neither_value() {
+fn nf4_asks_about_its_parameters_and_never_about_its_values() {
+    // NF4's grid lies in `[-1, 1]` and its scale is finite, so no value it produces can be
+    // a NaN or an infinity — even `float4_e2m1`, which represents neither, needs no
+    // question about the data. What remains is the scale array itself, which is data like
+    // any other.
     let scheme = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap());
     let source = quantized(ElementType::Uint4, vec![8], &scheme, &[4]);
-    assert!(matches!(
-        plan(&source, &Target::element_type(ElementType::Float4E2M1)).unwrap(),
-        Planned::Ready(_)
-    ));
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float4E2M1)).unwrap()
+    else {
+        panic!("the scale array is surveyed");
+    };
+    assert_eq!(survey.questions(), [SurveyQuestion::QuantizationParameters]);
+}
+
+// ── Broadcast collapse: which values count as repeating ──────────────────────
+
+/// A 2×2 per-tensor affine tensor whose target collapses axis 0, surveyed against `data`.
+fn collapse_survey(scale: f32, data: &[u8]) -> Result<(), Error> {
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(scale, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[]);
+    let collapsed = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    let Planned::NeedsSurvey(survey) = plan(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(collapsed),
+    )
+    .unwrap() else {
+        panic!("collapsing a real axis is admissible only if the data repeats");
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::BroadcastRepetition { axes: vec![0] }]
+    );
+    survey.survey(&[&[data]]).map(|_| ())
+}
+
+#[test]
+fn a_collapse_asks_for_logical_equality_of_the_dequantized_values() {
+    // `data-model.md § Logical Value and Logical Equality` defines what "repeats" means,
+    // and it is neither `==` nor bit equality. Here the question is asked of the values
+    // the formula produces, not of the stored quanta.
+
+    // Equal values repeat, whatever the quanta: both rows dequantize to [1.0, 2.0].
+    assert!(collapse_survey(0.5, &[2, 4, 2, 4]).is_ok());
+
+    // Different values do not.
+    let refused = collapse_survey(0.5, &[2, 4, 2, 6]).unwrap_err();
+    assert!(
+        matches!(&refused, Error::RepetitionNotHeld { dim: 0, index } if *index == vec![1, 1]),
+        "got {refused:?}"
+    );
+}
+
+#[test]
+fn a_collapse_keeps_signed_zeros_distinct_and_treats_every_nan_as_one_value() {
+    // Two rules from the same section, and they pull in opposite directions.
+    //
+    // **Signed zeros are distinct values**, so `-0.0` beside `+0.0` does not repeat — a
+    // comparison written as `==` would call them equal and collapse away the sign. A
+    // negative scale is what produces one here: 0.5 * -0 is -0.0, and the quantum -0 does
+    // not exist in two's complement, so the two rows differ by the *scale's* sign.
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(-0.5, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![2], &scheme, &[]);
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&[0u8, 2]],
+    );
+    assert!(
+        f32_at(&out, 0).is_sign_negative(),
+        "-0.5 * 0 is a negative zero"
+    );
+    assert_eq!(f32_at(&out, 0), 0.0);
+
+    // **All NaNs are one value**, whatever their sign or payload — so an MXFP block
+    // holding two differently-signed NaNs repeats. Whether the two reach the comparison
+    // with different bits is the host's business: this crate's arithmetic drops a NaN's
+    // payload, so only the sign can vary, and whether a `float32` multiply preserves it
+    // is implementation-defined. What this test pins is the user-visible answer — the
+    // collapse is accepted — while `logical_equality_is_neither_numeric_nor_bitwise` in
+    // `remap.rs` checks the rule itself, where the NaN arm is reachable on every host.
+    let scheme = QuantizationDescriptor::Mxfp(Mxfp::new(1, 16, 1).unwrap());
+    let source = quantized(ElementType::Float8E4M3, vec![2, 16], &scheme, &[2]);
+    let mut data = vec![0x38u8; 32]; // 1.0 everywhere
+    data[3] = 0x7F; // float8_e4m3's canonical NaN, positive
+    data[19] = 0xFF; // the same NaN, negative — one logical value, two encodings
+    let scales = vec![127u8, 127];
+    let collapsed = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    let Planned::NeedsSurvey(survey) = plan(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(collapsed),
+    )
+    .unwrap() else {
+        panic!("a collapse is survey-gated");
+    };
+    survey
+        .survey(&[&[&data, &scales]])
+        .expect("two NaNs are one logical value, so the axis repeats");
+}
+
+#[test]
+fn a_collapse_compares_infinities_as_the_values_they_are() {
+    // An infinity is an ordinary value here: two of the same sign repeat, and a sign
+    // difference does not. The scale overflows the float32 multiply, which is the only way
+    // an affine scheme reaches one.
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(1e38, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[]);
+    let collapsed = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    let Planned::NeedsSurvey(survey) = plan(
+        &source,
+        &Target::element_type(ElementType::Float32).with_layout(collapsed),
+    )
+    .unwrap() else {
+        panic!("a collapse is survey-gated");
+    };
+
+    // +inf over both rows: one value, so the axis repeats.
+    survey
+        .survey(&[&[&[100u8, 100, 100, 100]]])
+        .expect("the same infinity repeats");
+
+    // +inf against -inf: two values.
+    let refused = survey.survey(&[&[&[100u8, 100, 156, 100]]]).unwrap_err();
+    assert!(
+        matches!(&refused, Error::RepetitionNotHeld { dim: 0, .. }),
+        "got {refused:?}"
+    );
 }
 
 // ── Refusals, and data that contradicts its descriptor ────────────────────────
@@ -726,10 +855,12 @@ fn a_whole_block_axis_is_what_makes_the_same_scheme_convertible() {
         PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
     );
     let source = quantized(ElementType::Int8, vec![8], &scheme, &[2 * 4]);
-    assert!(matches!(
-        plan(&source, &Target::element_type(ElementType::Float32)).unwrap(),
-        Planned::Ready(_)
-    ));
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float32)).expect("a plannable conversion")
+    else {
+        panic!("a scheme whose parameters live in buffers surveys them");
+    };
+    assert_eq!(survey.questions(), [SurveyQuestion::QuantizationParameters]);
 }
 
 #[test]
@@ -803,12 +934,12 @@ fn parameter_values_that_contradict_their_scheme_are_invalid_data() {
         PerChannelAffine::new_asymmetric(0, 1, 2).unwrap(),
     );
     let source = quantized(ElementType::Int8, vec![2, 2], &scheme, &[2 * 4, 2 * 4]);
-    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
     else {
-        panic!("no survey is needed");
+        panic!("the parameter arrays are surveyed");
     };
     let data = vec![1u8, 2, 3, 4];
-    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
 
     for (scales, zero_points, role, slot) in [
         // A scale that is zero, not finite, or a NaN.
@@ -829,11 +960,8 @@ fn parameter_values_that_contradict_their_scheme_are_invalid_data() {
             1,
         ),
     ] {
-        let failed = ready
-            .run(
-                &[&[&data, &scales, &zero_points]],
-                &mut [&mut [out.as_mut_slice()]],
-            )
+        let failed = survey
+            .survey(&[&[&data, &scales, &zero_points]])
             .unwrap_err();
         assert!(
             matches!(&failed, Error::InvalidQuantizationParameter { role: r, slot: s, .. }
@@ -849,16 +977,14 @@ fn an_mxfp_reserved_scale_byte_is_invalid_data() {
     // scale buffer — and which would otherwise decode to zero and to an infinity.
     let scheme = QuantizationDescriptor::Mxfp(Mxfp::new(0, 16, 1).unwrap());
     let source = quantized(ElementType::Int8, vec![16], &scheme, &[1]);
-    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
     else {
-        panic!("no survey is needed");
+        panic!("the scale array is surveyed");
     };
     let data = vec![1u8; 16];
-    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
     for reserved in [0x00u8, 0xFF] {
-        let failed = ready
-            .run(&[&[&data, &[reserved]]], &mut [&mut [out.as_mut_slice()]])
-            .unwrap_err();
+        let failed = survey.survey(&[&[&data, &[reserved]]]).unwrap_err();
         assert!(
             matches!(failed, Error::InvalidQuantizationParameter { slot: 0, .. }),
             "got {failed:?} for {reserved:#04X}"
@@ -881,17 +1007,12 @@ fn an_nf4_scale_of_zero_is_an_all_zero_block_and_not_an_error() {
     );
     assert_eq!(f32_at(&out, 0), 0.0);
 
-    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
     else {
-        panic!("no survey is needed");
+        panic!("the scale array is surveyed");
     };
-    let mut dest = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
-    let failed = ready
-        .run(
-            &[&[&data, &f32_bytes(&[-1.0])]],
-            &mut [&mut [dest.as_mut_slice()]],
-        )
-        .unwrap_err();
+    let failed = survey.survey(&[&[&data, &f32_bytes(&[-1.0])]]).unwrap_err();
     assert!(
         matches!(
             failed,
@@ -954,10 +1075,11 @@ fn work_items_partition_the_output() {
     let data: Vec<u8> = (0..16 * 16384).map(|i| (i % 251) as u8).collect();
     let scales = f32_bytes(&(0..blocks).map(|b| 1.0 + b as f32).collect::<Vec<_>>());
 
-    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
-    else {
-        panic!("no survey is needed");
-    };
+    let ready = ready(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
     let (whole, report) = run(&ready, &[&data, &scales]);
     assert!(ready.work_item_count() > 1, "this plan should partition");
 
@@ -989,10 +1111,11 @@ fn a_parallel_run_is_byte_identical_to_a_serial_one() {
     let scales = f32_bytes(&(0..64).map(|c| 0.5 + c as f32).collect::<Vec<_>>());
     let zero_points = i32_bytes(&(0..64).map(|c| c - 32).collect::<Vec<_>>());
 
-    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float32)).unwrap()
-    else {
-        panic!("no survey is needed");
-    };
+    let ready = ready(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales, &zero_points],
+    );
     let (serial, _) = run(&ready, &[&data, &scales, &zero_points]);
     let mut parallel = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
     ready
@@ -1002,4 +1125,22 @@ fn a_parallel_run_is_byte_identical_to_a_serial_one() {
         )
         .unwrap();
     assert_eq!(parallel.as_slice(), serial.as_slice());
+}
+
+#[test]
+fn a_parameter_count_beyond_this_host_is_refused_rather_than_overflowing() {
+    // A declared shape large enough that `shape[axis] * sizeof(scale)` leaves `usize`.
+    // The planner reaches the parameter sizing *before* it proves the tensor's own
+    // addresses representable, so this arithmetic cannot lean on that proof.
+    let scheme =
+        QuantizationDescriptor::PerChannelAffine(PerChannelAffine::new_symmetric(0, 1).unwrap());
+    let source = quantized(ElementType::Int8, vec![1 << 62, 1], &scheme, &[64]);
+    let refused = plan(&source, &Target::element_type(ElementType::Float32)).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::BeyondHostLimit { .. } | Error::ParameterBufferSize { .. }
+        ),
+        "got {refused:?}"
+    );
 }
