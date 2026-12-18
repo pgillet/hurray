@@ -234,6 +234,16 @@ spec-checker (targeted re-audit of affected section)
 resume rust-developer
 ```
 
+## Independent Adversarial Review
+
+The root-level `AGENTS.md` contains instructions exclusively intended for the independent external reviewer (ChatGPT / Codex).
+
+Claude Code MUST NOT adopt these instructions as its own operating instructions or modify them without explicit human approval.
+
+When responding to external review findings, independently verify each finding against the specification, implementation and available evidence. Reproduce defects or measure performance regressions before applying corrections.
+
+Do not accept or reject a finding solely on the authority of the reviewer.
+
 ## Spec Writing Conventions
 
 - Normative language follows RFC 2119: `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`
