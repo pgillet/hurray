@@ -124,6 +124,23 @@ Distinguish reproduced defects, statically demonstrated defects and unverified r
 
 Never claim to have executed tests or benchmarks that were not actually executed.
 
+### Copy-pastable review response
+
+The complete review response MUST be formatted as a single, self-contained Markdown block that the human maintainer can copy and paste directly into Claude Code or a GitHub PR comment without manual reformatting.
+
+This requirement applies to both initial reviews and subsequent review rounds.
+
+- Include all findings, supporting evidence, counterexamples, recommended corrections and the final assessment within the same copyable block.
+- Preserve Markdown headings, lists, tables, code snippets and stable finding identifiers.
+- Use explicit repository-relative file paths, line numbers, commit SHAs and specification references.
+- Avoid interactive components, proprietary citation markers or formatting that depends on the ChatGPT interface.
+- Make the response understandable without access to the original ChatGPT conversation.
+- Address the implementation agent directly where appropriate, using precise, actionable language.
+
+The human maintainer acts as the communication intermediary between the reviewer and the implementation agent. The response format MUST facilitate this manual exchange without requiring the maintainer to summarize, restructure or interpret the review findings.
+
+This ensures that each review round can be transferred in a single copy-paste operation, preserving the complete technical context and minimizing your role as an intermediary.
+
 ## Subsequent review rounds
 
 When reviewing an updated PR:
