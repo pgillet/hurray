@@ -1041,11 +1041,18 @@ because a round-trip test cannot find it — two symmetric errors cancel.
   than letting a clamp invent a finite value for it. The first pass had this rule for
   sub-byte float targets only, which was the same gap in a narrower place.
 - **Dequantization reproduces the spec's arithmetic exactly, not something better.** The
-  subtraction is `int32`, the result is cast to `float32`, the multiply is `float32`, and a
-  `float64` target widens that `float32` result rather than recomputing the multiply in
+  subtraction is exact, the difference is converted to `float32`, the multiply is `float32`,
+  and a `float64` target widens that `float32` result rather than recomputing the multiply in
   `float64`. Recomputing would be *more* accurate and would produce different bytes from
   every other implementation, which is the wrong trade for an interchange crate. MXFP is
   pinned to `float32` on the same grounds (finding 2).
+
+> **Amendment (2026-12-20, #319).** This section said the subtraction is `int32`, which
+> `quantization.md` § Affine Dequantization Arithmetic has replaced with an exact
+> difference: `int32` and `uint32` storage reach a difference of `2^32 - 1`, which an
+> `int32` subtraction overflows. The crate's existing wide-integer difference is what the
+> specification now requires, and the rounding order — convert, then multiply — is
+> unchanged and now normative.
 - **An overlay's `CombineOp::Add` is governed by every rule above, in the head's element
   type.** ADR-027 fixes the accumulation type — "overlay combine happens in `float16`" for
   its own `float16` example — so the base and its corrections are added in the head's

@@ -142,17 +142,18 @@ fewer than `block_size` valid logical elements. The active scheme's policy
 applies; readers implementing multiple schemes MUST apply the partial-block
 rule of the active scheme.
 
-- **Per-block-affine** (`0x03`): a partial trailing block is **permitted**.
-  The storage buffer MUST still allocate space for a full block of
-  `block_size` elements; the unused trailing storage elements MUST be zero
-  bytes and a reader MUST ignore them when dequantizing. The scale (and
-  zero-point) arrays MUST contain one entry per block, including the partial
-  final block. See `quantization/per-block-affine.md` § Padding for the
-  normative encoding.
+- **Per-block-affine** (`0x03`): a partial trailing block is **permitted**. A
+  block groups logical indices and imposes no storage arrangement of its own,
+  so the final block along `axis` at each outer position simply holds
+  `shape[axis] mod block_size` valid logical elements and no storage is
+  required beyond them. The scale (and zero-point) arrays MUST contain one
+  entry per block, including the partial final block. See
+  `quantization/per-block-affine.md` § Partial Trailing Blocks for the
+  normative rule.
 - **NF4** (`0x04`): a partial trailing block is **permitted** under the same
   rules as per-block-affine, since NF4 derives its block index computation
-  from per-block-affine. See `quantization/per-block-affine.md` § Padding
-  (NF4 uses identical padding rules).
+  from per-block-affine. See `quantization/per-block-affine.md` § Partial
+  Trailing Blocks.
 - **MXFP** (`0x05`): a partial trailing block is **NOT permitted**.
   `shape[axis]` MUST be a positive multiple of `block_size`. This restriction
   is normative under the OCP MX v1.0 specification: microscaling hardware
@@ -162,18 +163,57 @@ rule of the active scheme.
 
 A reader that supports multiple schemes MUST dispatch on `scheme_tag` and
 apply the corresponding partial-block rule. A reader MUST NOT cross-apply the
-permissive per-block-affine padding rule to MXFP, nor reject a partial final
-block of a per-block-affine or NF4 tensor on the basis of the MXFP exact-
-multiple constraint.
+permissive per-block-affine partial-block rule to MXFP, nor reject a partial
+final block of a per-block-affine or NF4 tensor on the basis of the MXFP
+exact-multiple constraint.
+
+---
+
+## Affine Dequantization Arithmetic
+
+This section governs every affine scheme (`0x01`, `0x02`, `0x03`). Let `q` be the
+value of the storage element, `z` the applicable zero point (`0` when the
+`SYMMETRIC` flag is set), and `s` the applicable scale.
+
+A reader MUST perform the following steps, in this order:
+
+1. Interpret `q` according to the declared storage type, preserving its signed or
+   unsigned value.
+2. Compute the exact integer difference `d = q - z`. The computation MUST NOT
+   overflow, wrap, saturate, or truncate. Signed 64-bit arithmetic is sufficient
+   for every storage type and zero point this version of the specification permits.
+3. Convert `d` to `float32`, rounding to nearest with ties to even.
+4. Interpret `s` as `float32`. A scale stored as `float16` or `bfloat16` MUST be
+   widened to `float32` losslessly.
+5. Multiply the `float32` difference by the `float32` scale, producing a `float32`
+   result under `element-types.md` § Conversion Arithmetic.
+
+A reader MUST NOT substitute floating-point subtraction of separately converted
+operands, and MUST NOT evaluate the expression at a higher precision and round only
+once at the end. A wider floating-point destination widens the `float32` result of
+step 5 rather than recomputing the expression.
+
+> **Note (non-normative):** Steps 3 and 5 round separately, and the difference is
+> observable. With `int32` storage, `q = 16777217`, `z = 0` and `s = 1.5`, step 3
+> rounds `d` to 16777216 and step 5 yields 25165824 (`0x4BC00000`); evaluating
+> `1.5 * 16777217` exactly and rounding once yields 25165826. Only the former
+> conforms.
+>
+> Step 2 needs more than 32 bits because `zero_point` is carried as `int32`
+> independently of the storage type's width: `int32` storage reaches
+> `|d| = 2^32 - 1`, and `uint32` storage reaches `d = 2^32 - 1` above and
+> `d = -(2^31 - 1)` below. Narrower storage types cannot overflow `int32`, so for
+> them the exact difference and a 32-bit one agree.
 
 ---
 
 ## Zero-Point Convention
 
 The affine schemes (`0x01`, `0x02`, `0x03`) dequantize by subtracting
-`zero_point` from the storage value. The stored zero point is the value
-subtracted: Hurray defines no implicit bias, and the descriptor carries no field
-selecting an alternative convention.
+`zero_point` from the storage value, in the arithmetic specified in § Affine
+Dequantization Arithmetic. The stored zero point is the value subtracted: Hurray
+defines no implicit bias, and the descriptor carries no field selecting an
+alternative convention.
 
 A writer converting a tensor from an external quantization toolchain MUST
 normalize that toolchain's zero-point values to this convention before placing
@@ -199,17 +239,44 @@ layout itself. The following rules apply across all quantization schemes:
 
 1. The tensor data buffer always occupies a buffer table index determined by
    the layout (typically `0` for dense layouts). Quantization-parameter buffers
-   MUST occupy distinct indices.
+   MUST occupy buffer table entries distinct from every entry the layout itself
+   uses.
 2. A quantization-parameter buffer MUST NOT be shared with the tensor data
    buffer. A reader MUST reject a descriptor that violates this rule.
-3. Two quantization-parameter buffers (e.g., scale and zero-point) MAY reside
-   in the same buffer table entry if and only if the entry's `byte_size`
-   accommodates both arrays laid out end-to-end, and both arrays start at
-   byte offset `0`. Since each parameter descriptor field specifies its own
-   `*_buffer_index`, this case is expressed by writing the same index into
-   both fields; readers MUST then interpret the buffer as the concatenation
-   `[scales | zero_points]`. Writers SHOULD prefer distinct buffers for
-   clarity; sharing is permitted only as an optimization.
+3. When a scheme references both a scale array and an explicit zero-point array,
+   the two arrays MAY occupy distinct buffer table entries or one shared entry.
+   Since each parameter descriptor field specifies its own `*_buffer_index`, a
+   shared entry is expressed by writing the same index into both fields.
+
+   Let `N` be the parameter count the active scheme specifies, together with any
+   layout-specific composition rule that applies to it (for example,
+   `layouts/block-paged.md` § Per-page-slot parameters). Let `W` be the byte size
+   of one stored scale value. This rule governs the placement of the arrays; it
+   does not define `N`.
+
+   - **Distinct entries.** Each array MUST begin at byte offset `0` within its own
+     entry, and that entry's `byte_size` MUST be exactly the size the active
+     scheme states for the array.
+   - **A shared entry** MUST hold the two arrays end to end with no padding
+     between them: the scale array occupies bytes `[0, N * W)` and the zero-point
+     array bytes `[N * W, N * W + N * 4)`, each holding exactly `N` values in
+     little-endian byte order. For `N > 0`, the entry's `byte_size` MUST be at
+     least `N * W + N * 4`; any bytes beyond that extent belong to neither array
+     and MUST NOT affect dequantization. For `N = 0`, the entry's `byte_size`
+     MUST be `0`.
+   - A reader MUST decode a parameter array correctly even when the array's
+     starting address is not naturally aligned for its element type. A buffer
+     handle's `alignment` field constrains the buffer's base address, not the
+     position of an array within it.
+   - A reader MUST compute `N * W`, `N * 4`, and their sum without integer
+     overflow, and MUST reject a descriptor whose entry cannot contain the arrays
+     it names.
+   - A symmetric scheme has no explicit zero-point array; its unused
+     `zero_point_buffer_index` is not a parameter-buffer reference and this rule
+     does not apply to it.
+
+   Writers SHOULD prefer distinct buffers for clarity; sharing is permitted only
+   as an optimization.
 4. A quantization-parameter buffer's `device_tag` (see `metadata.md` buffer
    handle format) MUST match the tensor data buffer's `device_tag`. A reader
    MUST reject a descriptor that violates this rule.
@@ -283,6 +350,6 @@ using existing scheme tags, with the relationship conveyed by application-layer 
 
 > **[OQ-3]:** ~~Should per-channel affine support lower-precision scale types?~~ **Resolved:** Per-channel scales remain locked to `float32` (`scale_type_tag = 0x03`). Rationale: storage saving is negligible (~8–16 KB per layer) while accuracy cost is real for precision-critical per-channel weight quantization. A `scale_type_tag` field (+ 3 reserved bytes) has been added to the per-channel affine binary encoding at offset 16 to allow future relaxation without a wire-format break.
 
-> **[OQ-4]:** ~~Should the descriptor include an explicit `num_blocks` field?~~ **Resolved:** `num_blocks` remains derived: `num_blocks = shape[axis] / block_size`. Rationale: the value is fully determined by fields already present in the descriptor; an explicit field would be redundant and introduce a new mismatch failure mode.
+> **[OQ-4]:** ~~Should the descriptor include an explicit `num_blocks` field?~~ **Resolved:** `num_blocks` remains derived; `quantization/per-block-affine.md` § Block Layout states the formula, which accounts for both a partial trailing block and the non-quantized dimensions. Rationale: the value is fully determined by fields already present in the descriptor; an explicit field would be redundant and introduce a new mismatch failure mode. The formula is referenced rather than restated here for the reason recorded in [OQ-5]: a second copy is a copy that can diverge.
 
 > **[OQ-5]:** ~~Should the NF4 lookup table be duplicated into a normative reference appendix?~~ **Resolved:** The table remains inline in `quantization/nf4.md`. Rationale: duplication would risk the two copies diverging; a single source of truth is safer. Spec audits (spec-checker) are the guard against accidental mutation.

@@ -52,6 +52,12 @@ MUST contain exactly `shape[axis]` consecutive `int32` values in little-endian
 byte order, starting at byte offset `0` within the referenced buffer. Its byte
 size MUST be exactly `shape[axis] * 4`.
 
+The two sizes and starting offsets above apply when each array occupies a buffer
+table entry of its own. When `scale_buffer_index` and `zero_point_buffer_index`
+name the same entry, the arrays are placed end to end in it and
+`quantization.md` § Buffer Table Placement Rules rule 3 governs both their
+offsets and the entry's size.
+
 > **Note (non-normative):** The `zero_point` buffer uses `int32` regardless of
 > the storage type's bit width (e.g. `int4` or `int2`). This simplifies
 > alignment and avoids sub-byte zero-point packing. The Validity Constraints
@@ -77,6 +83,11 @@ x_real = scale[c] * (q - zero_point[c])
 ```
 
 If the `SYMMETRIC` flag is set, `zero_point[c]` is treated as `0` for all `c`.
+
+`quantization.md` § Affine Dequantization Arithmetic specifies how this
+expression is evaluated: the difference `q - zero_point[c]` is computed exactly,
+converted to `float32`, and then multiplied by `scale[c]` in `float32`
+arithmetic. A reader MUST NOT fold those two roundings into one.
 
 `zero_point[c]` is subtracted exactly as stored. See `quantization.md`
 § Zero-Point Convention for the normalization a writer MUST apply when

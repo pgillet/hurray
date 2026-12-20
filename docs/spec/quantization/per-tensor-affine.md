@@ -37,9 +37,11 @@ For each storage element `q`:
 x_real = scale * (q - zero_point)
 ```
 
-The subtraction `q - zero_point` is performed in signed 32-bit integer
-arithmetic. The result is then cast to `float32` and multiplied by `scale` in
-`float32` arithmetic. The real-valued element type produced by dequantization
+`quantization.md` § Affine Dequantization Arithmetic specifies how this
+expression is evaluated: the difference `q - zero_point` is computed exactly,
+converted to `float32`, and then multiplied by `scale` in `float32` arithmetic.
+A reader MUST NOT fold those two roundings into one. The real-valued element
+type produced by dequantization
 is `float32`. A consumer MAY further convert that result to `float64` or to a
 lower-precision float type; such a conversion is governed by
 `element-types.md` § Conversion Arithmetic — in particular, a wider target
