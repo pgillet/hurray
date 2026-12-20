@@ -43,23 +43,20 @@ All multi-byte fields MUST be encoded in little-endian byte order.
 
 ## Referenced Buffers
 
-The `scale` buffer MUST contain exactly `shape[axis]` consecutive `float32`
-values in little-endian byte order, starting at byte offset `0` within the
-referenced buffer. Its byte size MUST be exactly `shape[axis] * 4`.
+The `scale` array holds exactly `N` consecutive `float32` values in
+little-endian byte order. When the `SYMMETRIC` flag is not set, the `zero_point`
+array holds exactly `N` consecutive `int32` values in little-endian byte order.
+`N` is `shape[axis]`, unless a layout-specific composition rule states a
+different parameter count — for example `layouts/block-paged.md` § Per-page-slot
+parameters — in which case that count is `N` instead.
 
-The `zero_point` buffer — present only if the `SYMMETRIC` flag is not set —
-MUST contain exactly `shape[axis]` consecutive `int32` values in little-endian
-byte order, starting at byte offset `0` within the referenced buffer. Its byte
-size MUST be exactly `shape[axis] * 4`.
-
-The counts above give the parameter count `N` that `quantization.md` § Buffer
-Table Placement Rules rule 3 uses. Where a layout-specific composition rule
-states a different parameter count — for example `layouts/block-paged.md`
-§ Per-page-slot parameters — that count is `N` instead. Rule 3 sizes both arrays
-from `N` under either placement, and fixes their offsets: with distinct entries
-each array starts at byte offset `0` within its own entry; when
-`scale_buffer_index` and `zero_point_buffer_index` name the same entry, the
-arrays are placed end to end in it.
+Where each array begins within its buffer table entry, and how large that entry
+MUST be, is governed by `quantization.md` § Buffer Table Placement Rules rule 3,
+which uses this same `N`; this section does not restate those sizes. Rule 3 is
+scoped to schemes that reference both arrays. For a symmetric per-channel
+tensor, which references the `scale` array alone, that array MUST begin at byte
+offset `0` within its entry and the entry's `byte_size` MUST be exactly
+`N * 4`.
 
 > **Note (non-normative):** The `zero_point` buffer uses `int32` regardless of
 > the storage type's bit width (e.g. `int4` or `int2`). This simplifies
