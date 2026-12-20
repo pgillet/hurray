@@ -7,7 +7,8 @@
 
 ## Description
 
-The tensor is divided into fixed-size, contiguous blocks along a specified axis.
+The tensor is divided into fixed-size blocks along a specified axis, contiguous
+in logical index order along that axis and not necessarily contiguous in storage.
 Each block carries its own `scale` (and optionally `zero_point`). This scheme
 covers the **single-level** GGUF block-quantized formats — those carrying one
 scale, and optionally one zero point, per block (e.g., `Q8_0`, `Q4_0`, `Q4_1`) —
@@ -75,16 +76,38 @@ b = outer * num_blocks_per_axis + floor(i_axis / K)
 > SHOULD use a column-major tensor layout rather than altering the block
 > mapping.
 
-## Padding
+## Partial Trailing Blocks
 
-If `S` is not a multiple of `K`, the final block along `axis` for each outer
-position contains only `S mod K` valid elements. The storage buffer MUST still
-allocate space for a full block of `K` elements; the unused trailing elements
-within the final block MUST be set to `0x00` bytes by the writer. A reader MUST
-ignore these padding elements when dequantizing.
+If `S` is not a multiple of `K`, the final block along `axis` at each outer
+position contains `S mod K` valid logical elements.
+
+A block is a group of logical indices. It imposes no storage arrangement of its
+own: no element stride, no alignment, and no allocation size. The storage address
+of every valid element MUST be computed from the tensor's declared layout and
+storage element type, exactly as for an unquantized tensor. A reader MUST NOT
+derive a padded element stride from `block_size`, and a partial trailing block
+requires no storage for positions outside the tensor's logical index space.
 
 The scale (and zero-point) arrays MUST contain one entry per block, including
 the partial final block.
+
+Padding required by the declared layout or by the storage type's packing is
+unaffected and remains governed by `memory-layout.md` and the layout's own
+section.
+
+> **Note (non-normative):** A writer that needs the physically padded arrangement
+> an external block-quantized format uses — a full `K` elements of storage at
+> every outer position — can still describe it, by declaring a strided layout
+> whose stride along the enclosing axis reserves the padded extent. The padding
+> then sits in gaps that layout already defines, and `memory-layout.md`
+> § Buffer Size accounts for them. What this section forbids is *implying* such
+> an arrangement by choosing a quantization scheme: the layout states where
+> elements are, and the scheme states how to interpret them.
+>
+> No rule fixes the content of storage a partial block does not occupy, because
+> under this section no such storage exists. A zero fill would not have been a
+> neutral value in any case: under NF4 a storage code of `0` decodes to `-1.0`,
+> not to a logical zero.
 
 ## Referenced Buffers
 
@@ -96,6 +119,12 @@ The `zero_point` buffer — present only if the `SYMMETRIC` flag is not set —
 MUST contain exactly `num_blocks` consecutive `int32` values in little-endian
 byte order, starting at byte offset `0`. Its byte size MUST be exactly
 `num_blocks * 4`.
+
+The two sizes and starting offsets above apply when each array occupies a buffer
+table entry of its own. When `scale_buffer_index` and `zero_point_buffer_index`
+name the same entry, the arrays are placed end to end in it and
+`quantization.md` § Buffer Table Placement Rules rule 3 governs both their
+offsets and the entry's size.
 
 A reader MUST reject a descriptor whose `scale_buffer_index` or (when
 applicable) `zero_point_buffer_index` is greater than or equal to
@@ -111,9 +140,9 @@ Let `b` be the block index for a storage element `q` at logical position
 x_real = s * (q - z)
 ```
 
-The multiplication is performed in `float32` arithmetic. If `scale_type_tag` is
-`float16` or `bfloat16`, `s` MUST be widened to `float32` losslessly before the
-multiplication.
+`quantization.md` § Affine Dequantization Arithmetic specifies how this
+expression is evaluated: the difference `q - z` is computed exactly, converted to
+`float32`, and then multiplied by `s` widened losslessly to `float32`.
 
 `z` is subtracted exactly as stored. See `quantization.md` § Zero-Point
 Convention for the normalization a writer MUST apply when converting from a
@@ -129,6 +158,7 @@ mapped onto this scheme.
 - When `shape[axis]` equals `0` (an empty quantization axis, per ADR-007), the upper-bound check is waived. The `block_size` field MUST still be a power of two greater than or equal to `2`, but its value has no effect on buffer sizing: `num_blocks` evaluates to `0`, and the scale and zero-point buffers MUST have byte size `0` (their pointers MAY be null per `buffer-protocol.md`).
 - `shape[axis]` MUST NOT equal `0xFFFFFFFFFFFFFFFF`.
 - Every `scale` value MUST be a finite, non-zero value.
+- Every explicit `zero_point` value MUST lie within the representable range of the declared storage element type. For example, for a `uint4` storage type every `zero_point` MUST be in `[0, 15]`. A reader MUST reject a descriptor that violates this constraint.
 - `scale_type_tag` MUST be one of `0x01`, `0x02`, `0x03`.
 
 > **Note (non-normative):** Permitting `block_size` to exceed `shape[axis]` when the axis is empty preserves the producer's declared quantization granularity across shape changes (for example, a filter that selects zero rows from an otherwise per-block-quantized weight tensor). The descriptor remains structurally valid and round-trippable; no blocks are materialized.

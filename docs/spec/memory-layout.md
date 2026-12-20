@@ -311,7 +311,7 @@ Every tensor descriptor contains a **buffer table**: an ordered list of buffer h
 The buffer table is encoded as a `uint8` count followed by that many buffer handle
 entries, as defined in `metadata.md`.
 
-For **dense layouts** (tags `0x01`–`0x05`, `0x40`), the buffer table MUST contain at least **one** entry. Non-quantized dense tensors MUST have exactly `buffer_count = 0x01`. Quantized dense tensors MUST have `buffer_count = 0x01` plus the number of quantization-parameter buffers required by the active scheme (see `quantization.md` § Buffer Table Placement Rules).
+For **dense layouts** (tags `0x01`–`0x05`, `0x40`), the buffer table MUST contain at least **one** entry. Non-quantized dense tensors MUST have exactly `buffer_count = 0x01`. Quantized dense tensors MUST have `buffer_count = 0x01` plus the number of **distinct buffer table entries** the active scheme's parameter arrays occupy (see `quantization.md` § Buffer Table Placement Rules). Entries are counted, not arrays: a scale and zero-point array sharing one entry under rule 3 contribute one, so an asymmetric per-channel or per-block tensor has `buffer_count = 0x03` with separate entries and `0x02` with a shared one.
 
 For **sparse layouts** (tags `0x06`, `0x07`, `0x08`, `0x09`, and future sparse tags),
 the buffer table MUST contain the number of entries specified by that layout's
