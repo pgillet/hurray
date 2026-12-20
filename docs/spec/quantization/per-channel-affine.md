@@ -52,11 +52,14 @@ MUST contain exactly `shape[axis]` consecutive `int32` values in little-endian
 byte order, starting at byte offset `0` within the referenced buffer. Its byte
 size MUST be exactly `shape[axis] * 4`.
 
-The two sizes and starting offsets above apply when each array occupies a buffer
-table entry of its own. When `scale_buffer_index` and `zero_point_buffer_index`
-name the same entry, the arrays are placed end to end in it and
-`quantization.md` § Buffer Table Placement Rules rule 3 governs both their
-offsets and the entry's size.
+The counts above give the parameter count `N` that `quantization.md` § Buffer
+Table Placement Rules rule 3 uses. Where a layout-specific composition rule
+states a different parameter count — for example `layouts/block-paged.md`
+§ Per-page-slot parameters — that count is `N` instead. Rule 3 sizes both arrays
+from `N` under either placement, and fixes their offsets: with distinct entries
+each array starts at byte offset `0` within its own entry; when
+`scale_buffer_index` and `zero_point_buffer_index` name the same entry, the
+arrays are placed end to end in it.
 
 > **Note (non-normative):** The `zero_point` buffer uses `int32` regardless of
 > the storage type's bit width (e.g. `int4` or `int2`). This simplifies
