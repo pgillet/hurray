@@ -111,23 +111,20 @@ section.
 
 ## Referenced Buffers
 
-The `scale` buffer MUST contain exactly `num_blocks` consecutive values of
-`scale_type_tag` in little-endian byte order, starting at byte offset `0`. Its
-byte size MUST be exactly `num_blocks * sizeof(scale_type_tag)`.
+The `scale` array holds exactly `N` consecutive values of `scale_type_tag` in
+little-endian byte order. When the `SYMMETRIC` flag is not set, the `zero_point`
+array holds exactly `N` consecutive `int32` values in little-endian byte order.
+`N` is `num_blocks`, unless a layout-specific composition rule states a
+different parameter count — for example `layouts/block-paged.md` § Per-page-slot
+parameters — in which case that count is `N` instead.
 
-The `zero_point` buffer — present only if the `SYMMETRIC` flag is not set —
-MUST contain exactly `num_blocks` consecutive `int32` values in little-endian
-byte order, starting at byte offset `0`. Its byte size MUST be exactly
-`num_blocks * 4`.
-
-The counts above give the parameter count `N` that `quantization.md` § Buffer
-Table Placement Rules rule 3 uses. Where a layout-specific composition rule
-states a different parameter count — for example `layouts/block-paged.md`
-§ Per-page-slot parameters — that count is `N` instead. Rule 3 sizes both arrays
-from `N` under either placement, and fixes their offsets: with distinct entries
-each array starts at byte offset `0` within its own entry; when
-`scale_buffer_index` and `zero_point_buffer_index` name the same entry, the
-arrays are placed end to end in it.
+Where each array begins within its buffer table entry, and how large that entry
+MUST be, is governed by `quantization.md` § Buffer Table Placement Rules rule 3,
+which uses this same `N`; this section does not restate those sizes. Rule 3 is
+scoped to schemes that reference both arrays. For a symmetric per-block-affine
+tensor, which references the `scale` array alone, that array MUST begin at byte
+offset `0` within its entry and the entry's `byte_size` MUST be exactly
+`N * sizeof(scale_type_tag)`.
 
 A reader MUST reject a descriptor whose `scale_buffer_index` or (when
 applicable) `zero_point_buffer_index` is greater than or equal to
