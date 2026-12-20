@@ -241,7 +241,7 @@ Immediately following the layout-specific fields, the buffer table is encoded.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `buffer_count` | `uint8` | Number of buffer handles. MUST be at least 1 for every layout except the composite head (`layout_tag = 0x0B`), for which it MUST be exactly `0x00` (a composite head owns no data; see `layouts/composite.md`). For dense layout tags (`0x01`–`0x05`, `0x40`) without quantization, MUST be exactly `0x01`. For quantized dense tensors, MUST equal `0x01` plus the number of quantization-parameter buffers required by the active scheme (see `quantization.md` § Buffer Table Placement Rules). |
+| `buffer_count` | `uint8` | Number of buffer handles. MUST be at least 1 for every layout except the composite head (`layout_tag = 0x0B`), for which it MUST be exactly `0x00` (a composite head owns no data; see `layouts/composite.md`). For dense layout tags (`0x01`–`0x05`, `0x40`) without quantization, MUST be exactly `0x01`. For quantized dense tensors, MUST equal `0x01` plus the number of **distinct buffer table entries** the active scheme's parameter arrays occupy — a scale and zero-point array sharing one entry contribute one (see `memory-layout.md` § Buffer Table and `quantization.md` § Buffer Table Placement Rules). |
 
 The maximum value is `255`, imposed by the `uint8` wire type. This limit applies
 to the sum of data and quantization-parameter buffers. Implementations that

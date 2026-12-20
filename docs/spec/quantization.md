@@ -144,9 +144,9 @@ rule of the active scheme.
 
 - **Per-block-affine** (`0x03`): a partial trailing block is **permitted**. A
   block groups logical indices and imposes no storage arrangement of its own,
-  so the final block along `axis` at each outer position simply holds
-  `shape[axis] mod block_size` valid logical elements and no storage is
-  required beyond them. The scale (and zero-point) arrays MUST contain one
+  so when `shape[axis]` is not a multiple of `block_size`, the partial final
+  block at each outer position holds exactly `shape[axis] mod block_size`
+  valid logical elements and no storage is required beyond them. The scale (and zero-point) arrays MUST contain one
   entry per block, including the partial final block. See
   `quantization/per-block-affine.md` § Partial Trailing Blocks for the
   normative rule.
@@ -255,8 +255,8 @@ layout itself. The following rules apply across all quantization schemes:
    does not define `N`.
 
    - **Distinct entries.** Each array MUST begin at byte offset `0` within its own
-     entry, and that entry's `byte_size` MUST be exactly the size the active
-     scheme states for the array.
+     entry. The scale entry's `byte_size` MUST be exactly `N * W`, and an explicit
+     zero-point entry's `byte_size` MUST be exactly `N * 4`.
    - **A shared entry** MUST hold the two arrays end to end with no padding
      between them: the scale array occupies bytes `[0, N * W)` and the zero-point
      array bytes `[N * W, N * W + N * 4)`, each holding exactly `N` values in
