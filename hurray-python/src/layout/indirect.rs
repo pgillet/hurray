@@ -279,10 +279,10 @@ impl BlockPagedLayout {
 
     /// Check a quantization scheme against this cache's paging.
     ///
-    /// A paged KV cache is usually fp8 or int8, and the two interact: per-block-affine
-    /// requires `axis == 0` and `block_size == page_size`, so that scales stay
-    /// per-page-slot and a shared page carries its own. Per-channel must not be applied
-    /// to the paged axis at all.
+    /// A paged KV cache is usually fp8 or int8, and the two interact: per-block affine,
+    /// NF4, and MXFP all require `axis == 0` and `block_size == page_size`, so that
+    /// parameters are provisioned per physical page and a shared page carries its own.
+    /// Per-channel must not be applied to the paged axis at all.
     ///
     /// Takes the quantization object rather than a scheme tag: the caller already has
     /// one, and a raw `0x03` is a byte to look up rather than a thing to pass.
@@ -298,16 +298,20 @@ impl BlockPagedLayout {
     ///
     /// layout = hurray.BlockPagedLayout(page_size=4, num_pages=5, paged_axis=0, num_seqs=2)
     ///
+    /// # Per-block affine works on axis 0 with block_size == page_size.
     /// layout.validate_quantization_compatibility(
-    ///     hurray.PerBlockAffine.symmetric(axis=0, block_size=4, scale_buffer_index=3)
+    ///     hurray.PerBlockAffine.symmetric(axis=0, block_size=4, scale_buffer_index=3, scale_type=hurray.float32)
     /// )
     ///
-    /// try:
-    ///     layout.validate_quantization_compatibility(
-    ///         hurray.PerBlockAffine.symmetric(axis=0, block_size=8, scale_buffer_index=3)
-    ///     )
-    /// except hurray.InvalidDescriptorError:
-    ///     pass    # block_size 8 != page_size 4
+    /// # A block_size other than page_size is refused, and so is NF4 off the paged axis.
+    /// for incompatible in (
+    ///     hurray.PerBlockAffine.symmetric(axis=0, block_size=8, scale_buffer_index=3, scale_type=hurray.float32),
+    ///     hurray.NF4(axis=1, block_size=8, scale_buffer_index=3),
+    /// ):
+    ///     try:
+    ///         layout.validate_quantization_compatibility(incompatible)
+    ///     except hurray.InvalidDescriptorError:
+    ///         pass
     /// ```
     pub fn validate_quantization_compatibility(
         slf: PyRef<'_, Self>,

@@ -417,6 +417,24 @@ workspace share one version and are released together.
 
 ### Changed
 
+- **`hurray-core` applies the block-paged quantization rule to NF4 and MXFP, and refuses
+  MXFP on an empty pool** ([#325](https://github.com/pgillet/hurray/issues/325),
+  `layouts/block-paged.md` § Paged-Axis Quantization Parameters rules 1, 2 and 7).
+  `BlockPagedLayout::validate_quantization_compatibility` applied the paged-axis rule to
+  per-block affine alone; NF4 (`0x04`) and MXFP (`0x05`) fell through its catch-all and
+  were accepted on any axis with any `block_size`. All three now share one rule — `axis`
+  MUST be `0`, `block_size` MUST equal `page_size` — because the constraint comes from the
+  layout's indirection rather than from any scheme's arithmetic. MXFP is additionally
+  refused when `num_pages = 0`, the substituted extent then being `0` rather than a
+  positive multiple of `block_size`.
+
+  **This rejects descriptors that were accepted before.** An NF4- or MXFP-quantized
+  block-paged descriptor off the paged axis, or with `block_size != page_size`, now fails
+  at construction. The specification stated no rule for those two schemes on this layout,
+  so such a descriptor was never well defined; whether to admit them off the paged axis
+  deliberately — blockwise-along-the-feature-axis being NF4's common form — is
+  [#327](https://github.com/pgillet/hurray/issues/327).
+
 - **Spec: `tensor`, `representation`, `variant` and `alias` are defined terms**
   ([#315](https://github.com/pgillet/hurray/issues/315)). `data-model.md` gains
   § Logical Value and Logical Equality and § Representation, Variant and Alias, giving a
@@ -600,6 +618,41 @@ workspace share one version and are released together.
   `hurray-transcode`, optional and off by default. No API change.
 
 ### Fixed
+
+- **Specification: a quantized block-paged tensor's parameter array had three
+  incompatible definitions** ([#325](https://github.com/pgillet/hurray/issues/325),
+  ADR-046, `layouts/block-paged.md`). § Per-page-slot parameters stated, for any quantized
+  block-paged tensor, a scale array of `num_pages * page_size` entries selected by
+  `(physical page, slot in page)`. § Per-scheme composition then permitted per-channel
+  affine on axis 1 or 2, whose count is `shape[axis]`, and claimed that per-block affine's
+  parameters "coincide exactly" with the per-page-slot ones. They do not: per-block affine
+  gives one parameter per `(page, head, dim)`. And per-tensor affine references no buffer
+  at all, so the rows describing one did not apply to it either.
+
+  The counts disagreeing is the visible half. The dangerous half is that where they agree
+  numerically — `page_size == num_heads * head_dim` — the two **selection functions** still
+  differ, so two conforming readers dequantize one element with different parameters while
+  every buffer is at its expected byte size. No size validation can detect that.
+
+  The three subsections are replaced by one, § Paged-Axis Quantization Parameters, resting
+  on a single substitution: on the paged axis, every quantity the active scheme derives
+  from `shape[axis]` is derived from the storage extent `pool_extent = num_pages *
+  page_size` instead. A block-structured scheme's parameters are therefore provisioned per
+  **physical** page — `N = num_pages * num_heads * head_dim`, selected page-major by
+  `(phys_page * num_heads + h) * head_dim + d` — which is what keeps every alias of a
+  shared page numerically identical, and what makes a page's parameters one contiguous run
+  as its values already are. ADR-046 records why the faithful transpose of per-block
+  affine's own ordering was rejected.
+
+  Three further defects fell out of the same reading. `per-block-affine.md` and `nf4.md`
+  bound `block_size` by `shape[axis]`, and `mxfp.md` requires `shape[axis]` to be a
+  positive multiple of `block_size`; on the paged axis all three now evaluate against
+  `pool_extent`, without which a batch holding fewer tokens than one page is rejected
+  although its pool is well formed. An empty batch (`num_seqs = 0`) does **not** empty the
+  parameter array, since provisioning follows `num_pages`. And parameters are provisioned
+  for pages no block-table entry names, so a writer must fill every entry with a value the
+  scheme considers valid — zero-filling a spare page's scales produces a `0.0` that two
+  schemes forbid and that is MXFP's reserved NaN byte.
 
 - **Specification: `float6_e2m3`'s largest finite value is 7.5, not the 3.75 printed beside
   its own formula** ([#309](https://github.com/pgillet/hurray/issues/309),
