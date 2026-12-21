@@ -207,46 +207,86 @@ so they are the only thing standing between a consumer and an out-of-bounds read
 
 ## Quantization compatibility
 
-KV caches are often fp8/int8. Block-paged reuses the existing quantization schemes, with
-one rule: per-block-affine (`scheme_tag = 0x03`) requires the quantization `axis` to be `0`
-and `block_size` to equal `page_size`, so scales stay per-page-slot and a shared page
-carries its own scales.
+KV caches are often fp8/int8. Block-paged reuses the existing quantization schemes with
+one layout rule: parameters are provisioned per **physical page**, which keeps a shared
+page (aliased across sequences) numerically coherent. Per-block affine, NF4, and MXFP
+all require the quantization `axis` to be `0` and `block_size` to equal `page_size`. Each
+scheme also has its own `block_size` bounds: per-block affine requires a power of two
+`>= 2`; NF4 requires `>= 8`; MXFP requires a power of two in `[16, 2048]`. The smallest
+page size that admits each is `2`, `8`, and `16` respectively. See `docs/spec/layouts/block-paged.md`
+§ Paged-Axis Quantization Parameters for the full rule.
 
 <div class="lang-tabs">
 
 ```rust
 use hurray_core::layout::{BlockPagedLayout, BlockTableIndexType, KvRole};
 
-let bp = BlockPagedLayout::new(4, 5, 0, 2, KvRole::Key, Some(3), BlockTableIndexType::U32);
+// Page size 4: per-block-affine only.
+let bp_small = BlockPagedLayout::new(4, 5, 0, 2, KvRole::Key, Some(3), BlockTableIndexType::U32);
 
-// per-block-affine: valid only when axis == 0 and block_size == page_size.
-assert!(bp.validate_quantization_compatibility(0x03, 0, 4).is_ok());
-assert!(bp.validate_quantization_compatibility(0x03, 0, 8).is_err()); // block_size != page_size
-assert!(bp.validate_quantization_compatibility(0x02, 0, 4).is_err()); // per-channel on the paged axis
+// Per-block-affine with axis == 0 and block_size == page_size is valid.
+assert!(bp_small.validate_quantization_compatibility(0x03, 0, 4).is_ok());
+
+// Mismatched block_size or per-channel on the paged axis: refused.
+assert!(bp_small.validate_quantization_compatibility(0x03, 0, 8).is_err()); // block_size != page_size
+assert!(bp_small.validate_quantization_compatibility(0x02, 0, 4).is_err()); // per-channel on paged axis
+
+// Page size 16: all three schemes.
+let bp = BlockPagedLayout::new(16, 5, 0, 2, KvRole::Key, Some(3), BlockTableIndexType::U32);
+
+// All block-structured schemes: valid when axis == 0 and block_size == page_size.
+assert!(bp.validate_quantization_compatibility(0x03, 0, 16).is_ok()); // per-block-affine
+assert!(bp.validate_quantization_compatibility(0x04, 0, 16).is_ok()); // NF4
+assert!(bp.validate_quantization_compatibility(0x05, 0, 16).is_ok()); // MXFP
+
+// Off-axis: refused for all three.
+assert!(bp.validate_quantization_compatibility(0x03, 1, 16).is_err());
+assert!(bp.validate_quantization_compatibility(0x04, 1, 16).is_err());
+assert!(bp.validate_quantization_compatibility(0x05, 1, 16).is_err());
 ```
 
 ```python
 import hurray
 
-layout = hurray.BlockPagedLayout(page_size=4, num_pages=5, paged_axis=0, num_seqs=2)
+# Page size 4: per-block-affine only.
+layout_small = hurray.BlockPagedLayout(page_size=4, num_pages=5, paged_axis=0, num_seqs=2)
 
-# per-block-affine: valid only when axis == 0 and block_size == page_size.
-layout.validate_quantization_compatibility(
+# Per-block-affine with axis == 0 and block_size == page_size is valid.
+layout_small.validate_quantization_compatibility(
     hurray.PerBlockAffine.symmetric(
         axis=0, block_size=4, scale_buffer_index=3, scale_type=hurray.float32
     )
 )
 
+# Mismatched block_size or per-channel on the paged axis: refused.
 for incompatible in (
-    hurray.PerBlockAffine.symmetric(          # block_size != page_size
-        axis=0, block_size=8, scale_buffer_index=3, scale_type=hurray.float32
-    ),
-    hurray.PerChannelAffine.symmetric(        # per-channel on the paged axis
-        axis=0, scale_buffer_index=3
-    ),
+    hurray.PerBlockAffine.symmetric(axis=0, block_size=8, scale_buffer_index=3, scale_type=hurray.float32),
+    hurray.PerChannelAffine.symmetric(axis=0, scale_buffer_index=3),
 ):
     try:
-        layout.validate_quantization_compatibility(incompatible)
+        layout_small.validate_quantization_compatibility(incompatible)
+        raise AssertionError("should be refused")
+    except hurray.InvalidDescriptorError:
+        pass
+
+# Page size 16: all three schemes.
+layout = hurray.BlockPagedLayout(page_size=16, num_pages=5, paged_axis=0, num_seqs=2)
+
+# All block-structured schemes: valid when axis == 0 and block_size == page_size.
+layout.validate_quantization_compatibility(
+    hurray.PerBlockAffine.symmetric(axis=0, block_size=16, scale_buffer_index=3, scale_type=hurray.float32)
+)
+layout.validate_quantization_compatibility(hurray.NF4(axis=0, block_size=16, scale_buffer_index=3))
+layout.validate_quantization_compatibility(hurray.MXFP(axis=0, block_size=16, scale_buffer_index=3))
+
+# Off-axis: refused for all three.
+for scheme in (
+    hurray.PerBlockAffine.symmetric(axis=1, block_size=16, scale_buffer_index=3, scale_type=hurray.float32),
+    hurray.NF4(axis=1, block_size=16, scale_buffer_index=3),
+    hurray.MXFP(axis=1, block_size=16, scale_buffer_index=3),
+):
+    try:
+        layout.validate_quantization_compatibility(scheme)
         raise AssertionError("should be refused")
     except hurray.InvalidDescriptorError:
         pass

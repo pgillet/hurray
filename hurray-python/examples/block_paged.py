@@ -130,8 +130,8 @@ for incompatible, why in (
     except hurray.InvalidDescriptorError:
         print(f"  refused: {why}")
 
-print("\n  The rule: scales must stay per-page-slot, so a shared page carries its")
-print("  own. block_size == page_size is what makes that true.")
+print("\n  The rule: parameters are provisioned per physical page, so a shared page")
+print("  carries its own. block_size == page_size is what makes that true.")
 
 # ── What Python does not do ───────────────────────────────────────────────────
 
