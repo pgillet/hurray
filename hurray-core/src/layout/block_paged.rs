@@ -371,19 +371,6 @@ impl BlockPagedLayout {
         const SCHEME_NF4: u8 = 0x04;
         const SCHEME_MXFP: u8 = 0x05;
 
-        // Names the scheme an error is about. `&'static str` rather than `String`: the
-        // label is only read on a refusal, and the three arms are the only tags that
-        // reach it.
-        const fn block_structured_label(tag: u8) -> &'static str {
-            match tag {
-                SCHEME_PER_BLOCK_AFFINE => "per-block-affine (scheme 0x03)",
-                SCHEME_NF4 => "NF4 (scheme 0x04)",
-                SCHEME_MXFP => "MXFP (scheme 0x05)",
-                // The match on `u8` must be total; no other tag reaches this arm.
-                _ => "block-structured scheme",
-            }
-        }
-
         match scheme_tag {
             SCHEME_PER_CHANNEL => {
                 // Per-channel MUST NOT be applied to the paged axis (axis 0).
@@ -396,29 +383,29 @@ impl BlockPagedLayout {
                     ));
                 }
             }
-            // Per-block-affine, NF4 and MXFP share one rule: a block-structured scheme's
-            // paged-axis constraint comes from the layout's indirection (resolving a block
-            // index through block_table), not from any scheme's own arithmetic, so the same
-            // axis/block_size check applies to all three rather than being restated per scheme.
-            SCHEME_PER_BLOCK_AFFINE | SCHEME_NF4 | SCHEME_MXFP => {
-                let label = block_structured_label(scheme_tag);
-                // axis MUST be 0 (the paged / token axis).
-                if quant_axis != 0 {
-                    return Err(crate::Error::InvalidQuantization(format!(
-                        "block-paged: {label} requires axis = 0, got axis = {quant_axis}"
-                    )));
-                }
-                // block_size MUST equal page_size so parameter groups align with pages.
-                if quant_block_size != self.page_size {
-                    return Err(crate::Error::InvalidQuantization(format!(
-                        "block-paged: {label} requires block_size == page_size ({}), got \
-                         block_size = {}",
-                        self.page_size, quant_block_size
-                    )));
-                }
+            SCHEME_PER_BLOCK_AFFINE => {
+                self.validate_block_structured_paged_axis(
+                    "per-block-affine (scheme 0x03)",
+                    quant_axis,
+                    quant_block_size,
+                )?;
+            }
+            SCHEME_NF4 => {
+                self.validate_block_structured_paged_axis(
+                    "NF4 (scheme 0x04)",
+                    quant_axis,
+                    quant_block_size,
+                )?;
+            }
+            SCHEME_MXFP => {
+                self.validate_block_structured_paged_axis(
+                    "MXFP (scheme 0x05)",
+                    quant_axis,
+                    quant_block_size,
+                )?;
                 // MXFP additionally requires a positive quantized extent; an empty pool
                 // substitutes pool_extent = 0, which is not a positive multiple of block_size.
-                if scheme_tag == SCHEME_MXFP && self.num_pages == 0 {
+                if self.num_pages == 0 {
                     return Err(crate::Error::InvalidQuantization(
                         "block-paged: MXFP (scheme 0x05) requires a positive quantized extent; \
                          num_pages = 0 substitutes pool_extent = 0"
@@ -429,6 +416,39 @@ impl BlockPagedLayout {
             // Per-tensor (0x01) and unrecognized scheme tags compose without paged-layout
             // constraints; unknown-tag rejection belongs to quantization.md, not here.
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Checks the paged-axis constraint shared by every block-structured scheme:
+    /// `axis` MUST be 0 and `block_size` MUST equal `page_size`.
+    ///
+    /// WHY one helper for three call sites rather than the rule restated per scheme:
+    /// the constraint comes from the layout's indirection (resolving a block index
+    /// through `block_table`), not from any scheme's own arithmetic, so per-block
+    /// affine, NF4 and MXFP share it verbatim. `label` is supplied by each caller's
+    /// own match arm rather than looked up from `scheme_tag` a second time, so the
+    /// tag-to-label mapping has exactly one home — the match in
+    /// [`Self::validate_quantization_compatibility`] — rather than two.
+    fn validate_block_structured_paged_axis(
+        &self,
+        label: &'static str,
+        quant_axis: u32,
+        quant_block_size: u32,
+    ) -> crate::Result<()> {
+        // axis MUST be 0 (the paged / token axis).
+        if quant_axis != 0 {
+            return Err(crate::Error::InvalidQuantization(format!(
+                "block-paged: {label} requires axis = 0, got axis = {quant_axis}"
+            )));
+        }
+        // block_size MUST equal page_size so parameter groups align with pages.
+        if quant_block_size != self.page_size {
+            return Err(crate::Error::InvalidQuantization(format!(
+                "block-paged: {label} requires block_size == page_size ({}), got \
+                 block_size = {}",
+                self.page_size, quant_block_size
+            )));
         }
         Ok(())
     }
@@ -633,17 +653,20 @@ mod tests {
             .is_ok());
     }
 
-    /// Spec §block-paged.md §Quantization Compatibility: per-block-affine with axis != 0 is rejected.
+    /// Spec §block-paged.md §Quantization Compatibility: per-block-affine off the
+    /// paged axis (axis 1 or 2) is rejected.
     #[test]
     fn quant_compat_per_block_affine_axis_nonzero_rejected() {
         let layout =
             BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
-        let result = layout.validate_quantization_compatibility(0x03, 1, 16);
-        assert!(
-            result.is_err(),
-            "per-block-affine with axis=1 must be rejected"
-        );
-        assert!(matches!(result, Err(crate::Error::InvalidQuantization(_))));
+        for axis in [1, 2] {
+            let result = layout.validate_quantization_compatibility(0x03, axis, 16);
+            assert!(
+                result.is_err(),
+                "per-block-affine on axis {axis} must be rejected"
+            );
+            assert!(matches!(result, Err(crate::Error::InvalidQuantization(_))));
+        }
     }
 
     /// Spec §block-paged.md §Quantization Compatibility: per-block-affine with
@@ -795,5 +818,38 @@ mod tests {
         assert!(nonempty_pool
             .validate_quantization_compatibility(0x05, 0, 16)
             .is_ok());
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 7: the empty-pool
+    /// refusal is MXFP's alone, because it derives from MXFP's own requirement that the
+    /// quantized extent be a *positive* multiple of `block_size` — a requirement
+    /// per-block affine does not have. An empty pool (`num_pages = 0`) with axis = 0
+    /// and block_size == page_size MUST still be accepted for per-block affine.
+    #[test]
+    fn quant_compat_per_block_affine_empty_pool_is_not_rejected() {
+        let empty_pool =
+            BlockPagedLayout::new(2, 0, 0, 0, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        assert!(
+            empty_pool
+                .validate_quantization_compatibility(0x03, 0, 2)
+                .is_ok(),
+            "the empty-pool refusal is MXFP's alone; per-block affine has no positive-\
+             multiple requirement for it to violate"
+        );
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 7: likewise for
+    /// NF4 — the empty-pool refusal does not reach it either, for the same reason.
+    #[test]
+    fn quant_compat_nf4_empty_pool_is_not_rejected() {
+        let empty_pool =
+            BlockPagedLayout::new(8, 0, 0, 0, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        assert!(
+            empty_pool
+                .validate_quantization_compatibility(0x04, 0, 8)
+                .is_ok(),
+            "the empty-pool refusal is MXFP's alone; NF4 has no positive-multiple \
+             requirement for it to violate"
+        );
     }
 }

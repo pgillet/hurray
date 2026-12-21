@@ -196,6 +196,22 @@ def test_mxfp_is_accepted_once_the_pool_is_non_empty():
     nonempty_pool.validate_quantization_compatibility(_mxfp(NF4_MXFP_PAGE_SIZE))
 
 
+def test_per_block_affine_on_an_empty_pool_is_not_refused():
+    """The empty-pool refusal is MXFP's alone: it derives from MXFP's own requirement
+    that the quantized extent be a positive multiple of block_size, which per-block
+    affine does not have. num_pages = 0 with axis = 0 and block_size == page_size
+    must still be accepted."""
+    empty_pool = _layout(page_size=2, num_pages=0, num_seqs=0)
+    empty_pool.validate_quantization_compatibility(_per_block(2))
+
+
+def test_nf4_on_an_empty_pool_is_not_refused():
+    """Same point as the previous test, for NF4: the empty-pool refusal does not
+    reach it either."""
+    empty_pool = _layout(page_size=8, num_pages=0, num_seqs=0)
+    empty_pool.validate_quantization_compatibility(_nf4(8))
+
+
 def test_the_check_takes_the_object_not_a_tag():
     """A caller already has the quantization descriptor; 0x03 would be a byte to look
     up rather than a thing to pass."""
