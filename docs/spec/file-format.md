@@ -118,8 +118,11 @@ bytes between buffers MUST be `0x00`.
 
 ### Empty Tensors
 
-An empty tensor (any dimension size `0`) has data buffer byte size `0`. Its data
-buffer region occupies `0` bytes. The writer MUST still insert sufficient padding
+An empty tensor (any dimension size `0`) has data buffer byte size `0`, unless the
+layout states a physical storage extent of its own, in which case that extent
+governs and MUST be satisfied exactly (`data-model.md` § Empty Tensors;
+`layouts/block-paged.md` is the one such layout). Its data buffer region occupies
+exactly the declared byte size. The writer MUST still insert sufficient padding
 after the descriptor to satisfy alignment requirements for the *next* descriptor.
 
 ---
@@ -222,7 +225,7 @@ data buffers. Every tensor — head and members alike — gets its own index ent
 
 **No `data_buffer_alignment` padding after a head.** § Data Buffer Placement's alignment
 rule applies to a tensor's data buffer(s); a `buffer_count = 0` head has none — unlike an
-*empty* tensor (§ Empty Tensors), which still has one buffer of `byte_size = 0` and is
+*empty* tensor (§ Empty Tensors), which still declares at least one data buffer and is
 therefore still aligned as a buffer. A writer MUST NOT insert `data_buffer_alignment`
 padding after a composite head's descriptor. The next descriptor (the head's first
 member) follows at the ordinary `8`-byte descriptor-aligned offset (§ Descriptor
@@ -360,7 +363,7 @@ A conforming streaming writer produces a valid Hurray file in a single forward p
       next `data_buffer_alignment` boundary. A tensor with `buffer_count = 0` (a
       composite head; see [§ Composite Tensors](#composite-tensors)) has no data
       buffer to align, and the writer MUST NOT insert this padding. An *empty*
-      tensor (§ Empty Tensors) declares one buffer of `byte_size = 0` and is padded
+      tensor (§ Empty Tensors) declares at least one data buffer and is padded
       here like any other.
    d. Record the current byte offset as `data_offset`.
    e. Write each data buffer, inserting `0x00` padding *between* buffers to place

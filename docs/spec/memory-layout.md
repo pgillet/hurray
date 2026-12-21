@@ -224,9 +224,10 @@ Stated over addresses, which does locate it. Let `stored_extent` be the number o
 
 - `offset_max + 1` for a layout with no padding, which stores exactly the span it
   addresses;
-- the layout's own stored slot count for a layout with padding, whose boundary tiles or
-  unused curve cells are storage no index reaches (`layouts/tiled.md` § Boundary Padding,
-  `layouts/morton.md` § Buffer Size).
+- the layout's own stored slot count for a layout that stores slots no index reaches: a
+  padded layout's boundary tiles or unused curve cells (`layouts/tiled.md` § Boundary
+  Padding, `layouts/morton.md` § Buffer Size), or a page pool's unreferenced and partially
+  filled pages (`layouts/block-paged.md` § Storage Invariants).
 
 `stored_extent` counts **element slots, before any rounding to whole packing groups** —
 taking a padded layout's byte-rounded buffer size instead would make the interval below
@@ -238,8 +239,12 @@ group_end  = anchor_bit + ceil(stored_extent / P) * 8 * G
 ```
 
 and the bits from `stored_end` to `group_end` MUST be `0x0`. For a contiguous tensor this
-is exactly `element-types.md`'s requirement. A tensor with **zero elements** stores no slot
-and has no final packing group, so nothing is required to be cleared for it.
+is exactly `element-types.md`'s requirement. A tensor whose **`stored_extent` is `0`** has
+no final packing group, so nothing is required to be cleared for it. A tensor with zero
+logical elements has `stored_extent = 0` under every layout that stores exactly the span it
+addresses; where a layout states a physical storage extent of its own, that extent governs
+and is its `stored_extent`, and a positive one keeps the requirement however few logical
+elements the tensor holds.
 
 > **Note (non-normative):** The two bounds differ only where the stored slots stop
 > part-way through a group. Nine 6-bit slots are 54 bits and occupy three groups, so the
@@ -277,9 +282,13 @@ The layout MUST NOT reach below its buffer either: writing `offset_min` for the 
 addressed offset, the bit `anchor_bit + offset_min * B` MUST NOT be negative. A reader MUST
 reject a descriptor that violates either constraint.
 
-A tensor with **zero elements** addresses nothing, so neither bound applies to it: its
-buffer MUST still reach its `byte_offset`, which `metadata.md` § byte_offset requires to be
-within buffer 0 whether or not an element follows it, and needs nothing beyond it.
+A tensor whose **`stored_extent` is `0`** addresses nothing, so neither bound applies to
+it: its buffer MUST still reach its `byte_offset`, which `metadata.md` § byte_offset
+requires to be within buffer 0 whether or not an element follows it, and needs nothing
+beyond it. A tensor with zero logical elements has `stored_extent = 0` under every layout
+that stores exactly the span it addresses; where a layout states a physical storage extent
+of its own, that extent governs and remains exact, under that layout's own buffer-size rule
+rather than the bound above.
 
 > **Note (non-normative):** For a contiguous tensor `byte_offset` is 0 and
 > `offset_max = N - 1`, so this reduces to `ceil(N / P) * G` and the two statements agree.

@@ -137,6 +137,22 @@ descriptors that violate them, unless operating in permissive mode. A reader is 
 required to validate that aliased page IDs carry identical content: aliasing is
 expressible, not validated (see § Prefix Sharing).
 
+**Logically empty batch.** A block-paged tensor with `num_seqs = 0` has `shape[0] = 0` and
+therefore `element_count = 0`, but invariant 4 governs its `page_pool` regardless: with a
+positive `num_pages` the pool stores `num_pages * page_size * num_heads * head_dim` element
+slots and its buffer is **not** empty, and the active scheme's parameter buffers are sized
+by § Paged-Axis Quantization Parameters rule 3 rather than by the logical element count.
+This is the layout-stated physical storage extent that `data-model.md` § Empty Tensors and
+`file-format.md` § Empty Tensors yield to, and the `stored_extent` on which
+`memory-layout.md` § Sub-Byte Types § Padding bits keys the final-packing-group
+requirement — a pool of packed sub-byte slots has a final group to clear even when no
+sequence is in flight.
+
+> **Note (non-normative):** This is the representation a decode worker holds between
+> batches: allocated pages, no sequences in flight. Logical emptiness and physical storage
+> emptiness are separate properties for this layout; `element_count = 0` remains the
+> definition of an empty tensor.
+
 **Partial trailing page.** A sequence's token count need not be a multiple of
 `page_size`; the slots in its final page beyond the valid token count are **undefined**.
 A reader MUST NOT read past a sequence's valid token count (bounded by `seq_ptr` and the
@@ -368,26 +384,33 @@ whether or not that quantity is restated below.
    > zero. Neither side performs reachability analysis, and filling every entry with a
    > value the active scheme considers valid is cheaper than either side doing so.
 
-7. **Empty cases.** `N` is derived from rule 3's formula and from nothing else. Four
-   emptinesses can arise independently of one another, and a reader MUST evaluate each on
-   its own terms:
+7. **Empty cases.** `N` is derived from rule 3's formula and from nothing else. Four cases
+   arise, and a reader MUST evaluate each on its own terms. They are four cases to check,
+   not four independent conditions: the second and the fourth are one condition seen from
+   two sides, since `pool_extent = num_pages * page_size` and `page_size` is at least `1`,
+   so `pool_extent` is `0` exactly when `num_pages` is `0`.
    - **Empty logical batch** (`num_seqs = 0`, hence `shape[0] = 0`). This does not affect
      `N`: rule 3 derives `N` without reference to `shape[0]`. It does not trigger the
      empty-axis waiver in `quantization/per-block-affine.md` and `quantization/nf4.md`
      § Validity Constraints either, since rule 2 evaluates that waiver against
-     `pool_extent`.
-   - **Empty physical pool** (`num_pages = 0`, hence `pool_extent = 0`, `page_size` being
-     at least `1`). `N` is `0`.
+     `pool_extent`. With a positive `num_pages` the tensor is logically empty and
+     physically non-empty at once; § Storage Invariants states what that requires of
+     `page_pool`, and `data-model.md` § Empty Tensors is the general rule it yields to.
+   - **Empty physical pool** (`num_pages = 0`). `N` is `0`.
    - **Empty non-paged dimension** (`num_heads = 0` or `head_dim = 0`, which ADR-007
      permits). `N` is `0` while `pool_extent` MAY be positive.
-   - **Empty effective quantized extent** (`pool_extent = 0`). MXFP (`0x05`) requires the
-     effective quantized extent to be a **positive** multiple of `block_size`, so a
-     reader MUST reject an MXFP descriptor on a block-paged tensor whose `pool_extent` is
-     `0`.
+   - **Empty effective quantized extent** (`pool_extent = 0`) — the empty-pool condition
+     above, read as an extent rather than as a count. MXFP (`0x05`) requires the effective
+     quantized extent to be a **positive** multiple of `block_size`, so a reader MUST
+     reject an MXFP descriptor on a block-paged tensor whose `pool_extent` is `0`.
 
-   Whenever `N` is `0`, the `N = 0` branch of `quantization.md` § Buffer Table Placement
-   Rules rule 3 governs: a parameter entry's `byte_size` MUST be `0`, and its pointer MAY
-   be null.
+   Whenever `N` is `0`, every parameter entry is empty: `byte_size` `0`, and a pointer that
+   MAY be null. The authority for that differs by scheme, and rule 3 is not a universal
+   one. For an asymmetric affine scheme referencing both a scale array and an explicit
+   zero-point array — the only case rule 3's preamble covers — it is the `N = 0` branch of
+   `quantization.md` § Buffer Table Placement Rules rule 3. For a symmetric affine scheme,
+   for NF4 and for MXFP, it is the scheme's own § Referenced Buffer(s), whose exact byte
+   sizes (`N * W`, `N * 4` and `N` respectively) evaluate to `0`.
 
    > **Note (non-normative):** A positive effective quantized extent and a zero parameter
    > count are not mutually exclusive, and nothing here requires `num_heads` or `head_dim`
