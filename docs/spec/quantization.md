@@ -142,24 +142,34 @@ fewer than `block_size` valid logical elements. The active scheme's policy
 applies; readers implementing multiple schemes MUST apply the partial-block
 rule of the active scheme.
 
+Each policy below is stated in terms of the **effective quantized extent** `E`:
+the extent of `axis` against which the active scheme's constraints are
+evaluated. `E` is `shape[axis]`, unless a layout-specific composition rule
+substitutes a different extent — for example `layouts/block-paged.md`
+§ Paged-Axis Quantization Parameters. Each bullet delegates to the scheme's own
+section, which is where the constraint is normative; this section does not
+restate it.
+
 - **Per-block-affine** (`0x03`): a partial trailing block is **permitted**. A
   block groups logical indices and imposes no storage arrangement of its own,
-  so when `shape[axis]` is not a multiple of `block_size`, the partial final
-  block at each outer position holds exactly `shape[axis] mod block_size`
-  valid logical elements and no storage is required beyond them. The scale (and zero-point) arrays MUST contain one
-  entry per block, including the partial final block. See
+  so when `E` is not a multiple of `block_size`, the partial final block at each
+  outer position holds exactly `E mod block_size` valid logical elements and no
+  storage is required beyond them. The scale (and zero-point) arrays MUST contain
+  one entry per block, including the partial final block. See
   `quantization/per-block-affine.md` § Partial Trailing Blocks for the
   normative rule.
 - **NF4** (`0x04`): a partial trailing block is **permitted** under the same
   rules as per-block-affine, since NF4 derives its block index computation
   from per-block-affine. See `quantization/per-block-affine.md` § Partial
   Trailing Blocks.
-- **MXFP** (`0x05`): a partial trailing block is **NOT permitted**.
-  `shape[axis]` MUST be a positive multiple of `block_size`. This restriction
-  is normative under the OCP MX v1.0 specification: microscaling hardware
-  assumes exact block alignment along the quantized axis. A reader MUST
-  reject an MXFP descriptor whose `shape[axis]` is not a positive multiple of
-  `block_size`. See `quantization/mxfp.md` § Validity Constraints.
+- **MXFP** (`0x05`): a partial trailing block is **NOT permitted**; every block
+  along `axis` is full, which requires `E` to be a positive multiple of
+  `block_size`. This restriction is normative under the OCP MX v1.0
+  specification: microscaling hardware assumes exact block alignment along the
+  quantized axis.
+  `quantization/mxfp.md` § Validity Constraints states the constraint and the
+  rejection it requires, evaluated against `E`; for the paged case see also
+  `layouts/block-paged.md` § Paged-Axis Quantization Parameters rule 7.
 
 A reader that supports multiple schemes MUST dispatch on `scheme_tag` and
 apply the corresponding partial-block rule. A reader MUST NOT cross-apply the

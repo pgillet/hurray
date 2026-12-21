@@ -70,11 +70,13 @@ rules:
 
 - **Per-tensor affine (`0x01`)** references no buffer, so there is nothing to provision
   and no count to state. It composes unchanged.
-- **A scheme quantizing axis 1 or 2** is not indexed along the paged axis at all. Paging
-  does not alter `shape[1]` or `shape[2]`, so its count and selection are its own,
-  unmodified. There is **no layout override for per-channel affine** — the hook in
-  `per-channel-affine.md` § Referenced Buffers pointing at this layout is vacuous and
-  must go.
+- **Per-channel affine (`0x02`) on axis 1 or 2** is not indexed along the paged axis at
+  all: it selects its parameter from `i_axis` alone, and paging does not alter `shape[1]`
+  or `shape[2]`, so its count and selection are its own, unmodified. There is **no layout
+  override for per-channel affine** — the hook in `per-channel-affine.md` § Referenced
+  Buffers pointing at this layout is vacuous and must go. This reasoning reaches
+  per-channel affine **only**; see § 3 for why it does not extend to a block-structured
+  scheme off the paged axis.
 - **A block-structured scheme (`0x03`, `0x04`, `0x05`) with `axis = 0`** has a paged-axis
   block index, and that index is what gets resolved. Its count becomes
   `num_pages * num_heads * head_dim`.
@@ -144,12 +146,26 @@ a reader MUST reject otherwise.
 The `axis = 0` half is carried over rather than decided here: the superseded § Per-scheme
 composition already required it of `0x03`, and `hurray-core` has always enforced it. What
 is new is extending it to `0x04` and `0x05`, which the old text left unaddressed and the
-validator accepted silently on any axis. The extension is a conservative scope, not a
-soundness requirement — a block scheme on axis 1 or 2 is paging-independent and would be
-coherent there, for the same reason per-channel affine already is. Permitting it is
+validator accepted silently on any axis. Permitting it is
 [#327](https://github.com/pgillet/hurray/issues/327), deliberately kept out of a defect
 fix: it reverses an explicit `MUST`, so it is a behaviour change in `hurray-core` and not
-a spec edit alone. Each scheme's **own** `block_size` constraints continue to apply unchanged —
+a spec edit alone.
+
+**The prohibition is not merely conservative, and an earlier draft of this ADR said
+otherwise.** That draft argued a block-structured scheme on axis 1 or 2 would be
+paging-independent "for the same reason per-channel affine is". It would not. Per-channel
+affine selects from `i_axis` alone; a block scheme's index is
+`b = outer * num_blocks_per_axis + floor(i_axis / block_size)`, where `outer` is the
+row-major index over the *other* axes — **axis 0 among them**. Its parameter therefore
+depends on the logical token position, which is exactly what physical provisioning exists
+to eliminate: with `shape = [4, 1, 2]`, `page_size = 2`, `num_pages = 1`,
+`block_table = [0, 0]` (two sequences aliasing page 0), `axis = 2`, `block_size = 2` and
+scales `[1, 1, 10, 10]`, logical indices `[0, 0, 0]` and `[2, 0, 0]` reach the same stored
+element and select parameters 0 and 2 — the same quantum reads as 1 through one sequence
+and 10 through the other. Off-axis block quantization has a **different parameter
+dependency set**, not an absence of dependence on the paged axis, so admitting it means
+defining its mapping over a physical outer index — or deciding, as a separate semantic
+choice, that shared storage may carry different logical values. Each scheme's **own** `block_size` constraints continue to apply unchanged —
 power of two for all three, `>= 2` for `0x03`, `>= 8` for `0x04`, `[16, 2048]` for
 `0x05`. Where `page_size` cannot satisfy them the combination is not expressible, and the
 descriptor is rejected by the scheme's existing validity constraint rather than by a new
@@ -183,8 +199,11 @@ follow, and all three must be stated because each is a way to get the byte size 
   page whose parameters its valid tokens require, so no parameter is undefined.
 - **Pages no block-table entry names are provisioned too.** A writer MUST therefore write
   a value satisfying the active scheme's per-value constraints into *every* entry —
-  zero-filling a spare page's scales produces a `0.0` that `0x03` and `0x04` forbid and
-  that is MXFP's reserved NaN byte `0x00`. A reader MUST NOT make reachability a
+  zero-filling a spare page's scales produces a `0.0` that per-block affine forbids and
+  that is MXFP's reserved NaN byte `0x00`. NF4 is the exception and an earlier draft of
+  this ADR got it wrong: `nf4.md` requires a finite, *non-negative* `float32`, and an
+  all-zero block's absolute maximum is zero, so a zero-filled NF4 scale array is valid on
+  that ground. The obligation stands for the schemes that do constrain it. A reader MUST NOT make reachability a
   precondition for validity. Neither side performs reachability analysis.
 - **An empty batch does not empty the array.** With `num_seqs = 0` and `num_pages > 0`,
   `shape[0]` is `0` but `N` is not — just as `page_pool`'s own size is not. A reader MUST
@@ -317,8 +336,12 @@ Non-normative and implementation, applied in the same pass as the spec amendment
   supports.
 
 No fixture exists for a quantized block-paged descriptor, so nothing frozen is at risk.
-Any new fixture must avoid `page_size == num_heads * head_dim`, the one configuration
-where the old and new arrays have the same byte size and a wrong implementation passes.
+A later implementation needs **both** cardinality cases, not one: an *unequal*-cardinality
+vector catches wrong sizing, and an *equal*-cardinality one — `page_size == num_heads *
+head_dim`, carrying **non-uniform** scale and zero-point values — catches wrong selection
+while every buffer passes its size check. An earlier draft of this section said only to
+avoid the equal case; avoiding it hides exactly the failure that survives size validation.
+Uniform parameter values conceal it just as effectively, so the vectors must vary.
 
 ## Findings Routed Elsewhere
 
@@ -337,9 +360,11 @@ where the old and new arrays have the same byte size and a wrong implementation 
   producer with per-token KV scales. The remedy is a scheme or a relaxation, not a layout
   override.
 - **Block-structured schemes off the paged axis**, now prohibited by § 3 for all three.
-  Paging-independent and coherent, and blockwise-along-the-feature-axis is NF4's common
-  form, so the configuration has a named producer rather than a hypothetical one.
-  [#327](https://github.com/pgillet/hurray/issues/327).
+  Blockwise-along-the-feature-axis is NF4's common form, so the configuration has a named
+  producer rather than a hypothetical one — but, per § 3, it is **not** coherent under the
+  ordinary off-axis mapping, whose `outer` index runs over the paged axis. Admitting it
+  requires defining the mapping over a physical outer index, which is a design question
+  rather than a relaxation. [#327](https://github.com/pgillet/hurray/issues/327).
 - **Sub-page block quantization** (`block_size` dividing `page_size`), per § Alternatives
   Considered. **Trigger:** NF4 or MXFP wanted at `page_size < 16`.
 - **Whether a future non-zero `paged_axis`** carries the same rule. Out of scope while
