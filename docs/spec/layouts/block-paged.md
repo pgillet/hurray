@@ -49,16 +49,17 @@ MUST be axis 0 (`paged_axis = 0`).
 ## Buffer Table
 
 A block-paged tensor descriptor MUST have `buffer_count >= 3` in the buffer table.
-Buffers 0–2 are always present; buffers 3 and up are present only when the
-`HAS_QUANTIZATION` flag is set, per the placement rules in `quantization.md`.
+Buffers 0–2 are always present; buffers 3 and up are present only when the active
+quantization scheme references a parameter buffer, per the placement rules in
+`quantization.md` § Buffer Table Placement Rules.
 
 | Buffer index | Name | Element type | Length | Description |
 |---|---|---|---|---|
 | 0 | `page_pool` | tensor storage type | `num_pages * page_size * num_heads * head_dim` elements | Flat pool of fixed-size pages. Page `p` occupies the contiguous slice `[p * page_size * num_heads * head_dim, (p + 1) * page_size * num_heads * head_dim)`. |
 | 1 | `block_table` | `uint32` or `uint64` (per `block_table_index_type`) | `total_logical_pages` elements | Concatenation of every sequence's page-ID list, in sequence order. `block_table[k]` is the physical page ID of the `k`-th logical page across the batch. |
 | 2 | `seq_ptr` | `uint32` or `uint64` (per `block_table_index_type`) | `num_seqs + 1` elements | Offset array into `block_table`. Sequence `s` owns `block_table[seq_ptr[s]..seq_ptr[s+1])`. `seq_ptr[0] = 0` and `seq_ptr[num_seqs] = total_logical_pages`. |
-| 3 | `scales` | quantization scale type | `num_pages * page_size` elements (per-token) | Present only when `HAS_QUANTIZATION` is set. Paged through the **same** `block_table` as the values. |
-| 4 | `zero_points` | quantization zero-point type | same length as `scales` | Present only for an asymmetric scheme that uses a separate zero-point buffer (see `quantization.md` § Buffer Table Placement Rules). |
+| 3 | `scales` | quantization scale type | `num_pages * num_heads * head_dim` elements | Present only when the active scheme references a scale buffer. The length shown is that of a scheme carrying its parameters on the paged axis, indexed by resolving the paged-axis block index through the **same** `block_table` as the values (see § Paged-Axis Quantization Parameters); when the active scheme instead carries its parameters on axis 1 or 2, this entry's length and indexing are the scheme's own (see `quantization/per-channel-affine.md` § Referenced Buffers and `quantization.md` § Buffer Table Placement Rules). |
+| 4 | `zero_points` | quantization zero-point type | same length as `scales` | Present only when the active scheme references a separate explicit zero-point array; when that scheme carries its parameters on axis 1 or 2, this entry's length and indexing are the scheme's own (see `quantization/per-channel-affine.md` § Referenced Buffers and `quantization.md` § Buffer Table Placement Rules). |
 
 where `total_logical_pages = seq_ptr[num_seqs]`.
 
@@ -68,6 +69,12 @@ where `total_logical_pages = seq_ptr[num_seqs]`.
 > **Note (non-normative):** Empty batch (`num_seqs = 0`): `block_table` (buffer 1) is
 > empty (`byte_size = 0`, and MAY be a null pointer per `buffer-protocol.md`), and
 > `seq_ptr` (buffer 2) contains exactly one element, `seq_ptr[0] = 0`.
+
+> **Note (non-normative):** `HAS_QUANTIZATION` being set is not by itself a reason for a
+> fourth buffer. Per-tensor affine (`0x01`) sets the flag and carries its scale and zero
+> point inline, so such a descriptor has `buffer_count = 3`. Nor does an empty batch empty
+> the parameter arrays: their entry count follows `num_pages`, not `num_seqs`. Both points
+> are normative in § Paged-Axis Quantization Parameters (rules 1 and 7).
 
 ## Additional Descriptor Fields
 
@@ -107,9 +114,13 @@ A conforming writer MUST ensure:
    `num_pages * page_size * num_heads * head_dim * element_byte_width` bytes (or the
    sub-byte equivalent, `ceil(num_pages * page_size * num_heads * head_dim / packing_factor)`,
    where `packing_factor` is as defined in `memory-layout.md` § Sub-Byte Types).
-5. When `HAS_QUANTIZATION` is set, `scales` (and `zero_points`, when present) are
-   indexed by the **same** `block_table`, with one entry per page slot
-   (`num_pages * page_size` entries).
+5. When the active quantization scheme carries parameters on the paged axis, `scales`
+   (and `zero_points`, when present) hold exactly `num_pages * num_heads * head_dim`
+   entries, indexed by resolving the paged-axis block index through the **same**
+   `block_table` as the values (see § Paged-Axis Quantization Parameters). That entry
+   count is a function of `num_pages`, `num_heads` and `head_dim` alone: it is
+   independent of `shape[0]`, of `seq_ptr`, of the contents of `block_table`, and of any
+   aliasing among page IDs.
 6. `paged_axis = 0`.
 
 A conforming reader SHOULD validate invariants (1)–(3) and (6) and MUST reject
@@ -123,6 +134,11 @@ A reader MUST NOT read past a sequence's valid token count (bounded by `seq_ptr`
 sequence's token count). A writer SHOULD zero those unused slots when transferring across
 a trust or tenant boundary.
 
+Quantization parameters, by contrast, are provisioned for the whole page: a partial
+trailing page creates no undefined parameter entries, and every provisioned entry MUST
+hold a value valid under the active scheme (see § Paged-Axis Quantization Parameters,
+rule 6).
+
 ## Element Lookup
 
 To retrieve the value at token `t` of sequence `s`, head `h`, dimension `d`:
@@ -135,9 +151,16 @@ flat           = ((phys_page * page_size + offset_in_page) * num_heads + h) * he
 value          = page_pool[flat]
 ```
 
-When the tensor is quantized, dequantize `value` using
-`scales[phys_page * page_size + offset_in_page]` (and the corresponding `zero_points`
-entry for an asymmetric scheme), per the active scheme in `quantization.md`.
+When the tensor is quantized under a scheme that carries its parameters on the paged
+axis, dequantize `value` using `scales[(phys_page * num_heads + h) * head_dim + d]` (and
+the corresponding `zero_points` entry for an asymmetric scheme with an explicit
+zero-point array), per the active scheme in `quantization.md`. `offset_in_page` does not
+appear: every token in a page shares that page's parameters. § Paged-Axis Quantization
+Parameters states which schemes this applies to and how the parameter arrays are sized.
+
+> **Note (non-normative):** The parameter index is the `flat` formula above with the
+> `page_size` term deleted, so a reader computes it from the nesting it has just used for
+> the value.
 
 ## Prefix Sharing
 
@@ -157,57 +180,197 @@ snapshot.
 
 ## Quantization Compatibility
 
-Block-paged tensors MAY be quantized using the schemes defined in `quantization.md`. The
-quantization-parameter buffers occupy buffer indices 3 and up, per `quantization.md`
-§ Buffer Table Placement Rules. The following rules govern how those schemes compose with
-the paged structure.
+Block-paged tensors MAY be quantized using the schemes defined in `quantization.md`. A
+scheme that references parameter buffers places them at buffer indices 3 and up, per
+`quantization.md` § Buffer Table Placement Rules. The section below governs how each
+scheme composes with the paged structure.
 
-### Per-page-slot parameters
+### Paged-Axis Quantization Parameters
 
-For a quantized block-paged tensor, scales (and zero-points, when present) are stored
-**per page slot**: the scale array has exactly `num_pages * page_size` entries, and it is
-paged through the **same** `block_table` as the values. The scale for the element at
-physical page `p`, slot `i` lives at `scales[p * page_size + i]`. This is the indexing
-already given in § Element Lookup: a reader dequantizes using
-`scales[phys_page * page_size + offset_in_page]` (and the corresponding `zero_points`
-entry for an asymmetric scheme). Zero-point parameters, when carried in a separate buffer,
-follow the same per-page-slot layout.
+Paging is an **indirection applied to the parameter array exactly as it is applied to the
+values**. The active scheme keeps its own partition of the tensor's elements into
+parameter groups; the layout resolves the paged-axis block index through `block_table`,
+provisions one group per **physical** page, and orders the groups page-major. Stated once:
+**the scheme owns the partition of elements into parameter groups; the layout owns the
+ordering of those groups.** The decision this section records, and the alternatives
+weighed against it, are in `docs/adr/ADR-046-paged-axis-quantization-parameters.md`.
 
-> **Note (non-normative):** Per-page co-location is required so that a shared (aliased)
-> page carries its own scales. Because two sequences may name the same physical page ID
-> in their `block_table` slices (see § Prefix Sharing), storing scales per logical token
-> would force a shared page's leading tokens to be dequantized with different scales
-> depending on the aliasing sequence, breaking numerical coherence of the prefix. Paging
-> the scales through the same `block_table` as the values keeps every aliased reference to
-> a page numerically identical.
+Throughout this section:
 
-### Scale-buffer size
+```text
+num_heads   = shape[1]
+head_dim    = shape[2]
+pool_extent = num_pages * page_size
+```
 
-The standard per-block-affine scale-buffer-size formula in `quantization.md` (which yields
-`shape[axis] / block_size` scale entries) does NOT apply to block-paged. A reader MUST
-compute the scale-buffer size as `num_pages * page_size` entries from the page structure,
-because scales are stored per physical page slot rather than per logical token. This is
-what allows an aliased/shared page to carry its own scales and keeps prefix sharing
-numerically coherent.
+`pool_extent` is the extent of the paged axis **in storage**. It is unrelated to
+`shape[0]` (`total_tokens`), which counts the valid logical tokens of the batch.
 
-### Per-scheme composition
+**The general rule.** On the paged axis, every quantity the active scheme derives from
+`shape[axis]` MUST be derived from `pool_extent` instead. The rules below are what that
+substitution yields for the schemes defined in this version; a reader MUST apply the
+substitution to any paged-axis quantity the active scheme derives from `shape[axis]`,
+whether or not that quantity is restated below.
 
-- **Per-tensor** schemes (`scheme_tag = 0x01`, see `quantization.md`) compose normally:
-  one scale (and zero-point) applies to the whole tensor.
-- **Per-channel** schemes (`scheme_tag = 0x02`) compose normally when the quantization
-  axis is `num_heads` (axis 1) or `head_dim` (axis 2). The per-channel parameters are
-  indexed by channel along that axis and are independent of the paged structure.
-- **Per-block-affine** (`scheme_tag = 0x03`) composes only under the constraint that the
-  quantization descriptor's `axis` field MUST be `0` (the paged / token axis) and
-  `block_size` MUST equal `page_size`. Under this constraint the per-block parameters
-  coincide exactly with the per-page-slot parameters described above. A reader MUST reject
-  a block-paged descriptor using `scheme_tag = 0x03` whose `axis` field is not `0`, or
-  whose `block_size` is not equal to `page_size`.
+> **Note (non-normative):** The substitution surfaces in the scheme files as three
+> override hooks, and a generic reader must honour all three together: the **parameter
+> count** (each scheme's § Referenced Buffer(s)), the **extent** a validity bound is
+> evaluated against (§ Validity Constraints), and the **selection function** that maps an
+> element to its parameter group (`quantization/per-block-affine.md` § Block Layout, which
+> NF4 and MXFP follow). Rules 3, 2 and 4 below are what those three resolve to here.
 
-A writer MUST NOT quantize the paged / token axis (axis 0) with the per-channel scheme
-(`scheme_tag = 0x02`); paged-axis quantization MUST use per-block-affine under the
-`block_size == page_size` constraint above, so that scales remain per-page-slot and
-aliasing stays coherent.
+1. **Which schemes the paging reaches.**
+   1. A scheme that carries its parameters inline and references no buffer — per-tensor
+      affine (`0x01`) — composes unchanged: it has no parameter array and no parameter
+      count, and rules 2–7 do not apply to it. A block-paged descriptor using `0x01` MUST
+      have `buffer_count = 3`.
+   2. Per-channel affine (`0x02`) whose `axis` field is `1` or `2` composes unchanged. Its
+      parameter count and its selection function are its own, computed from the logical
+      shape, which paging does not alter on those axes. **No layout override applies to
+      such a descriptor**; in particular, rules 2–7 do not.
+   3. A block-structured scheme — per-block affine (`0x03`), NF4 (`0x04`), or MXFP
+      (`0x05`) — on a block-paged tensor MUST declare `axis = 0`, and composes under
+      rules 2–7. A reader MUST reject a block-paged descriptor in which a
+      block-structured scheme declares any other axis.
+
+      > **Note (non-normative):** For `0x03` this is the rule earlier drafts of this
+      > layout already stated; `0x04` and `0x05` were left unaddressed there and are
+      > brought under it here. A block-structured scheme on axis 1 or 2 would be
+      > paging-independent, so the prohibition is a conservative scope rather than a
+      > soundness requirement. `docs/adr/ADR-046-paged-axis-quantization-parameters.md`
+      > § Open Questions Deferred records what this section deliberately leaves open,
+      > including revisiting this prohibition.
+
+   4. Per-channel affine (`0x02`) MUST NOT declare `axis = 0` on a block-paged tensor. A
+      reader MUST reject such a descriptor.
+
+   > **Note (non-normative):** Per-channel affine assigns one parameter per index along
+   > its axis; it has no paged-axis *block* index for the paging to resolve, so the rule
+   > of this section is not even expressible for it. The prohibition is the one earlier
+   > drafts of this layout already stated; only its justification has changed.
+
+2. **The paged-axis constraint.** For a block-structured scheme, `block_size` MUST equal
+   `page_size`. A reader MUST reject a descriptor that violates this.
+
+   The scheme's own `block_size` constraints apply unchanged: a power of two for all
+   three schemes, greater than or equal to `2` for `0x03`, greater than or equal to `8`
+   for `0x04`, and in the range `[16, 2048]` for `0x05`. Where `page_size` cannot satisfy
+   them the combination is not expressible, and a reader MUST reject the descriptor — by
+   the scheme's existing validity constraint, not by any prohibition added here. The
+   smallest admissible `page_size` is therefore `2` for `0x03`, `8` for `0x04`, and `16`
+   for `0x05`.
+
+   `quantization/per-block-affine.md` and `quantization/nf4.md` § Validity Constraints
+   additionally require `block_size` to be less than or equal to `shape[axis]` whenever
+   `shape[axis]` is greater than `0`. On the paged axis that upper bound MUST be
+   evaluated against `pool_extent`, not against `shape[0]`, per the general rule above. A
+   reader MUST NOT reject a paged-axis descriptor on the ground that `block_size` exceeds
+   `shape[0]`.
+
+   > **Note (non-normative):** Without that last clause, a batch whose total token count
+   > is below one page — three tokens with `page_size = 4` — would be rejected although
+   > its pool is perfectly well formed.
+
+   > **Note (non-normative):** `page_size` is not itself required to be a power of two,
+   > and this layout does not constrain it: doing so would restrict every *unquantized*
+   > paged tensor in order to serve a quantization case. The consequence is only that a
+   > non-power-of-two `page_size` admits no block-structured scheme at all — rule 1.3
+   > leaves such a scheme no axis other than the paged one to sit on. `page_size = 4`
+   > admits `0x03` alone; `8` admits `0x03` and `0x04`; `16` and `32` admit all three.
+
+3. **Parameter count.** For a block-structured scheme, the count `N` used by
+   `quantization.md` § Buffer Table Placement Rules rule 3 and by the active scheme's
+   § Referenced Buffer(s) is
+
+   ```text
+   N = num_pages * num_heads * head_dim
+   ```
+
+   replacing that scheme's `num_blocks`.
+
+   `N` is a function of `num_pages`, `num_heads` and `head_dim` alone. It is independent
+   of `shape[0]`, of `seq_ptr`, of the contents of `block_table`, and of any aliasing
+   among page IDs. A reader MUST NOT derive `N` from `shape[0]`, and MUST NOT infer
+   `N = 0` from `shape[0] = 0`.
+
+   > **Note (non-normative):** `N` is the scheme's own `num_blocks` with `shape[0]`
+   > replaced by `pool_extent` — `ceil(pool_extent / block_size) * num_heads * head_dim`,
+   > which with `block_size = page_size` is `num_pages * num_heads * head_dim`. This is
+   > the general rule applied to one formula, not a second formula.
+
+4. **Selection function.** For the element at token `t` of sequence `s`, head `h`,
+   dimension `d`, with `phys_page` as § Element Lookup computes it:
+
+   ```text
+   phys_page = block_table[seq_ptr[s] + t / page_size]
+   b         = (phys_page * num_heads + h) * head_dim + d
+   ```
+
+   A reader MUST dequantize that element with `scale[b]`, and with `zero_point[b]` for an
+   asymmetric scheme carrying an explicit zero-point array, applying the active scheme's
+   dequantization formula. `offset_in_page` does not appear: every token in a page shares
+   that page's parameters. Physical page `p`'s parameters therefore occupy the contiguous
+   range `[p * num_heads * head_dim, (p + 1) * num_heads * head_dim)`.
+
+   > **Note (non-normative):** This is § Element Lookup's `flat` formula with the
+   > `page_size` term deleted, so a reader computes the parameter index from the nesting
+   > it has just used for the value.
+
+5. **Buffer sizing.** Placement and `byte_size` are governed by `quantization.md`
+   § Buffer Table Placement Rules rule 3 with this `N`, unchanged: `N * W` bytes for the
+   scale array, where `W` is the byte size of one value of the scheme's `scale_type_tag`,
+   and `N * 4` bytes for an explicit zero-point array, the two held end to end with no
+   padding between them when they share one entry. A symmetric `0x03` descriptor, and
+   `0x04` and `0x05` which reference a scale array alone, size their entries per their own
+   § Referenced Buffer(s) with this `N` — `N * 4` bytes for NF4's `float32` `absmax`
+   values, `N` bytes for MXFP's `float8_e8m0` values.
+
+   Quantization-parameter buffers occupy buffer indices `3` and above. A reader MUST
+   reject a descriptor whose `scale_buffer_index`, or whose `zero_point_buffer_index`
+   when that field is in use, is less than `3`.
+
+6. **Provisioning covers the whole pool.** Parameters are provisioned for every physical
+   page, including pages that no `block_table` entry names and the slots of a partial
+   trailing page beyond a sequence's valid token count. A writer MUST write into **every**
+   provisioned entry a value satisfying the active scheme's per-value constraints: a
+   finite, non-zero scale for `0x03`, a finite, non-negative `float32` for `0x04`, and a
+   byte other than `0x00` or `0xFF` for `0x05`. A reader MUST NOT treat reachability
+   through `block_table` as a precondition for a parameter entry's validity.
+
+   > **Note (non-normative):** The hazard this forecloses is a writer that zero-fills the
+   > parameters of pages it regards as free: `0.0` is an invalid scale under `0x03` and
+   > `0x04`, and `0x00` is MXFP's reserved NaN byte. Neither side performs reachability
+   > analysis, and filling every entry with a valid value is cheaper than either side
+   > doing so.
+
+7. **Empty pool and empty batch.**
+   - `num_pages = 0`: `N` is `0`, and the `N = 0` branch of `quantization.md` § Buffer
+     Table Placement Rules rule 3 governs — a parameter entry's `byte_size` MUST be `0`,
+     and its pointer MAY be null. A reader MUST reject an MXFP (`0x05`) descriptor on a
+     block-paged tensor with `num_pages = 0`: MXFP requires the quantized extent to be a
+     **positive** multiple of `block_size`, which `pool_extent = 0` is not.
+   - `num_seqs = 0` with `num_pages > 0`: `shape[0]` is `0` but `N` is greater than `0`,
+     exactly as `page_pool`'s own buffer size is non-zero in that case. The empty-axis
+     waiver in `quantization/per-block-affine.md` and `quantization/nf4.md` § Validity
+     Constraints is evaluated against `pool_extent`, not against `shape[0]`, and so does
+     not apply.
+
+> **Note (non-normative):** Provisioning per *physical* page is what keeps prefix sharing
+> numerically coherent. Because two sequences may name the same physical page ID in their
+> `block_table` slices (see § Prefix Sharing), parameters provisioned per *logical*
+> position in the batch would give the tokens of a shared page different parameters
+> depending on which sequence reached them: the same storage bytes would dequantize to two
+> different values. Resolving the paged-axis index through the same `block_table` as the
+> values is what makes every aliased reference to a page numerically identical. The
+> page-major *ordering* of the groups does not deliver that coherence — physical
+> provisioning does. The ordering is chosen for locality, because it keeps the prefix of
+> the parameter array stable as the pool grows, and because it matches `page_pool`'s own
+> nesting.
+
+> **Note (non-normative):** MXFP's prohibition on a partial trailing block is satisfied by
+> construction on the paged axis: `pool_extent` is exactly `num_pages` whole blocks of
+> `block_size = page_size`. A sequence's final page may hold fewer than `page_size` valid
+> tokens, but that partialness is a property of the sequence, not of the pool.
 
 ## Sharding
 

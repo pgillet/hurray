@@ -62,10 +62,14 @@ is NOT RECOMMENDED and MUST match these values bit-for-bit if attempted.
 
 ## Referenced Buffer
 
-The `scale` buffer MUST contain exactly `num_blocks` consecutive `float32`
-`absmax` values in little-endian byte order, starting at byte offset `0` within
-the referenced buffer. `num_blocks` is computed identically to the Per-Block
-Affine scheme. Its byte size MUST be exactly `num_blocks * 4`.
+The `scale` buffer MUST contain exactly `N` consecutive `float32` `absmax` values
+in little-endian byte order, starting at byte offset `0` within the referenced
+buffer. Its byte size MUST be exactly `N * 4`.
+
+`N` is `num_blocks`, computed identically to the Per-Block Affine scheme, unless a
+layout-specific composition rule states a different parameter count — for example
+`layouts/block-paged.md` § Paged-Axis Quantization Parameters — in which case that
+count is `N` instead.
 
 ## Dequantization Formula
 
@@ -82,8 +86,8 @@ The multiplication is performed in `float32` arithmetic.
 
 - `axis` MUST satisfy `axis < rank`.
 - `block_size` MUST be a power of two and MUST be greater than or equal to `8`.
-- When `shape[axis]` is greater than `0`, `block_size` MUST be less than or equal to `shape[axis]`. A reader MUST reject a descriptor whose `block_size` exceeds a non-zero `shape[axis]`.
-- When `shape[axis]` equals `0` (an empty quantization axis, per ADR-007), the upper-bound check is waived. The `block_size` field MUST still be a power of two greater than or equal to `8`, but its value has no effect on buffer sizing: `num_blocks` evaluates to `0`, and the `absmax` scale buffer MUST have byte size `0`.
+- When `shape[axis]` is greater than `0`, `block_size` MUST be less than or equal to `shape[axis]`. A reader MUST reject a descriptor whose `block_size` exceeds a non-zero `shape[axis]`. Where a layout-specific composition rule substitutes a different extent for the quantized axis — for example `layouts/block-paged.md` § Paged-Axis Quantization Parameters — this bound MUST be evaluated against that extent instead of against `shape[axis]`.
+- When `shape[axis]` equals `0` (an empty quantization axis, per ADR-007), the upper-bound check is waived. The `block_size` field MUST still be a power of two greater than or equal to `8`, but its value has no effect on buffer sizing: `num_blocks` evaluates to `0`, and the `absmax` scale buffer MUST have byte size `0`. Where a layout-specific composition rule substitutes a different extent for the quantized axis, the waiver is triggered by that extent being `0`, not by `shape[axis]` being `0`.
 - `shape[axis]` MUST NOT equal `0xFFFFFFFFFFFFFFFF`.
 - Every `scale` value MUST be a finite, non-negative `float32`.
 - `scale_buffer_index` MUST be a valid index into the buffer table and MUST NOT

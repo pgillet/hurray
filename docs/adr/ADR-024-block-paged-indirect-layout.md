@@ -48,6 +48,13 @@ affine stride formula. The layout is assigned Tier-1 tag `0x0B` (tag `0x0A` is r
 for the future CSF — Compressed Sparse Fiber — layout, keeping the sparse family
 contiguous).
 
+> **Correction (2026-12-21):** both tag assignments in this paragraph, and the matching
+> ones under § Consequences, are stale. `memory-layout.md` § Named Layout Tags assigns
+> CSF `0x09`, block-paged `0x0A` and composite `0x0B`. The sparse family did stay
+> contiguous (COO `0x06`, CSR `0x07`, CSC `0x08`, CSF `0x09`), one tag lower than
+> anticipated here. The decision — a Tier-1 tag in the dense/indirect range, with the
+> sparse family kept contiguous — is unaffected; only the numbers are.
+
 ### 2. Whole-batch snapshot, not per-sequence descriptors
 
 A single `block-paged` descriptor encodes one **whole batch**: one page pool, one flat
@@ -91,6 +98,14 @@ Scalar descriptor fields: `page_size`, `num_pages`, `paged_axis` (= 0 in this ve
 `num_seqs`, `kv_role`, `layer_index`, and `block_table_index_type`.
 
 ### 6. Quantization reuses existing schemes, paged through the same block table
+
+> **Amended by [ADR-046](ADR-046-paged-axis-quantization-parameters.md):** per-page-slot
+> provisioning is replaced by per-physical-page provisioning. The parameter count is
+> `num_pages * num_heads * head_dim`, the index is page-major, and the rule extends to
+> NF4 and MXFP. The reason given below — a page carries its own parameters, so a shared
+> page stays numerically coherent — is unchanged, and is what the new rule implements;
+> the composition rules restated in the last paragraph contradicted each other, which is
+> what ADR-046 resolves. The original text follows.
 
 Quantized paged KV caches reuse the schemes already defined in `quantization.md` — no
 paged-specific scheme is introduced. Per-page-slot scales (and zero points, for asymmetric
