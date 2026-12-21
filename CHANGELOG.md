@@ -648,11 +648,14 @@ workspace share one version and are released together.
   bound `block_size` by `shape[axis]`, and `mxfp.md` requires `shape[axis]` to be a
   positive multiple of `block_size`; on the paged axis all three now evaluate against
   `pool_extent`, without which a batch holding fewer tokens than one page is rejected
-  although its pool is well formed. An empty batch (`num_seqs = 0`) does **not** empty the
-  parameter array, since provisioning follows `num_pages`. And parameters are provisioned
+  although its pool is well formed. An empty batch (`num_seqs = 0`) does **not** by itself
+  empty the parameter array, provisioning following `num_pages` rather than `num_seqs` —
+  though `N` is a product, so an empty `num_heads` or `head_dim` does empty it even when
+  the quantized extent is positive. And parameters are provisioned
   for pages no block-table entry names, so a writer must fill every entry with a value the
-  scheme considers valid — zero-filling a spare page's scales produces a `0.0` that two
-  schemes forbid and that is MXFP's reserved NaN byte.
+  active scheme considers valid — zero-filling a spare page's scales produces a `0.0` that
+  per-block affine forbids and that is MXFP's reserved NaN byte `0x00`. NF4 permits a zero
+  scale, an all-zero block's absolute maximum being zero.
 
 - **Specification: `float6_e2m3`'s largest finite value is 7.5, not the 3.75 printed beside
   its own formula** ([#309](https://github.com/pgillet/hurray/issues/309),
