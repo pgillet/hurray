@@ -927,6 +927,55 @@ mod tests {
         assert!(desc.is_ok());
     }
 
+    /// Spec (block-paged.md § Paged-Axis Quantization Parameters rule 1.3): NF4, like
+    /// per-block-affine, MUST declare axis = 0 on a block-paged tensor. This is the
+    /// descriptor-construction seam — `TensorDescriptor::new` decodes the raw
+    /// quantization bytes and routes NF4's `axis`/`block_size` to the layout's own
+    /// check, the same wiring `new_rejects_block_paged_with_incompatible_quantization`
+    /// exercises for per-channel affine.
+    #[test]
+    fn new_rejects_block_paged_with_off_axis_nf4_quantization() {
+        use crate::layout::{BlockPagedLayout, BlockTableIndexType, KvRole};
+        use crate::quantization::Nf4;
+
+        // axis = 1 (num_heads) instead of the required paged axis 0. block_size = 8 is
+        // NF4's own minimum (valid on its own terms); the layout's axis check is what
+        // this test exercises, not NF4's block_size validity.
+        let quant = QuantizationDescriptor::Nf4(Nf4::new(1, 8, 3).unwrap()).encode_to_vec();
+        let shape = Shape::new(vec![6u64, 2, 8]).unwrap();
+        let buf = BufferHandle::new(
+            64,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap();
+        let layout = LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+            4,
+            5,
+            0,
+            2,
+            KvRole::Key,
+            Some(3),
+            BlockTableIndexType::U32,
+        ));
+        let err = TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Float16,
+            shape,
+            0,
+            layout,
+            vec![buf],
+            Some(quant),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+    }
+
     #[test]
     fn new_rejects_csf_with_shard() {
         use crate::layout::CsfLayout;

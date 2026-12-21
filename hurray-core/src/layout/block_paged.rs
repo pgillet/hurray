@@ -291,14 +291,21 @@ impl BlockPagedLayout {
 
     /// Validates that a quantization scheme is compatible with this block-paged layout.
     ///
-    /// Per `docs/spec/layouts/block-paged.md § Quantization Compatibility`:
+    /// Per `docs/spec/layouts/block-paged.md § Paged-Axis Quantization Parameters`:
     ///
-    /// - **Per-tensor** (`scheme_tag = 0x01`): always compatible.
-    /// - **Per-channel** (`scheme_tag = 0x02`): MUST NOT be applied on axis 0 (the
-    ///   paged / token axis). `quant_axis` must be 1 (`num_heads`) or 2 (`head_dim`).
-    /// - **Per-block-affine** (`scheme_tag = 0x03`): `quant_axis` MUST be 0 and
-    ///   `quant_block_size` MUST equal `page_size`.
-    /// - All other schemes: not validated here; returns `Ok(())`.
+    /// - **Per-tensor affine** (`scheme_tag = 0x01`): carries no buffer and no axis;
+    ///   composes unchanged, always `Ok(())`.
+    /// - **Per-channel affine** (`scheme_tag = 0x02`): MUST NOT declare axis 0 (the
+    ///   paged axis) — it has no paged-axis block index for the paging to resolve.
+    ///   `quant_axis` MUST be 1 (`num_heads`) or 2 (`head_dim`).
+    /// - **The block-structured schemes** — per-block affine (`0x03`), NF4 (`0x04`),
+    ///   MXFP (`0x05`) — MUST declare `quant_axis = 0` and `quant_block_size` MUST equal
+    ///   `page_size`. MXFP additionally MUST be rejected on an empty pool
+    ///   (`num_pages = 0`): MXFP requires the quantized extent to be a *positive*
+    ///   multiple of `block_size`, and the substituted extent
+    ///   `pool_extent = num_pages * page_size` is `0` in that case.
+    /// - Unrecognized scheme tags: not validated here; returns `Ok(())`. Unknown-tag
+    ///   rejection is `quantization.md`'s concern, not this layout's.
     ///
     /// Call this at the typed-quantization layer once you have a decoded
     /// [`crate::QuantizationDescriptor`]. The raw-bytes descriptor layer cannot
@@ -308,9 +315,9 @@ impl BlockPagedLayout {
     ///
     /// - `scheme_tag` — the `scheme_tag` byte from the quantization descriptor header.
     /// - `quant_axis` — the `axis` field from the quantization descriptor (relevant for
-    ///   per-channel and per-block-affine).
-    /// - `quant_block_size` — the `block_size` field from the per-block-affine descriptor
-    ///   (ignored for all other schemes).
+    ///   per-channel and the block-structured schemes).
+    /// - `quant_block_size` — the `block_size` field from the block-structured scheme's
+    ///   descriptor (ignored for per-tensor and per-channel).
     ///
     /// # Errors
     ///
@@ -338,6 +345,20 @@ impl BlockPagedLayout {
     ///
     /// // Per-block-affine with block_size != page_size is forbidden.
     /// assert!(layout.validate_quantization_compatibility(0x03, 0, 32).is_err());
+    ///
+    /// // NF4 (0x04) off the paged axis is forbidden; on axis 0 with block_size ==
+    /// // page_size it is valid.
+    /// assert!(layout.validate_quantization_compatibility(0x04, 1, 16).is_err());
+    /// assert!(layout.validate_quantization_compatibility(0x04, 0, 16).is_ok());
+    ///
+    /// // MXFP (0x05) follows the same axis/block_size rule as NF4 and per-block-affine.
+    /// assert!(layout.validate_quantization_compatibility(0x05, 1, 16).is_err());
+    /// assert!(layout.validate_quantization_compatibility(0x05, 0, 16).is_ok());
+    ///
+    /// // MXFP on an empty pool (num_pages = 0) is rejected even on axis 0: pool_extent
+    /// // would be 0, which is not a positive multiple of block_size.
+    /// let empty_pool = BlockPagedLayout::new(16, 0, 0, 0, KvRole::Key, Some(0), BlockTableIndexType::U32);
+    /// assert!(empty_pool.validate_quantization_compatibility(0x05, 0, 16).is_err());
     /// ```
     pub fn validate_quantization_compatibility(
         &self,
@@ -347,6 +368,21 @@ impl BlockPagedLayout {
     ) -> crate::Result<()> {
         const SCHEME_PER_CHANNEL: u8 = 0x02;
         const SCHEME_PER_BLOCK_AFFINE: u8 = 0x03;
+        const SCHEME_NF4: u8 = 0x04;
+        const SCHEME_MXFP: u8 = 0x05;
+
+        // Names the scheme an error is about. `&'static str` rather than `String`: the
+        // label is only read on a refusal, and the three arms are the only tags that
+        // reach it.
+        const fn block_structured_label(tag: u8) -> &'static str {
+            match tag {
+                SCHEME_PER_BLOCK_AFFINE => "per-block-affine (scheme 0x03)",
+                SCHEME_NF4 => "NF4 (scheme 0x04)",
+                SCHEME_MXFP => "MXFP (scheme 0x05)",
+                // The match on `u8` must be total; no other tag reaches this arm.
+                _ => "block-structured scheme",
+            }
+        }
 
         match scheme_tag {
             SCHEME_PER_CHANNEL => {
@@ -360,24 +396,38 @@ impl BlockPagedLayout {
                     ));
                 }
             }
-            SCHEME_PER_BLOCK_AFFINE => {
+            // Per-block-affine, NF4 and MXFP share one rule: a block-structured scheme's
+            // paged-axis constraint comes from the layout's indirection (resolving a block
+            // index through block_table), not from any scheme's own arithmetic, so the same
+            // axis/block_size check applies to all three rather than being restated per scheme.
+            SCHEME_PER_BLOCK_AFFINE | SCHEME_NF4 | SCHEME_MXFP => {
+                let label = block_structured_label(scheme_tag);
                 // axis MUST be 0 (the paged / token axis).
                 if quant_axis != 0 {
                     return Err(crate::Error::InvalidQuantization(format!(
-                        "block-paged: per-block-affine quantization (scheme 0x03) requires \
-                         axis = 0, got axis = {quant_axis}"
+                        "block-paged: {label} requires axis = 0, got axis = {quant_axis}"
                     )));
                 }
-                // block_size MUST equal page_size so scales align with page slots.
+                // block_size MUST equal page_size so parameter groups align with pages.
                 if quant_block_size != self.page_size {
                     return Err(crate::Error::InvalidQuantization(format!(
-                        "block-paged: per-block-affine quantization (scheme 0x03) requires \
-                         block_size == page_size ({}), got block_size = {}",
+                        "block-paged: {label} requires block_size == page_size ({}), got \
+                         block_size = {}",
                         self.page_size, quant_block_size
                     )));
                 }
+                // MXFP additionally requires a positive quantized extent; an empty pool
+                // substitutes pool_extent = 0, which is not a positive multiple of block_size.
+                if scheme_tag == SCHEME_MXFP && self.num_pages == 0 {
+                    return Err(crate::Error::InvalidQuantization(
+                        "block-paged: MXFP (scheme 0x05) requires a positive quantized extent; \
+                         num_pages = 0 substitutes pool_extent = 0"
+                            .to_string(),
+                    ));
+                }
             }
-            // Per-tensor (0x01) and all other schemes compose without paged-layout constraints.
+            // Per-tensor (0x01) and unrecognized scheme tags compose without paged-layout
+            // constraints; unknown-tag rejection belongs to quantization.md, not here.
             _ => {}
         }
         Ok(())
@@ -610,16 +660,140 @@ mod tests {
         assert!(matches!(result, Err(crate::Error::InvalidQuantization(_))));
     }
 
-    /// Unknown quantization scheme tag (>= 0x04) passes without error.
+    /// Spec §block-paged.md §Quantization Compatibility: a scheme tag this layout does
+    /// not recognize composes without any layout-level constraint — unknown-tag
+    /// rejection is `quantization.md`'s concern (see `QuantizationSchemeTag::from_byte`),
+    /// not this method's. `0x06` and `0x3F` are the ends of the Unallocated Tier 1
+    /// range and `0x40` is Tier 2 reserved-for-future-assignment
+    /// (`quantization.md` §Scheme Tag Allocation); none of the three is `0x03`/`0x04`/
+    /// `0x05`, so this test no longer overlaps the block-structured-scheme rule below.
     #[test]
-    fn quant_compat_unknown_scheme_tag_passes() {
+    fn quant_compat_scheme_tag_layout_does_not_recognize_passes() {
+        let layout =
+            BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        for tag in [0x06, 0x3F, 0x40] {
+            assert!(
+                layout
+                    .validate_quantization_compatibility(tag, 0, 0)
+                    .is_ok(),
+                "tag 0x{tag:02X} should pass through the layout's own check unconstrained"
+            );
+        }
+    }
+
+    // ── NF4 (0x04) and MXFP (0x05): the block-structured paged-axis rule ───────
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 1.3 / rule 2:
+    /// NF4 with axis=0 and block_size == page_size is valid.
+    #[test]
+    fn quant_compat_nf4_axis_0_block_size_eq_page_size_accepted() {
         let layout =
             BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
         assert!(layout
-            .validate_quantization_compatibility(0x04, 0, 0)
+            .validate_quantization_compatibility(0x04, 0, 16)
             .is_ok());
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 1.3: NF4 off the
+    /// paged axis (axis 1 or 2) MUST be rejected.
+    #[test]
+    fn quant_compat_nf4_off_paged_axis_rejected() {
+        let layout =
+            BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        for axis in [1, 2] {
+            let result = layout.validate_quantization_compatibility(0x04, axis, 16);
+            assert!(result.is_err(), "NF4 on axis {axis} must be rejected");
+            assert!(
+                matches!(result, Err(crate::Error::InvalidQuantization(msg)) if msg.contains("NF4"))
+            );
+        }
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 2: NF4 with
+    /// block_size != page_size MUST be rejected even on axis 0.
+    #[test]
+    fn quant_compat_nf4_block_size_mismatch_rejected() {
+        let layout =
+            BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        let result = layout.validate_quantization_compatibility(0x04, 0, 32);
+        assert!(
+            result.is_err(),
+            "NF4 with block_size=32 != page_size=16 must be rejected"
+        );
+        assert!(
+            matches!(result, Err(crate::Error::InvalidQuantization(msg)) if msg.contains("NF4"))
+        );
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 1.3 / rule 2:
+    /// MXFP with axis=0 and block_size == page_size is valid.
+    #[test]
+    fn quant_compat_mxfp_axis_0_block_size_eq_page_size_accepted() {
+        let layout =
+            BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
         assert!(layout
-            .validate_quantization_compatibility(0xFF, 0, 0)
+            .validate_quantization_compatibility(0x05, 0, 16)
+            .is_ok());
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 1.3: MXFP off the
+    /// paged axis (axis 1 or 2) MUST be rejected.
+    #[test]
+    fn quant_compat_mxfp_off_paged_axis_rejected() {
+        let layout =
+            BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        for axis in [1, 2] {
+            let result = layout.validate_quantization_compatibility(0x05, axis, 16);
+            assert!(result.is_err(), "MXFP on axis {axis} must be rejected");
+            assert!(
+                matches!(result, Err(crate::Error::InvalidQuantization(msg)) if msg.contains("MXFP"))
+            );
+        }
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 2: MXFP with
+    /// block_size != page_size MUST be rejected even on axis 0.
+    #[test]
+    fn quant_compat_mxfp_block_size_mismatch_rejected() {
+        let layout =
+            BlockPagedLayout::new(16, 64, 0, 2, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        let result = layout.validate_quantization_compatibility(0x05, 0, 32);
+        assert!(
+            result.is_err(),
+            "MXFP with block_size=32 != page_size=16 must be rejected"
+        );
+        assert!(
+            matches!(result, Err(crate::Error::InvalidQuantization(msg)) if msg.contains("MXFP"))
+        );
+    }
+
+    /// Spec §block-paged.md §Paged-Axis Quantization Parameters rule 7: MXFP on an
+    /// empty pool (num_pages = 0) MUST be rejected even with axis=0 and
+    /// block_size == page_size, since pool_extent = num_pages * page_size = 0 is not a
+    /// positive multiple of block_size.
+    #[test]
+    fn quant_compat_mxfp_empty_pool_rejected() {
+        let empty_pool =
+            BlockPagedLayout::new(16, 0, 0, 0, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        let result = empty_pool.validate_quantization_compatibility(0x05, 0, 16);
+        assert!(
+            result.is_err(),
+            "MXFP on an empty pool (num_pages = 0) must be rejected"
+        );
+        assert!(
+            matches!(result, Err(crate::Error::InvalidQuantization(msg)) if msg.contains("MXFP"))
+        );
+    }
+
+    /// Control for the previous test: the *same* axis/block_size combination that an
+    /// empty pool rejects is accepted once num_pages > 0. This is what distinguishes
+    /// the empty-pool rule from a blanket refusal of MXFP on block-paged tensors.
+    #[test]
+    fn quant_compat_mxfp_nonempty_pool_with_same_axis_and_block_size_accepted() {
+        let nonempty_pool =
+            BlockPagedLayout::new(16, 1, 0, 0, KvRole::Key, Some(0), BlockTableIndexType::U32);
+        assert!(nonempty_pool
+            .validate_quantization_compatibility(0x05, 0, 16)
             .is_ok());
     }
 }
