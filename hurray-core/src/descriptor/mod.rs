@@ -927,52 +927,284 @@ mod tests {
         assert!(desc.is_ok());
     }
 
-    /// Spec (block-paged.md § Paged-Axis Quantization Parameters rule 1.3): NF4, like
-    /// per-block-affine, MUST declare axis = 0 on a block-paged tensor. This is the
-    /// descriptor-construction seam — `TensorDescriptor::new` decodes the raw
-    /// quantization bytes and routes NF4's `axis`/`block_size` to the layout's own
-    /// check, the same wiring `new_rejects_block_paged_with_incompatible_quantization`
-    /// exercises for per-channel affine.
-    #[test]
-    fn new_rejects_block_paged_with_off_axis_nf4_quantization() {
+    // ── NF4 / MXFP at the descriptor-construction seam ──────────────────────────
+    //
+    // Spec (block-paged.md § Paged-Axis Quantization Parameters rule 1.3 / rule 2 /
+    // rule 7): a block-structured scheme on a block-paged tensor MUST declare
+    // axis = 0 and block_size == page_size; MXFP additionally MUST be rejected on an
+    // empty pool. `BlockPagedLayout::validate_quantization_compatibility` (see
+    // `layout::block_paged::tests`) checks this directly; the tests below exercise
+    // the seam one level up — `TensorDescriptor::new`, which decodes the raw
+    // quantization bytes and must forward the *right* fields to that check.
+    //
+    // An off-axis fixture with block_size != page_size does not isolate the axis
+    // check: a seam that silently forwards axis = 0 regardless of the real value
+    // would still be caught by the block_size mismatch, and the test would prove
+    // only "some quantization check fires", not "this field reaches the layout"
+    // (external review finding H330-04 on PR #330). Every fixture below therefore
+    // keeps block_size == page_size except where block_size itself is the point,
+    // and includes a positive control so a seam that hardcodes the forwarded value
+    // has somewhere to fail.
+
+    /// Patches `encoded`, replacing the first occurrence of the `old` byte
+    /// sequence with `new` (same length). Used to build a decode-only fixture for a
+    /// quantization payload that `TensorDescriptor::new` would itself refuse to
+    /// construct — the point of the patch is to prove `decode`, which routes
+    /// through that same constructor, refuses it too.
+    fn patch_bytes(encoded: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+        assert_eq!(
+            old.len(),
+            new.len(),
+            "a patch must not change the byte length"
+        );
+        let pos = encoded
+            .windows(old.len())
+            .position(|w| w == old)
+            .expect("byte sequence to patch was not found in the encoded descriptor");
+        let mut out = encoded.to_vec();
+        out[pos..pos + old.len()].copy_from_slice(new);
+        out
+    }
+
+    /// Builds a block-paged + NF4 descriptor, realistic and otherwise valid apart
+    /// from the `axis`/`block_size` under test. `page_size = 8 = num_heads (8) *
+    /// head_dim (1)`, deliberately (ADR-046): in this configuration the
+    /// quantization parameter array's size cannot distinguish an axis-0 descriptor
+    /// from an axis-1 one, so a seam that silently forwards the wrong axis cannot
+    /// hide behind buffer-size coincidence.
+    fn nf4_block_paged_descriptor(axis: u32, block_size: u32) -> crate::Result<TensorDescriptor> {
         use crate::layout::{BlockPagedLayout, BlockTableIndexType, KvRole};
         use crate::quantization::Nf4;
 
-        // axis = 1 (num_heads) instead of the required paged axis 0. block_size = 8 is
-        // NF4's own minimum (valid on its own terms); the layout's axis check is what
-        // this test exercises, not NF4's block_size validity.
-        let quant = QuantizationDescriptor::Nf4(Nf4::new(1, 8, 3).unwrap()).encode_to_vec();
-        let shape = Shape::new(vec![6u64, 2, 8]).unwrap();
-        let buf = BufferHandle::new(
-            64,
+        let quant =
+            QuantizationDescriptor::Nf4(Nf4::new(axis, block_size, 3).unwrap()).encode_to_vec();
+        let shape = Shape::new(vec![8u64, 8, 1]).unwrap(); // num_heads = 8, head_dim = 1
+        let page_pool = BufferHandle::new(
+            32,
             MIN_BUFFER_ALIGNMENT,
             DeviceTag::Cpu,
             SyncMode::ProducerSynced,
-        )
-        .unwrap();
-        let layout = LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+        )?; // 1 * 8 * 8 * 1 = 64 uint4 elements, packed 2-per-byte = 32 bytes
+        let block_table = BufferHandle::new(
             4,
-            5,
-            0,
-            2,
-            KvRole::Key,
-            Some(3),
-            BlockTableIndexType::U32,
-        ));
-        let err = TensorDescriptor::new(
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?; // [0] as uint32
+        let seq_ptr = BufferHandle::new(
+            8,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?; // [0, 1] as uint32
+        let scales = BufferHandle::new(
+            32,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?; // N = num_pages * num_heads * head_dim = 8 float32 values
+        let layout = LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+            8,
             1,
             0,
-            ElementType::Float16,
+            1,
+            KvRole::Key,
+            Some(0),
+            BlockTableIndexType::U32,
+        ));
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Uint4,
             shape,
             0,
             layout,
-            vec![buf],
+            vec![page_pool, block_table, seq_ptr, scales],
             Some(quant),
             None,
             None,
             None,
         )
-        .unwrap_err();
+    }
+
+    /// Positive control: this is what makes the off-axis and block-size-mismatch
+    /// tests below mean anything. Also round-trips the descriptor through the
+    /// binary codec, since `decode` routes through this same constructor.
+    #[test]
+    fn new_accepts_block_paged_with_axis_0_nf4_quantization_and_round_trips() {
+        let desc = nf4_block_paged_descriptor(0, 8).unwrap();
+        let encoded = desc.encode().unwrap();
+        let decoded = TensorDescriptor::decode(&encoded).unwrap();
+        assert_eq!(decoded, desc);
+    }
+
+    /// `block_size == page_size (8)`, so the block-size check cannot fire;
+    /// `axis = 1` is the only thing wrong with this descriptor.
+    #[test]
+    fn new_rejects_block_paged_with_off_axis_nf4_quantization() {
+        use crate::quantization::Nf4;
+
+        let err = nf4_block_paged_descriptor(1, 8).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+
+        // The same rejection must hold on decode. The invalid descriptor cannot be
+        // built directly (that is the assertion above), so patch a validly-encoded
+        // sibling's NF4 payload to the rejected axis instead.
+        let valid = nf4_block_paged_descriptor(0, 8).unwrap().encode().unwrap();
+        let valid_quant = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 3).unwrap()).encode_to_vec();
+        let invalid_quant = QuantizationDescriptor::Nf4(Nf4::new(1, 8, 3).unwrap()).encode_to_vec();
+        let patched = patch_bytes(&valid, &valid_quant, &invalid_quant);
+        let err = TensorDescriptor::decode(&patched).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+    }
+
+    /// `axis = 0` is correct; `block_size = 16 != page_size (8)` is the only thing
+    /// wrong with this descriptor.
+    #[test]
+    fn new_rejects_block_paged_with_nf4_block_size_mismatch() {
+        use crate::quantization::Nf4;
+
+        let err = nf4_block_paged_descriptor(0, 16).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+
+        let valid = nf4_block_paged_descriptor(0, 8).unwrap().encode().unwrap();
+        let valid_quant = QuantizationDescriptor::Nf4(Nf4::new(0, 8, 3).unwrap()).encode_to_vec();
+        let invalid_quant =
+            QuantizationDescriptor::Nf4(Nf4::new(0, 16, 3).unwrap()).encode_to_vec();
+        let patched = patch_bytes(&valid, &valid_quant, &invalid_quant);
+        let err = TensorDescriptor::decode(&patched).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+    }
+
+    /// Builds a block-paged + MXFP descriptor at `page_size = 16` (MXFP's own
+    /// `block_size` floor), realistic and otherwise valid apart from the
+    /// `axis`/`block_size`/`num_pages` under test.
+    fn mxfp_block_paged_descriptor(
+        axis: u32,
+        block_size: u32,
+        num_pages: u64,
+    ) -> crate::Result<TensorDescriptor> {
+        use crate::layout::{BlockPagedLayout, BlockTableIndexType, KvRole};
+        use crate::quantization::Mxfp;
+
+        const PAGE_SIZE: u64 = 16;
+        const NUM_HEADS: u64 = 4;
+        const HEAD_DIM: u64 = 2;
+        let num_seqs: u32 = u32::from(num_pages > 0);
+
+        let quant =
+            QuantizationDescriptor::Mxfp(Mxfp::new(axis, block_size, 3).unwrap()).encode_to_vec();
+        let shape = Shape::new(vec![num_pages * PAGE_SIZE, NUM_HEADS, HEAD_DIM]).unwrap();
+        let page_pool_bytes = num_pages * PAGE_SIZE * NUM_HEADS * HEAD_DIM; // int8: 1 byte/elem
+        let page_pool = BufferHandle::new(
+            page_pool_bytes,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?;
+        let block_table = BufferHandle::new(
+            u64::from(num_seqs) * 4, // one physical page per sequence, as uint32
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?;
+        let seq_ptr = BufferHandle::new(
+            (u64::from(num_seqs) + 1) * 4, // uint32
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?;
+        let scale_n = num_pages * NUM_HEADS * HEAD_DIM; // float8_e8m0: 1 byte/elem
+        let scales = BufferHandle::new(
+            scale_n,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?;
+        let layout = LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+            PAGE_SIZE as u32,
+            num_pages,
+            0,
+            num_seqs,
+            KvRole::Key,
+            Some(0),
+            BlockTableIndexType::U32,
+        ));
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Int8,
+            shape,
+            0,
+            layout,
+            vec![page_pool, block_table, seq_ptr, scales],
+            Some(quant),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Positive control for the MXFP cases below, round-tripped through the binary
+    /// codec for the same reason as the NF4 control above.
+    #[test]
+    fn new_accepts_block_paged_with_axis_0_mxfp_quantization_and_round_trips() {
+        let desc = mxfp_block_paged_descriptor(0, 16, 1).unwrap();
+        let encoded = desc.encode().unwrap();
+        let decoded = TensorDescriptor::decode(&encoded).unwrap();
+        assert_eq!(decoded, desc);
+    }
+
+    /// `block_size == page_size (16)`, so the block-size check cannot fire;
+    /// `axis = 1` is the only thing wrong with this descriptor.
+    #[test]
+    fn new_rejects_block_paged_with_off_axis_mxfp_quantization() {
+        use crate::quantization::Mxfp;
+
+        let err = mxfp_block_paged_descriptor(1, 16, 1).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+
+        let valid = mxfp_block_paged_descriptor(0, 16, 1)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let valid_quant =
+            QuantizationDescriptor::Mxfp(Mxfp::new(0, 16, 3).unwrap()).encode_to_vec();
+        let invalid_quant =
+            QuantizationDescriptor::Mxfp(Mxfp::new(1, 16, 3).unwrap()).encode_to_vec();
+        let patched = patch_bytes(&valid, &valid_quant, &invalid_quant);
+        let err = TensorDescriptor::decode(&patched).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+    }
+
+    /// `axis = 0` and `block_size == page_size (16)` are both otherwise valid;
+    /// `num_pages = 0` is the only thing wrong with this descriptor (spec rule 7).
+    #[test]
+    fn new_rejects_block_paged_with_mxfp_on_empty_pool() {
+        let err = mxfp_block_paged_descriptor(0, 16, 0).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)));
+
+        // The same rejection must hold on decode. `num_pages` lives in the
+        // block-paged layout payload rather than the quantization payload, so the
+        // quant-byte patch above does not apply. Its byte offset is fixed given
+        // this fixture's shape (rank 3): 20-byte header + 3 * 8-byte shape dims +
+        // 8-byte byte_offset + 4-byte page_size = 56, and it is an 8-byte
+        // little-endian uint64 (see `layout_codec::encode_block_paged`) — the same
+        // layout this is derived from the `decode_empty_buffer_table` test's
+        // "buffer_count is at offset 44" convention.
+        const NUM_PAGES_OFFSET: usize = 20 + 3 * 8 + 8 + 4;
+        let valid = mxfp_block_paged_descriptor(0, 16, 1)
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert_eq!(
+            &valid[NUM_PAGES_OFFSET..NUM_PAGES_OFFSET + 8],
+            &1u64.to_le_bytes(),
+            "offset formula must point at num_pages = 1 in the encoded fixture"
+        );
+        let mut patched = valid;
+        patched[NUM_PAGES_OFFSET..NUM_PAGES_OFFSET + 8].copy_from_slice(&0u64.to_le_bytes());
+        let err = TensorDescriptor::decode(&patched).unwrap_err();
         assert!(matches!(err, Error::InvalidQuantization(_)));
     }
 
