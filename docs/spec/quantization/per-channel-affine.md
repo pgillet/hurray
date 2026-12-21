@@ -46,9 +46,7 @@ All multi-byte fields MUST be encoded in little-endian byte order.
 The `scale` array holds exactly `N` consecutive `float32` values in
 little-endian byte order. When the `SYMMETRIC` flag is not set, the `zero_point`
 array holds exactly `N` consecutive `int32` values in little-endian byte order.
-`N` is `shape[axis]`, unless a layout-specific composition rule states a
-different parameter count — for example `layouts/block-paged.md` § Per-page-slot
-parameters — in which case that count is `N` instead.
+`N` is `shape[axis]`.
 
 Where each array begins within its buffer table entry, and how large that entry
 MUST be, is governed by `quantization.md` § Buffer Table Placement Rules rule 3,

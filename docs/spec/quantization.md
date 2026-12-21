@@ -250,7 +250,7 @@ layout itself. The following rules apply across all quantization schemes:
 
    Let `N` be the parameter count the active scheme specifies, together with any
    layout-specific composition rule that applies to it (for example,
-   `layouts/block-paged.md` § Per-page-slot parameters). Let `W` be the byte size
+   `layouts/block-paged.md` § Paged-Axis Quantization Parameters). Let `W` be the byte size
    of one stored scale value. This rule governs the placement of the arrays; it
    does not define `N`.
 

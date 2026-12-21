@@ -70,6 +70,10 @@ follows. Let `outer` be the linear index formed from all dimensions except
 b = outer * num_blocks_per_axis + floor(i_axis / K)
 ```
 
+Where a layout-specific composition rule substitutes a different selection function for
+the quantized axis — for example `layouts/block-paged.md` § Paged-Axis Quantization
+Parameters rule 4 — a reader MUST compute `b` by that rule instead.
+
 > **Note (non-normative):** This mapping preserves the tensor's row-major
 > traversal order along non-quantized dimensions, which matches GGUF's linear
 > layout for 2-D weight matrices. Writers targeting column-major traversal
@@ -115,8 +119,8 @@ The `scale` array holds exactly `N` consecutive values of `scale_type_tag` in
 little-endian byte order. When the `SYMMETRIC` flag is not set, the `zero_point`
 array holds exactly `N` consecutive `int32` values in little-endian byte order.
 `N` is `num_blocks`, unless a layout-specific composition rule states a
-different parameter count — for example `layouts/block-paged.md` § Per-page-slot
-parameters — in which case that count is `N` instead.
+different parameter count — for example `layouts/block-paged.md` § Paged-Axis
+Quantization Parameters — in which case that count is `N` instead.
 
 Where each array begins within its buffer table entry, and how large that entry
 MUST be, is governed by `quantization.md` § Buffer Table Placement Rules rule 3,
@@ -154,8 +158,8 @@ mapped onto this scheme.
 
 - `axis` MUST satisfy `axis < rank`.
 - `block_size` MUST be a power of two and MUST be greater than or equal to `2`.
-- When `shape[axis]` is greater than `0`, `block_size` MUST be less than or equal to `shape[axis]`. A reader MUST reject a descriptor whose `block_size` exceeds a non-zero `shape[axis]`.
-- When `shape[axis]` equals `0` (an empty quantization axis, per ADR-007), the upper-bound check is waived. The `block_size` field MUST still be a power of two greater than or equal to `2`, but its value has no effect on buffer sizing: `num_blocks` evaluates to `0`, and the scale and zero-point buffers MUST have byte size `0` (their pointers MAY be null per `buffer-protocol.md`).
+- When `shape[axis]` is greater than `0`, `block_size` MUST be less than or equal to `shape[axis]`. A reader MUST reject a descriptor whose `block_size` exceeds a non-zero `shape[axis]`. Where a layout-specific composition rule substitutes a different extent for the quantized axis — for example `layouts/block-paged.md` § Paged-Axis Quantization Parameters — this bound MUST be evaluated against that extent instead of against `shape[axis]`.
+- When `shape[axis]` equals `0` (an empty quantization axis, per ADR-007), the upper-bound check is waived. The `block_size` field MUST still be a power of two greater than or equal to `2`, but its value has no effect on buffer sizing: `num_blocks` evaluates to `0`, and the scale and zero-point buffers MUST have byte size `0` (their pointers MAY be null per `buffer-protocol.md`). Where a layout-specific composition rule substitutes a different extent for the quantized axis, the waiver is triggered by that extent being `0`, not by `shape[axis]` being `0`.
 - `shape[axis]` MUST NOT equal `0xFFFFFFFFFFFFFFFF`.
 - Every `scale` value MUST be a finite, non-zero value.
 - Every explicit `zero_point` value MUST lie within the representable range of the declared storage element type. For example, for a `uint4` storage type every `zero_point` MUST be in `[0, 15]`. A reader MUST reject a descriptor that violates this constraint.

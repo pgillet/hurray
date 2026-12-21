@@ -39,9 +39,14 @@ All multi-byte fields MUST be encoded in little-endian byte order.
 
 ## Referenced Buffer
 
-The `scale` buffer MUST contain exactly `num_blocks` consecutive
-`float8_e8m0` values, one byte each, starting at byte offset `0` within the
-referenced buffer. Its byte size MUST be exactly `num_blocks` bytes.
+The `scale` buffer MUST contain exactly `N` consecutive `float8_e8m0` values, one
+byte each, starting at byte offset `0` within the referenced buffer. Its byte size
+MUST be exactly `N` bytes.
+
+`N` is `num_blocks`, unless a layout-specific composition rule states a different
+parameter count — for example `layouts/block-paged.md` § Paged-Axis Quantization
+Parameters — in which case that count is `N` instead.
+
 `num_blocks` is computed identically to the Per-Block Affine scheme using the
 descriptor-specified `block_size`, with the additional MXFP constraint that
 `shape[axis]` is a positive multiple of `block_size` (no partial trailing
@@ -56,6 +61,12 @@ num_blocks = (shape[axis] / block_size) * product(shape[j] for j ≠ axis)
 see Validity Constraints). See `quantization/per-block-affine.md` § Block
 Layout for the derivation; MXFP differs only in disallowing partial trailing
 blocks.
+
+That derivation, and the block-index selection it defines, carry the layout
+override stated there: where a layout-specific composition rule substitutes a
+different selection function for the quantized axis — for example
+`layouts/block-paged.md` § Paged-Axis Quantization Parameters rule 4 — a reader
+MUST compute the block index by that rule instead.
 
 The bit patterns `0x00` and `0xFF` in any scale byte are reserved (NaN per OCP MX v1.0 § 5.6; see `element-types.md` § float8_e8m0) and MUST NOT appear in the scale buffer. A reader encountering `0x00` or `0xFF` in the scale buffer MUST treat the descriptor as invalid.
 
@@ -98,7 +109,7 @@ exponent `s` is itself exactly representable in `float32` for every valid
 - `axis` MUST satisfy `axis < rank`.
 - `block_size` MUST be a power of two in the range `[16, 2048]`. A reader MUST reject a descriptor whose `block_size` is not a power of two, is less than `16`, or exceeds `2048`. Values below 16 have no hardware Tensor Core support and are not valid under any OCP MX revision.
 - `shape[axis]` MUST NOT equal `0xFFFFFFFFFFFFFFFF`.
-- `shape[axis]` MUST be a positive multiple of `block_size`. Unlike Per-Block Affine and NF4, MXFP does NOT permit partial trailing blocks; all blocks MUST be full. A reader MUST reject a descriptor whose `shape[axis]` is not a positive multiple of `block_size`.
+- `shape[axis]` MUST be a positive multiple of `block_size`. Unlike Per-Block Affine and NF4, MXFP does NOT permit partial trailing blocks; all blocks MUST be full. A reader MUST reject a descriptor whose `shape[axis]` is not a positive multiple of `block_size`. Where a layout-specific composition rule substitutes a different extent for the quantized axis — for example `layouts/block-paged.md` § Paged-Axis Quantization Parameters — this constraint MUST be evaluated against that extent instead of against `shape[axis]`.
 - `scale_buffer_index` MUST be a valid index into the buffer table and MUST NOT
   refer to the tensor data buffer.
 
