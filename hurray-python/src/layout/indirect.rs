@@ -282,7 +282,9 @@ impl BlockPagedLayout {
     /// A paged KV cache is usually fp8 or int8, and the two interact: per-block affine,
     /// NF4, and MXFP all require `axis == 0` and `block_size == page_size`, so that
     /// parameters are provisioned per physical page and a shared page carries its own.
-    /// Per-channel must not be applied to the paged axis at all.
+    /// Per-channel must not be applied to the paged axis at all. MXFP carries one rule of
+    /// its own: an empty pool leaves it no positive extent to quantize, so it is refused
+    /// when `num_pages` is 0.
     ///
     /// Takes the quantization object rather than a scheme tag: the caller already has
     /// one, and a raw `0x03` is a byte to look up rather than a thing to pass.
