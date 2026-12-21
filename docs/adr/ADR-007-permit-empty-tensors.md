@@ -52,6 +52,18 @@ Empty tensors are **normatively permitted** in Hurray v1.
    pointer MAY be null. The 64-byte buffer alignment requirement does not
    apply to a zero-length buffer (there are no addressable bytes to align);
    a non-null zero-length buffer pointer MAY have any alignment.
+
+   > **Amended by [ADR-046](ADR-046-paged-axis-quantization-parameters.md):**
+   > decisions 4, 7 and 8 assume that logical emptiness implies physical
+   > emptiness, which holds for every layout whose stored extent is derived
+   > from the shape and fails for one that is not. A block-paged tensor's
+   > `page_pool` is sized by `num_pages`, so a decode worker's cache with
+   > allocated pages and no sequences in flight is logically empty with
+   > non-zero storage — and, under `layouts/block-paged.md`
+   > § Paged-Axis Quantization Parameters rule 3, with a non-zero parameter
+   > count. Where a layout states its own physical extent, that extent governs
+   > and remains exact; where it does not, these decisions stand unchanged.
+   > The permission is not a general licence for unused storage.
 5. The value `0` (resolved empty dimension) and the sentinel
    `0xFFFFFFFFFFFFFFFF` (dynamic, unresolved dimension) are distinct. A reader
    MUST NOT treat them as equivalent, and MUST NOT substitute one for the other

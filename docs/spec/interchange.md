@@ -359,7 +359,8 @@ TENSOR_DATA_END
 ```
 
 A tensor whose `total_data_bytes` is greater than `0` MUST send one or more `TENSOR_DATA`
-frames. A tensor whose `total_data_bytes` is `0` — an empty tensor (ADR-007) or a composite
+frames. A tensor whose `total_data_bytes` is `0` — an empty tensor whose layout stores
+nothing (ADR-007) or a composite
 head, which owns no data — MUST send **zero** `TENSOR_DATA` frames: the server sends
 `TENSOR_DESCRIPTOR` immediately followed by `TENSOR_DATA_END`. A receiver MUST accept this
 frame-free sequence when `total_data_bytes = 0`.

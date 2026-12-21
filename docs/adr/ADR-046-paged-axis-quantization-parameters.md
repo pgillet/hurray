@@ -205,10 +205,16 @@ follow, and all three must be stated because each is a way to get the byte size 
   all-zero block's absolute maximum is zero, so a zero-filled NF4 scale array is valid on
   that ground. The obligation stands for the schemes that do constrain it. A reader MUST NOT make reachability a
   precondition for validity. Neither side performs reachability analysis.
-- **An empty batch does not empty the array.** With `num_seqs = 0` and `num_pages > 0`,
-  `shape[0]` is `0` but `N` is not — just as `page_pool`'s own size is not. A reader MUST
-  NOT infer `N = 0` from `shape[0] == 0`; the ADR-007 empty-axis shortcut in
-  `per-block-affine.md` and `nf4.md` is about the *substituted* extent, `pool_extent`.
+- **An empty batch does not determine the array's size either way.** `N` and the pool's
+  own size are functions of `num_pages` and the non-paged dimensions, so `num_seqs = 0`
+  settles neither. A reader MUST NOT infer `N = 0` from `shape[0] == 0`, and MUST NOT
+  infer `N > 0` from `num_pages > 0`: `N` is a *product*, so a zero-sized `num_heads` or
+  `head_dim` makes it zero even where the effective quantized extent is positive. An
+  earlier draft of this ADR asserted the second inference — that `num_seqs = 0` with
+  `num_pages > 0` leaves `N` positive — and it is false for `shape = [0, 0, 2]`. MXFP
+  eligibility turns on the **extent**; parameter-buffer sizing turns on the **count**.
+  The ADR-007 empty-axis shortcut in `per-block-affine.md` and `nf4.md` is about the
+  *substituted* extent, `pool_extent`.
 
 An empty **pool** (`num_pages = 0`) does give `N = 0`, and `quantization.md` § Buffer
 Table Placement Rules rule 3's `N = 0` branch governs it: `byte_size` MUST be `0`,
@@ -311,7 +317,7 @@ Normative, in `docs/spec/`:
 
 | File | Change |
 |---|---|
-| `layouts/block-paged.md` § Buffer Table | Row 3 `scales`: length becomes `num_pages * num_heads * head_dim`, "(per-token)" dropped, presence narrowed to "when the active scheme references a scale buffer" — `HAS_QUANTIZATION` is false as a condition for `0x01` — and the block table named as resolving the paged-axis *index*. Row 4 `zero_points` likewise. The "buffers 3 and up are present only when `HAS_QUANTIZATION` is set" preamble narrowed the same way. |
+| `layouts/block-paged.md` § Buffer Table | Rows 3 and 4 are replaced by **one collective row** reserving indices `3` and above without assigning them: naming index 3 `scales` and index 4 `zero_points` claimed a placement authority `quantization.md` rule 3 owns, which permits one shared entry and fixes no order between the two arrays. A following paragraph states the division of authority. The "buffers 3 and up are present only when `HAS_QUANTIZATION` is set" preamble is narrowed to schemes that reference a parameter buffer, `0x01` referencing none. |
 | `layouts/block-paged.md` § Storage Invariants | Invariant 5 takes § 2's count and the independence clause; the partial-trailing-page paragraph gains § 4's provisioning sentence; the empty-batch note gains "`N` follows `num_pages`, not `num_seqs`". |
 | `layouts/block-paged.md` § Element Lookup | `scales[phys_page * page_size + offset_in_page]` becomes `scales[(phys_page * num_heads + h) * head_dim + d]`. |
 | `layouts/block-paged.md` § Quantization Compatibility | Its three subsections become one, § Paged-Axis Quantization Parameters, carrying §§ 1–4 above. The name "Per-page-slot parameters" does not survive. The aliasing-coherence note is kept and sharpened, without claiming the ordering delivers the coherence. |
