@@ -55,17 +55,18 @@ Empty tensors are **normatively permitted** in Hurray v1.
 
    > **Amended by [ADR-046](ADR-046-paged-axis-quantization-parameters.md):**
    > decisions 4, 7 and 8 assume that logical emptiness implies physical
-   > emptiness, which holds for every layout whose stored extent is derived
-   > from the shape and fails for one that is not. A block-paged tensor's
-   > `page_pool` is sized by `num_pages` rather than by the shape, so logical
-   > emptiness does not determine its size in either direction: a decode
-   > worker's cache holding allocated pages with no sequences in flight is
-   > logically empty while its pool and its block-structured parameter buffers
-   > are sized by § Storage Invariants and § Paged-Axis Quantization
-   > Parameters rule 3. Those sizes are products, so a zero-sized `num_heads`
-   > or `head_dim` still empties them. Where a layout states its own physical extent, that extent governs
-   > and remains exact; where it does not, these decisions stand unchanged.
-   > The permission is not a general licence for unused storage.
+   > emptiness. That assumption fails where a layout explicitly defines a
+   > physical storage extent **that remains applicable to a logically empty
+   > tensor** — the qualification the normative sections carry. A block-paged
+   > tensor's `page_pool` is such an extent, being sized by `num_pages` rather
+   > than by the shape, so logical emptiness does not determine its size in
+   > either direction: a decode worker's cache holding allocated pages with no
+   > sequences in flight is logically empty while its pool and its parameter
+   > buffers are sized by `layouts/block-paged.md` § Storage Invariants and
+   > § Paged-Axis Quantization Parameters rule 1. Where such an extent is
+   > defined it governs and remains exact; where none is, these decisions
+   > stand unchanged. The permission is not a general licence for unused
+   > storage.
 5. The value `0` (resolved empty dimension) and the sentinel
    `0xFFFFFFFFFFFFFFFF` (dynamic, unresolved dimension) are distinct. A reader
    MUST NOT treat them as equivalent, and MUST NOT substitute one for the other
