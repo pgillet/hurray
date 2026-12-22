@@ -863,9 +863,9 @@ fn validate_block_extent(descriptor: &QuantizationDescriptor, extent: u64) -> Re
 
 /// The parameters a caller supplies, in the shape its scheme carries them.
 ///
-/// The crate's own derivation produces [`Values`] directly; this is the arm's-length form
-/// ADR-044 § 9 gives a caller that already knows its calibration — and whose clipping is
-/// therefore its own choice, counted rather than prevented.
+/// The crate's own derivation builds its parameters internally; this is the arm's-length
+/// form ADR-044 § 9 gives a caller that already knows its calibration — and whose clipping
+/// is therefore its own choice, counted rather than prevented.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Parameters {
