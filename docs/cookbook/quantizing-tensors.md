@@ -196,10 +196,16 @@ ADR-044 § 9's guarantee is that a scale this crate derived never clips the data
 derived from. "Cannot" is a strong word for floating-point arithmetic, so it is **verified
 rather than argued**:
 
-- The scale is rounded **away from zero**, to the nearest `float32` at or above the exact
-  ratio. One rounded an ulp *below* makes the extreme value divide to just past the storage
-  maximum, which rounds outwards and leaves the range — in a scheme derived precisely so
-  that nothing would clip.
+- The scale is rounded **away from zero**, to the nearest value *its stored type* has at or
+  above the exact ratio. One rounded an ulp below makes the extreme value divide to just past
+  the storage maximum, which rounds outwards and leaves the range — in a scheme derived
+  precisely so that nothing would clip. The rounding happens in the stored type because
+  stepping a `float32` by one of its ulps says nothing about the `float16` the descriptor
+  will carry.
+- The scale is **canonicalised**: whatever the caller supplied or the derivation computed is
+  encoded into the scheme's own `scale_type_tag` and decoded back before any element is
+  quantized. The encoder then divides by exactly the number the buffer publishes, which is
+  what a conforming reader will multiply by.
 - The zero point is placed from the **quantized** low endpoint, `z = q_min - rne(lo / s)`,
   which makes the low end exact by construction rather than leaving a rounding gap.
 - Both endpoints are then quantized **through the run's own arithmetic**, and the scale is
@@ -278,6 +284,18 @@ alignment is a single traversal.
 
 What it refuses:
 
+- **A broadcast destination whose collapsed axis selects the scheme's parameters.** A
+  collapse writes one storage element for several logical indices, and the survey that makes
+  it sound establishes that their source *values* are equal — which for an indexed scheme is
+  not enough, since two equal values in different slots need different quanta. A per-channel
+  scheme collapsing some *other* axis keeps every shared index in one slot and converts.
+- **Supplied parameters the scheme forbids**, at plan time: a zero or non-finite affine
+  scale, a negative NF4 magnitude, a zero point outside the storage type's range, a reserved
+  `float8_e8m0` byte, and a non-zero zero point on a symmetric scheme, whose descriptor has
+  no field to carry one.
+- **A range needing a scale the scheme cannot store**, which a `float16` or `bfloat16`
+  per-block scale reaches long before `float32` does. Clamping it would be a scale that
+  clips, which is the one thing a derived parameter promises not to do.
 - **Requantization asked for as one conversion** — a quantized source with a quantization
   target. The loss would belong to the path rather than to either representation, and it
   compounds. The route is explicit: dequantize to a float type, then quantize that.

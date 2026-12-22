@@ -103,6 +103,22 @@ impl SlotMap {
         self.count
     }
 
+    /// Whether moving along axis `k` can change the slot.
+    ///
+    /// The question a broadcast collapse has to ask: two logical indices that differ only
+    /// along a collapsed axis share one destination storage element, and they can share it
+    /// only if they need the same quantum. Where this answers `true` they need not — the
+    /// parameters selecting their quanta differ — so equal *source values* no longer imply
+    /// an equal *encoding* (finding Q336-01).
+    ///
+    /// `true` for the quantized axis of every scheme, and for every other axis of a block
+    /// scheme, whose `outer` factor folds them all into the slot. A per-channel scheme is
+    /// the one that answers `false` off its own axis: its slot is the index along that axis
+    /// alone.
+    pub(crate) fn affects_slot(&self, k: usize) -> bool {
+        k == self.axis || self.strides.get(k).is_some_and(|&stride| stride != 0)
+    }
+
     /// The slot logical index `idx` falls in.
     ///
     /// `quantization/per-block-affine.md § Block Layout`'s
@@ -115,19 +131,29 @@ impl SlotMap {
             + idx[self.axis] / self.block_size
     }
 
-    /// The parameter count as a `usize`, or a refusal where this host cannot hold an
-    /// array that long.
+    /// The parameter count as a count of `entry_bytes`-sized elements this host can
+    /// actually allocate, or a refusal.
     ///
-    /// The count comes from the **shape** rather than from the index space, so it is
-    /// bounded by what a descriptor may declare and not by what a buffer may hold: a
-    /// rank-2 shape with one enormous channel axis reaches this while the tensor itself
-    /// has few elements.
-    pub(crate) fn entries(&self, what: &'static str) -> Result<usize> {
-        usize::try_from(self.count).map_err(|_| Error::BeyondHostLimit {
+    /// **The byte span, not the count.** A count that fits `usize` says nothing about
+    /// whether a `Vec` of that many elements can exist: a survey's per-slot accumulator is
+    /// 16 bytes wide, so `2^59` slots — a shape a conforming descriptor may declare, with a
+    /// *zero-element* tensor — needs `2^63` bytes and panics with a capacity overflow one
+    /// byte past `isize::MAX` (finding Q336-08). The count comes from the shape rather than
+    /// from the index space, so no payload has to exist to reach it.
+    pub(crate) fn entries(&self, entry_bytes: usize, what: &'static str) -> Result<usize> {
+        let beyond = |value: i128| Error::BeyondHostLimit {
             what,
-            value: i128::from(self.count),
-            limit: usize::MAX as i128,
-        })
+            value,
+            limit: isize::MAX as i128,
+        };
+        let count = usize::try_from(self.count).map_err(|_| beyond(i128::from(self.count)))?;
+        // Rust's allocator refuses any layout whose size exceeds `isize::MAX`, so that is
+        // the bound to check against rather than `usize::MAX`.
+        count
+            .checked_mul(entry_bytes)
+            .filter(|&span| span <= isize::MAX as usize)
+            .ok_or_else(|| beyond(i128::from(self.count) * entry_bytes as i128))?;
+        Ok(count)
     }
 }
 

@@ -430,6 +430,58 @@ pub enum Error {
         found: usize,
     },
 
+    /// No scale the scheme can store meets the derived-parameter contract for this data.
+    ///
+    /// Two ways to reach it, and both are refusals rather than clamps because a clamped
+    /// scale is a scale that clips — the one thing a derived parameter promises not to do.
+    /// The surveyed range may need a magnitude the scale type cannot hold, which a
+    /// `float16` or `bfloat16` per-block scale reaches long before `float32` does; or a
+    /// wider source may hold a value that is finite in its own type and not in the
+    /// `float32` the quantize arithmetic runs in.
+    #[error(
+        "no scale this scheme can store is at or above {exact}, which this data's range \
+         requires"
+    )]
+    QuantizationScaleUnrepresentable {
+        /// The exact ratio a conforming scale would have to reach.
+        exact: f64,
+    },
+
+    /// A value is finite in the source's own element type and not in the `float32` the
+    /// quantize arithmetic runs in.
+    ///
+    /// ADR-044 § 15 narrows a wider source to `float32` before the division, because a
+    /// quantized tensor's logical value *is* a `float32`. A `float64` source may hold a
+    /// magnitude that narrowing turns into an infinity, and no scheme's storage represents
+    /// one — so the conversion is refused where the data holds it, exactly as a NaN is
+    /// (finding Q336-07).
+    #[error(
+        "the value {value} at index {index:?} is finite in the source's element type but \
+         not in the float32 this scheme quantizes in"
+    )]
+    QuantizationValueBeyondCarrier {
+        /// The source value, in its own precision.
+        value: f64,
+        /// Where it is, in logical index order.
+        index: Vec<u64>,
+    },
+
+    /// A supplied quantization parameter is not a value its scheme permits.
+    ///
+    /// Checked at plan time, against the **stored** representation of the parameter: a
+    /// `float16` per-block scale is validated as the `float16` the buffer will hold, not as
+    /// the `float32` the caller passed, because the first is what a reader sees
+    /// (findings Q336-03, Q336-04).
+    #[error("the supplied {role} at slot {slot} is not a value this scheme permits: {reason}")]
+    SuppliedParameterInvalid {
+        /// Which array: `"scale"` or `"zero point"`.
+        role: &'static str,
+        /// The entry's position in that array.
+        slot: u64,
+        /// What the scheme requires of it.
+        reason: &'static str,
+    },
+
     /// Deriving a scale from the data cannot place the surveyed range inside the storage
     /// type's own range, whatever the scale.
     ///
@@ -438,14 +490,18 @@ pub enum Error {
     /// data holding a negative value has no symmetric encoding at all. An asymmetric
     /// scheme places the range with its zero point and has no such limit.
     #[error(
-        "a symmetric scheme over unsigned storage cannot represent the value {value} at \
-         index {index:?}, every quantum of it denoting a non-negative value"
+        "this crate derives positive scales, so a symmetric scheme over unsigned storage \
+         has no encoding for the negative value {value} (slot {slot:?}): with the zero \
+         point fixed at zero every quantum denotes a non-negative value. The format itself \
+         permits a negative scale — `scale` need only be finite and non-zero — so an \
+         asymmetric scheme, or supplying a negative scale, encodes this range"
     )]
     QuantizationRangeUnrepresentable {
-        /// A value the scheme cannot encode.
+        /// A value the scheme's derivation cannot place.
         value: f64,
-        /// Where it is, in logical index order.
-        index: Vec<u64>,
+        /// The parameter slot whose range it belongs to — a channel or a block index —
+        /// or `None` for a per-tensor scheme, which has one.
+        slot: Option<u64>,
     },
 
     /// Everything `hurray-core` rejects: an invalid descriptor, an invalid layout for a

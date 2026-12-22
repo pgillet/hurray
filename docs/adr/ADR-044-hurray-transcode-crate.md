@@ -1094,6 +1094,67 @@ because a round-trip test cannot find it — two symmetric errors cancel.
 >   width alone then needs a zero point the descriptor cannot hold, and clamping it to one it
 >   can is how a conforming range comes to be placed off its own endpoint.
 
+> **Amendment (2026-12-22, PR #336's independent review).** Ten findings against the first
+> implementation of this section, all reproduced before being corrected. Seven were P1
+> correctness defects, and four of them shared one cause worth stating as a rule:
+>
+> **The parameters the encoder divides by must be the parameters the descriptor publishes.**
+> Nothing above said so, and four defects lived in the gap. Per-block affine may store its
+> scales in `float16` or `bfloat16`, so quantizing against an `f32` scale while publishing
+> its rounded form makes the encoder and every conforming reader use different numbers — a
+> supplied `1.0004` stores as `1.0`, and `1.5003`'s quantum is 1 against the first and 2
+> against the second. A derived scale whose exact ratio underflows the stored type rounds to
+> **zero** when serialised, which is a scale `quantization.md` forbids. So a scale is
+> canonicalised — encoded into its stored type and decoded back — before anything reads it,
+> the derivation rounds outward *in that type* rather than by a `float32` ulp, and a range
+> needing a scale the type cannot hold is refused rather than clamped.
+>
+> Three more rules the same round established:
+>
+> - **A broadcast collapse is not available to an indexed quantization.** The survey that
+>   makes a collapse sound establishes that the source *values* repeat; for a scheme whose
+>   parameters are selected by the logical index that is necessary and not sufficient, since
+>   two equal values in different slots need different quanta and cannot share a storage
+>   element. Published as `Ready`, it denoted `[2.0, 127.0]` for a source of `[2.0, 2.0]`.
+>   Refused, and keyed on whether the collapsed axis actually moves the slot — a per-channel
+>   scheme collapsing some other axis keeps every shared index in one slot and stays
+>   admissible. This is the forward counterpart of the dequantization regression § 7's
+>   broadcast rule already carried, and the third instance of the same class: *something
+>   that identifies values was read as if it identified encodings.*
+> - **Supplied parameters are validated at plan time, against their stored form.** Building
+>   the output descriptor through `hurray-core` cannot reach them: a dense descriptor carries
+>   an opaque scheme payload and buffer *handles*, so nothing in it inspects parameter bytes
+>   a run has yet to write. A zero scale, a NaN, a negative NF4 magnitude, a zero point
+>   outside the storage range and a reserved `float8_e8m0` byte were all published. Derived
+>   parameters go through the same check, so that an internal derivation defect becomes a
+>   refusal instead of a non-conforming tensor.
+> - **Saturation is what the encoder reports, not what the result looks like.** § Overflow
+>   clamps a finite overflow to the largest finite magnitude for a format with no infinity,
+>   so "the result decodes to something finite" is true of a clamped value too. Testing that
+>   let every element of a `float4_e2m1` block be clipped from 7.5 to 6.0 with a reported
+>   saturation count of zero — in the derived path, which this section promises cannot clip.
+>   The float encoder now reports whether the unbounded-grid rounding left the format's
+>   range, and both the shared-exponent derivation and the saturation count ask *it*.
+>
+> Two smaller rules, each a refusal where the previous behaviour was a silent wrong answer:
+> a quotient that is not finite at all — `4.0` divided by a valid `2^-126` shared exponent —
+> saturates at the storage edge of its own sign rather than reaching an encoder whose
+> precondition is a finite input; and an NF4 quotient outside the grid's `[-1, 1]` takes the
+> endpoint of its own sign directly, because the nearest-entry search cannot find it (at a
+> large enough magnitude every `float32` distance rounds to the same value, the tie rule
+> fires sixteen times, and `-1e10` came back as a *positive* number).
+>
+> **A bounded search that returns its last candidate is not a tripwire.** The widening loop
+> ran four times and then returned whatever it had, invariant established or not. It now
+> refuses, which is the only way the loop's limit means anything.
+>
+> Finally, § 9's claim that a symmetric scheme over unsigned storage "cannot represent" a
+> negative value was **wrong about the format**: `scale` need only be finite and non-zero, so
+> a negative scale is conforming and `hurray-core`'s own constructor accepts one. What is
+> true is narrower and is now what the refusal says: *this crate derives positive scales*, so
+> a negative-only range has no encoding under that policy. The format's capability and the
+> crate's policy are different statements, and only the second was ever load-bearing.
+
 - **Dequantization reproduces the spec's arithmetic exactly, not something better.** The
   subtraction is exact, the difference is converted to `float32`, the multiply is `float32`,
   and a `float64` target widens that `float32` result rather than recomputing the multiply in

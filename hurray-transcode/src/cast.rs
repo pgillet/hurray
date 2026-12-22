@@ -305,19 +305,31 @@ impl FloatRepr {
     /// Total for every finite input. A non-finite input is only reached where this format
     /// has the value in question, which is what the plan's survey establishes.
     pub(crate) fn encode(self, value: f64) -> u64 {
+        self.encode_checked(value).0
+    }
+
+    /// [`FloatRepr::encode`], also reporting whether the **unbounded-grid rounding left
+    /// this format's range** and was therefore clamped to reach it.
+    ///
+    /// The distinction the boolean draws is not "is the result finite". § Overflow clamps
+    /// a finite overflow to the largest finite magnitude for a format with no infinity, so
+    /// a finite result is perfectly compatible with having overflowed — which is exactly
+    /// the predicate a quantization's saturation count must not use (finding Q336-05).
+    /// Rounding *onto* the largest finite value is not an overflow and reports `false`.
+    pub(crate) fn encode_checked(self, value: f64) -> (u64, bool) {
         // Before the sign is read: a NaN keeps neither its payload nor its sign.
         if value.is_nan() {
-            return self.canonical_nan();
+            return (self.canonical_nan(), false);
         }
         let sign = u64::from(value.is_sign_negative()) << self.sign_shift();
         if value.is_infinite() {
             debug_assert!(self.has_inf, "an infinity reached a format without one");
-            return sign | self.infinity();
+            return (sign | self.infinity(), false);
         }
         if value == 0.0 {
             // Signed zero is preserved, and so is a value that rounds to zero from
             // below — which reaches this through the `rounded == 0` arm instead.
-            return sign;
+            return (sign, false);
         }
         let bits = value.abs().to_bits();
         let exp_field = ((bits >> F64_MANT_BITS) & 0x7FF) as i32;
@@ -332,6 +344,36 @@ impl FloatRepr {
             )
         };
         self.encode_grid(sign, u128::from(significand), exponent)
+    }
+
+    /// The smallest value this format represents that is **at or above** `exact`, or
+    /// `None` where every finite value it has is below.
+    ///
+    /// What a derived quantization scale needs, and it has to be answered in the *stored*
+    /// format rather than in `float32`: stepping a `float32` scale by one of its ulps says
+    /// nothing about the `float16` the descriptor will carry, and a scale that rounds down
+    /// when stored clips the very endpoint it was derived from (findings Q336-04, Q336-07).
+    ///
+    /// `None` is a refusal rather than a clamp: a conversion whose range needs a scale this
+    /// format cannot hold has no conforming encoding at all.
+    pub(crate) fn at_or_above(self, exact: f64) -> Option<f64> {
+        debug_assert!(exact > 0.0, "a scale bound is positive");
+        let (bits, overflowed) = self.encode_checked(exact);
+        if overflowed {
+            return None;
+        }
+        let rounded = self.decode(bits);
+        if rounded >= exact {
+            return Some(rounded);
+        }
+        // Rounding went down, so step to the next value this format has. For a positive
+        // value an IEEE-shaped pattern is monotone in its bits, so incrementing the
+        // pattern *is* the next representable magnitude — up to the largest finite one,
+        // past which this format has nothing.
+        if bits >= self.max_finite() {
+            return None;
+        }
+        Some(self.decode(bits + 1))
     }
 
     /// The bit pattern that stores the integer `value` in this format.
@@ -349,17 +391,18 @@ impl FloatRepr {
             return 0;
         }
         let sign = u64::from(value < 0) << self.sign_shift();
-        self.encode_grid(sign, value.unsigned_abs(), 0)
+        self.encode_grid(sign, value.unsigned_abs(), 0).0
     }
 
     /// The bit pattern storing `significand × 2^exponent`, under § Rounding and
-    /// § Overflow, for a non-zero significand.
+    /// § Overflow, for a non-zero significand, with [`FloatRepr::encode_checked`]'s
+    /// overflow report.
     ///
     /// **The** place a value is rounded onto a format's grid: both a float source,
     /// decomposed from the carrier, and an integer source, which is its own exact
     /// significand, arrive here — so § Rounding is implemented once and the overflow
     /// threshold is applied to both the same way.
-    fn encode_grid(self, sign: u64, significand: u128, exponent: i32) -> u64 {
+    fn encode_grid(self, sign: u64, significand: u128, exponent: i32) -> (u64, bool) {
         debug_assert!(significand != 0, "a zero never reaches the grid");
         // The value's own binade: `significand`'s top bit scaled by `exponent`.
         let value_exponent = exponent + (127 - significand.leading_zeros() as i32);
@@ -381,7 +424,7 @@ impl FloatRepr {
             significand << -drop
         };
         if rounded == 0 {
-            return sign;
+            return (sign, false);
         }
         // `rounded` has `top + 1` significant bits, so the value is `2^(quantum + top)`
         // times something in [1, 2) — and `quantum + top` is its final exponent, carry
@@ -389,7 +432,7 @@ impl FloatRepr {
         let top = 127 - rounded.leading_zeros() as i32;
         let final_exponent = quantum + top;
         if final_exponent > self.emax() {
-            return sign | self.overflowed();
+            return (sign | self.overflowed(), true);
         }
         let mant = (rounded & u128::from(self.mant_mask())) as u64;
         if final_exponent >= self.emin() {
@@ -403,14 +446,17 @@ impl FloatRepr {
             // unbounded rounding chose is the NaN, so the value the format actually has
             // is the largest finite one.
             if field == self.max_exp_field() && mant > self.max_mant() {
-                return sign | self.max_finite();
+                // The rounded pattern is the NaN of a format that reserves the top
+                // exponent field for it with no infinity above: the value the format has
+                // is the largest finite one, and reaching it this way *is* a clamp.
+                return (sign | self.max_finite(), true);
             }
-            return sign | (field << self.mant_bits) | mant;
+            return (sign | (field << self.mant_bits) | mant, false);
         }
         // Subnormal in this format: the quantum is the fixed one, so the rounded
         // significand *is* the stored mantissa.
         debug_assert!(rounded <= u128::from(self.mant_mask()));
-        sign | mant
+        (sign | mant, false)
     }
 }
 
