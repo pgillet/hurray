@@ -485,16 +485,22 @@ pub enum Error {
     /// Deriving a scale from the data cannot place the surveyed range inside the storage
     /// type's own range, whatever the scale.
     ///
-    /// The one case is a symmetric scheme over unsigned storage: with the zero point
-    /// fixed at zero, every quantum is non-negative and so is every value it denotes, so
-    /// data holding a negative value has no symmetric encoding at all. An asymmetric
+    /// The one case is a symmetric scheme over unsigned storage *under this crate's
+    /// positive-scale derivation policy*: with the zero point fixed at zero and the scale
+    /// positive, every quantum denotes a non-negative value. That is a property of the
+    /// policy and not of the format, which permits a negative scale — and a negative one
+    /// encodes a wholly non-positive range, though not a range spanning both signs, one
+    /// fixed zero point and unsigned quanta reaching only one side of zero. An asymmetric
     /// scheme places the range with its zero point and has no such limit.
     #[error(
         "this crate derives positive scales, so a symmetric scheme over unsigned storage \
-         has no encoding for the negative value {value} (slot {slot:?}): with the zero \
-         point fixed at zero every quantum denotes a non-negative value. The format itself \
-         permits a negative scale — `scale` need only be finite and non-zero — so an \
-         asymmetric scheme, or supplying a negative scale, encodes this range"
+         has no encoding for the negative value {value} (slot {slot:?}): with the zero point \
+         fixed at zero, a positive scale makes every quantum denote a non-negative value. \
+         An asymmetric scheme or signed storage encodes this range. A supplied *negative* \
+         scale — which the format permits, `scale` needing only to be finite and non-zero — \
+         encodes a range that is wholly non-positive, but not one spanning both signs: with \
+         one fixed zero point and unsigned quanta, a single scale reaches only one side of \
+         zero"
     )]
     QuantizationRangeUnrepresentable {
         /// A value the scheme's derivation cannot place.

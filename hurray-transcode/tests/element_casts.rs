@@ -379,7 +379,8 @@ fn a_target_without_an_infinity_asks_the_data_first() {
         survey.questions(),
         [SurveyQuestion::NonFiniteValues {
             nan: false,
-            infinity: true
+            infinity: true,
+            carrier: false
         }],
         "the target has a NaN, so only an infinity is refused"
     );
@@ -435,7 +436,8 @@ fn a_target_with_neither_value_refuses_both() {
         survey.questions(),
         [SurveyQuestion::NonFiniteValues {
             nan: true,
-            infinity: true
+            infinity: true,
+            carrier: false
         }]
     );
     let with_nan = f32_bytes(&[1.0, f32::NAN]);
@@ -589,7 +591,8 @@ fn a_broadcast_collapse_and_a_cast_are_two_questions() {
             SurveyQuestion::BroadcastRepetition { axes: vec![0] },
             SurveyQuestion::NonFiniteValues {
                 nan: false,
-                infinity: true
+                infinity: true,
+                carrier: false
             }
         ]
     );

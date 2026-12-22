@@ -778,6 +778,13 @@ pub enum SurveyQuestion {
         nan: bool,
         /// The target has no infinity, so an infinity in the data refuses the conversion.
         infinity: bool,
+        /// The operation's own arithmetic runs in a narrower type than the source, so a
+        /// value finite in the source and not in that type refuses the conversion too.
+        ///
+        /// Set by quantization alone, whose division ADR-044 § 15 pins to `float32`: a
+        /// `float64` source value of `1e40` is finite where the data is read and an infinity
+        /// where the quantum is computed, and no scheme's storage represents one.
+        carrier: bool,
     },
     /// Are the quantization scheme's parameters ones it permits — every scale finite and
     /// non-zero (non-negative for NF4, whose scale is a block's absolute maximum), every
@@ -1644,8 +1651,17 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         }
     }
     match ready.work.as_ref().and_then(Remap::gate) {
-        Some(Gate::NonFinite { nan, infinity, .. }) => {
-            questions.push(SurveyQuestion::NonFiniteValues { nan, infinity });
+        Some(Gate::NonFinite {
+            nan,
+            infinity,
+            carrier,
+            ..
+        }) => {
+            questions.push(SurveyQuestion::NonFiniteValues {
+                nan,
+                infinity,
+                carrier,
+            });
         }
         Some(Gate::IntegerRange { min, max, .. }) => {
             questions.push(SurveyQuestion::IntegerRange { min, max });

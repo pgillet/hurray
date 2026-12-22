@@ -46,7 +46,20 @@ workspace share one version and are released together.
   `quantization.md § Buffer Table Placement Rules` fixes and as the distinct entries rule 3
   prefers. The run fills all of them.
 
-  Ten findings from an independent adversarial review were corrected before this landed,
+  Two rounds of independent adversarial review were corrected before this landed. The second
+  round's blocking defect was the same shape as the first round's: **a survey must establish
+  its facts about the values the arithmetic will use, not the values the buffer holds.** The
+  non-finite gate decoded the source's own element type, so a `float64` value of `1e40` was
+  finite where the gate read it and an infinity where the encoder divided by it — and the
+  narrowing ADR-044 § 15 prescribes happens between them. The survey now tests the narrowed
+  value, for every scheme and whichever side supplied the parameters. That round also found
+  that the previous round's rule — a bounded search must refuse rather than return its last
+  candidate — had been applied to the affine derivation and not to MXFP's, which published a
+  derived plan that saturated every element of its block; that derivation is now fallible. A
+  derived plan additionally never denotes an infinity, and the broadcast refusal no longer
+  rejects a single-block collapse, where no parameter slot varies.
+
+  Ten findings from the first round were corrected before that,
   seven of them P1 correctness defects. Four shared one cause, now a rule: **the parameters
   the encoder divides by must be the parameters the descriptor publishes.** A scale is
   canonicalised into its scheme's own `scale_type_tag` before any element is quantized, a

@@ -646,7 +646,8 @@ fn an_affine_scheme_is_gated_only_on_the_infinity_its_multiply_can_reach() {
         survey.questions(),
         [SurveyQuestion::NonFiniteValues {
             nan: false,
-            infinity: true
+            infinity: true,
+            carrier: false
         }]
     );
 
@@ -679,7 +680,8 @@ fn mxfp_storage_that_holds_a_nan_gates_on_it() {
             SurveyQuestion::QuantizationParameters,
             SurveyQuestion::NonFiniteValues {
                 nan: true,
-                infinity: true
+                infinity: true,
+                carrier: false
             }
         ]
     );
@@ -1608,7 +1610,8 @@ fn supplied_parameters_saturate_and_the_run_says_how_often() {
         survey.questions(),
         [SurveyQuestion::NonFiniteValues {
             nan: true,
-            infinity: true
+            infinity: true,
+            carrier: true
         }]
     );
     let ready = survey.survey(&[&[&data]]).expect("finite values");
@@ -1848,16 +1851,24 @@ fn a_quantization_composes_with_a_layout_change_in_one_pass() {
 /// Q336-01: the broadcast-collapse survey establishes that the source *values* repeat,
 /// which for an indexed scheme does not establish that one stored quantum can stand for
 /// them — the parameters are selected by the logical index.
+///
+/// The geometry matters and the first version of this test got it wrong: shape `[2]` with a
+/// per-block `block_size` of 2 is a *single* block, where no slot varies at all, so it was
+/// asserting an over-refusal rather than the defect (finding Q336-11). Each case below spans
+/// at least two slots along the collapsed axis, and each asserts the refusal's own reason
+/// rather than any error.
 #[test]
 fn collapsing_an_axis_that_selects_parameters_is_refused() {
-    let source = float_source(vec![2]);
-    for (scheme, storage) in [
+    // Four elements along the collapsed axis: four channels, or two blocks of two.
+    let source = float_source(vec![4]);
+    let cases: Vec<(QuantizationScheme, ElementType, usize)> = vec![
         (
             QuantizationScheme::PerChannelAffine {
                 axis: 0,
                 symmetric: true,
             },
             ElementType::Int8,
+            4,
         ),
         (
             QuantizationScheme::PerBlockAffine {
@@ -1867,27 +1878,98 @@ fn collapsing_an_axis_that_selects_parameters_is_refused() {
                 scale_type: ElementType::Float32,
             },
             ElementType::Int8,
+            2,
         ),
-    ] {
+    ];
+    for (scheme, storage, slots) in cases {
         let target = Target::layout(LayoutDescriptor::Strided(StridedLayout::new(vec![0])))
             .with_element_type(storage)
             .with_quantization(scheme);
         let refused = plan(&source, &target).expect_err("a collapse that moves the slot");
         assert!(
-            matches!(refused, Error::UnsupportedConversion { .. }),
-            "{scheme:?}: {refused:?}"
+            matches!(&refused, Error::UnsupportedConversion { reason, .. }
+                if reason.contains("selects this scheme's quantization parameters")),
+            "{scheme:?} derived: {refused:?}"
         );
-        // And with supplied parameters, where the two quanta would differ outright.
+        // The supplied path is refused the same way, and with the *right* number of scales
+        // so that the refusal cannot be a parameter-count error wearing its clothes.
         let supplied = Target::layout(LayoutDescriptor::Strided(StridedLayout::new(vec![0])))
             .with_element_type(storage)
             .with_quantization_parameters(
                 scheme,
                 Parameters::PerSlot {
-                    scales: vec![1.0, 2.0],
+                    scales: (0..slots).map(|i| 1.0 + i as f32).collect(),
                     zero_points: Vec::new(),
                 },
             );
-        assert!(plan(&source, &supplied).is_err(), "{scheme:?}, supplied");
+        let refused = plan(&source, &supplied).expect_err("a collapse that moves the slot");
+        assert!(
+            matches!(&refused, Error::UnsupportedConversion { reason, .. }
+                if reason.contains("selects this scheme's quantization parameters")),
+            "{scheme:?} supplied: {refused:?}"
+        );
+    }
+}
+
+/// Q336-11: a block scheme whose whole quantized axis is **one block** selects one slot for
+/// every index along it, so collapsing that axis crosses no parameter boundary and the
+/// conversion is admissible. Refusing it was a regression in supported behaviour.
+#[test]
+fn collapsing_a_single_block_axis_still_converts() {
+    // One block either way: per-block over two elements, and NF4 over the eight its minimum
+    // block size requires.
+    let cases: Vec<(QuantizationScheme, ElementType, u64)> = vec![
+        (
+            QuantizationScheme::PerBlockAffine {
+                axis: 0,
+                block_size: 2,
+                symmetric: true,
+                scale_type: ElementType::Float32,
+            },
+            ElementType::Int8,
+            2,
+        ),
+        (
+            QuantizationScheme::Nf4 {
+                axis: 0,
+                block_size: 8,
+            },
+            ElementType::Uint4,
+            8,
+        ),
+    ];
+    for (scheme, storage, len) in cases {
+        let source = float_source(vec![len]);
+        let data = f32_bytes(&vec![2.0f32; len as usize]);
+        let target = Target::layout(LayoutDescriptor::Strided(StridedLayout::new(vec![0])))
+            .with_element_type(storage)
+            .with_quantization(scheme);
+        let forward = ready(&source, &target, &[&data]);
+        let (buffers, report) = run_all(&forward, &[&data]);
+        assert_eq!(report.saturated_elements(), 0, "{scheme:?}");
+        // One stored element, which every logical index reads — correctly, because they all
+        // share the slot whose scale governs it.
+        assert_eq!(buffers[0].len(), 1, "{scheme:?}");
+
+        // Read back through the specification's own formula, *materialised*: the output is
+        // still a broadcast, so a row-major target is what expands it to every logical
+        // element and shows the shared quantum denoting the same value at each.
+        let views: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+        let back_plan = ready(
+            &forward.outputs()[0],
+            &Target::layout(LayoutDescriptor::RowMajor).with_element_type(ElementType::Float32),
+            &views,
+        );
+        let floats = run(&back_plan, &views).0;
+        let back: Vec<f32> = (0..len as usize).map(|i| f32_at(&floats, i)).collect();
+        for value in &back {
+            assert_eq!(*value, back[0], "{scheme:?}: the shared element must agree");
+        }
+        assert!(
+            (back[0] - 2.0).abs() <= 2.0 / 127.0,
+            "{scheme:?}: {}",
+            back[0]
+        );
     }
 }
 
@@ -2651,4 +2733,368 @@ fn dequantize_output(forward: &ReadyPlan, buffers: &[Vec<u8>], count: usize) -> 
     );
     let floats = run(&back, &views).0;
     (0..count).map(|i| f32_at(&floats, i)).collect()
+}
+
+/// Q336-12: the partition guarantee, over a tensor with **more than one** work item.
+///
+/// The first version of this test used shapes of 4 and 12 elements, which at a 256 KiB work
+/// item is one item each — so reversing the order did nothing and the guarantee it claimed
+/// to establish went unexercised. This one asserts the item count first.
+#[test]
+fn a_multi_item_quantization_is_order_independent() {
+    // 600k int8 quanta across two channels: several data work items, two scales.
+    let dims = vec![300_000u64, 2];
+    let count: usize = dims.iter().product::<u64>() as usize;
+    let source = float_source(dims);
+    let values: Vec<f32> = (0..count).map(|i| ((i % 509) as f32) - 254.0).collect();
+    let data = f32_bytes(&values);
+    let target = Target::quantization(QuantizationScheme::PerChannelAffine {
+        axis: 1,
+        symmetric: false,
+    })
+    .with_element_type(ElementType::Int8);
+    let ready = ready(&source, &target, &[&data]);
+    let items = ready.work_item_count();
+    assert!(
+        items > 1,
+        "this test needs a real partition, got {items} item(s)"
+    );
+
+    let (serial, serial_report) = run_all(&ready, &[&data]);
+
+    // Reverse order, and uneven ranges out of order: both must reproduce the serial bytes.
+    let reversed: Vec<std::ops::Range<usize>> = (0..items).rev().map(|i| i..i + 1).collect();
+    let mut uneven = vec![items - 1..items, 0..1];
+    if items > 2 {
+        uneven.push(1..items - 1);
+    }
+    for (name, ranges) in [("reversed", reversed), ("uneven", uneven)] {
+        let mut allocated = sentinel_destinations(&ready);
+        let mut report = RunReport::default();
+        {
+            let mut slices: Vec<&mut [u8]> = allocated
+                .iter_mut()
+                .map(AlignedDestination::as_mut_slice)
+                .collect();
+            for range in ranges {
+                report = report.combine(
+                    ready
+                        .run_range(&[&[&data]], &mut [slices.as_mut_slice()], range)
+                        .expect("a published work item"),
+                );
+            }
+        }
+        for (buffer, expected) in allocated.iter().zip(serial.iter()) {
+            assert_eq!(
+                buffer.as_slice(),
+                expected.as_slice(),
+                "{name}: partitioned output differs from the serial run"
+            );
+        }
+        assert_eq!(
+            report.elements_written(),
+            serial_report.elements_written(),
+            "{name}"
+        );
+        assert_eq!(
+            report.saturated_elements(),
+            serial_report.saturated_elements(),
+            "{name}"
+        );
+    }
+
+    // And the rayon path, which writes the parameters on the calling thread and fans the
+    // data items out: § 6's byte-identity invariant covers the parameter buffers too.
+    #[cfg(feature = "rayon")]
+    {
+        let mut allocated = sentinel_destinations(&ready);
+        let report = {
+            let mut slices: Vec<&mut [u8]> = allocated
+                .iter_mut()
+                .map(AlignedDestination::as_mut_slice)
+                .collect();
+            ready
+                .run_parallel(&[&[&data]], &mut [slices.as_mut_slice()])
+                .expect("validated destinations")
+        };
+        for (buffer, expected) in allocated.iter().zip(serial.iter()) {
+            assert_eq!(
+                buffer.as_slice(),
+                expected.as_slice(),
+                "run_parallel differs from the serial run"
+            );
+        }
+        assert_eq!(report.elements_written(), serial_report.elements_written());
+    }
+}
+
+/// A `float64` row-major source, for the carrier tests.
+fn f64_source(dims: Vec<u64>) -> TensorDescriptor {
+    let shape = Shape::new(dims).unwrap();
+    let byte_size = buffer_size_bytes(ElementType::Float64, shape.element_count().unwrap());
+    TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Float64,
+        shape,
+        0,
+        LayoutDescriptor::RowMajor,
+        vec![BufferHandle::new(
+            byte_size,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn f64_bytes(values: &[f64]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Every scheme and both provenances, for the carrier rule.
+fn carrier_cases() -> Vec<(QuantizationScheme, ElementType, u64, Parameters)> {
+    vec![
+        (
+            QuantizationScheme::PerTensorAffine { symmetric: true },
+            ElementType::Int8,
+            16,
+            Parameters::Tensor {
+                scale: 1.0,
+                zero_point: 0,
+            },
+        ),
+        (
+            QuantizationScheme::PerChannelAffine {
+                axis: 0,
+                symmetric: true,
+            },
+            ElementType::Int8,
+            16,
+            Parameters::PerSlot {
+                scales: vec![1.0; 16],
+                zero_points: Vec::new(),
+            },
+        ),
+        (
+            QuantizationScheme::PerBlockAffine {
+                axis: 0,
+                block_size: 2,
+                symmetric: true,
+                scale_type: ElementType::Float32,
+            },
+            ElementType::Int8,
+            16,
+            Parameters::PerSlot {
+                scales: vec![1.0; 8],
+                zero_points: Vec::new(),
+            },
+        ),
+        (
+            QuantizationScheme::Nf4 {
+                axis: 0,
+                block_size: 8,
+            },
+            ElementType::Uint4,
+            16,
+            Parameters::PerSlot {
+                scales: vec![1.0; 2],
+                zero_points: Vec::new(),
+            },
+        ),
+        (
+            QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            },
+            ElementType::Float8E4M3,
+            16,
+            Parameters::SharedExponents(vec![127]),
+        ),
+    ]
+}
+
+/// Q336-07: a value finite in `float64` and not in the `float32` ADR-044 § 15 pins the
+/// division to is refused — **for every scheme, and whoever supplied the parameters**.
+///
+/// The first attempt at this tested derived NF4 alone, which happens to refuse `1e40` because
+/// its absolute-maximum scale is unstorable. That left the carrier rule itself unexercised,
+/// and `Error::QuantizationValueBeyondCarrier` existed with no code constructing it — the
+/// existence of an error variant is not evidence that a check runs.
+#[test]
+fn a_value_beyond_the_float32_carrier_is_refused_by_every_scheme() {
+    for (scheme, storage, len) in carrier_cases()
+        .into_iter()
+        .map(|(scheme, storage, len, _)| (scheme, storage, len))
+    {
+        for overflowing in [1.0e40f64, -1.0e40, f64::MAX, f64::MIN] {
+            let source = f64_source(vec![len]);
+            let mut values = vec![0.5f64; len as usize];
+            values[3] = overflowing;
+            let data = f64_bytes(&values);
+
+            // Derived.
+            let target = Target::quantization(scheme).with_element_type(storage);
+            let Planned::NeedsSurvey(survey) =
+                plan(&source, &target).expect("a plannable conversion")
+            else {
+                panic!("a quantization surveys")
+            };
+            let refused = survey.survey(&[&[&data]]).expect_err("beyond the carrier");
+            let named = matches!(
+                &refused,
+                Error::QuantizationValueBeyondCarrier { index, .. } if index == &vec![3]
+            );
+            assert!(
+                named,
+                "{scheme:?} derived, {overflowing}: expected the carrier refusal, got \
+                 {refused:?}"
+            );
+        }
+    }
+    // Supplied: the same refusal, from the same survey. A derivation is not what catches it.
+    for (scheme, storage, len, parameters) in carrier_cases() {
+        let source = f64_source(vec![len]);
+        let mut values = vec![0.5f64; len as usize];
+        values[3] = 1.0e40;
+        let data = f64_bytes(&values);
+        let target =
+            Target::quantization_with_parameters(scheme, parameters).with_element_type(storage);
+        let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+        else {
+            panic!("a quantization surveys")
+        };
+        let refused = survey.survey(&[&[&data]]).expect_err("beyond the carrier");
+        let named = matches!(
+            &refused,
+            Error::QuantizationValueBeyondCarrier { index, .. } if index == &vec![3]
+        );
+        assert!(named, "{scheme:?} supplied: {refused:?}");
+    }
+}
+
+/// The boundary the carrier rule must *not* refuse: a `float64` value above `f32::MAX` that
+/// still rounds to a finite `float32`. Testing the narrowing is what distinguishes it from a
+/// comparison against `f32::MAX`, which would refuse these.
+#[test]
+fn a_float64_value_that_narrows_finitely_still_converts() {
+    // Halfway between `f32::MAX` and the first magnitude `float32` cannot reach rounds *down*
+    // to `f32::MAX` under ties-to-even, so these are all finite after narrowing.
+    let largest = f64::from(f32::MAX);
+    for value in [largest, largest * (1.0 + 1e-9), 3.4028235e38] {
+        assert!((value as f32).is_finite(), "{value} should narrow finitely");
+        let source = f64_source(vec![4]);
+        let data = f64_bytes(&[value, -value, 0.0, value / 2.0]);
+        let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+            .with_element_type(ElementType::Int8);
+        let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+        else {
+            panic!("a quantization surveys")
+        };
+        // The carrier does not refuse it. The *derivation* may still refuse this range,
+        // because no scale both reaches `f32::MAX` and reconstructs finitely — that is a
+        // different refusal, and the point here is that it is not the carrier's.
+        match survey.survey(&[&[&data]]) {
+            Ok(_) => {}
+            Err(Error::QuantizationScaleUnrepresentable { .. }) => {}
+            Err(other) => panic!("{value}: unexpected refusal {other:?}"),
+        }
+    }
+}
+
+/// Q336-07: a derived plan never saturates. The MXFP derivation used to return an exponent
+/// whose invariant had failed, which clipped every element of its block and reported it —
+/// in the path § 9 says cannot clip at all.
+#[test]
+fn no_derived_quantization_reports_saturation() {
+    let cases: Vec<(QuantizationScheme, ElementType, u64)> = vec![
+        (
+            QuantizationScheme::PerTensorAffine { symmetric: false },
+            ElementType::Uint8,
+            16,
+        ),
+        (
+            QuantizationScheme::PerChannelAffine {
+                axis: 0,
+                symmetric: true,
+            },
+            ElementType::Int8,
+            16,
+        ),
+        (
+            QuantizationScheme::Nf4 {
+                axis: 0,
+                block_size: 8,
+            },
+            ElementType::Uint4,
+            16,
+        ),
+        (
+            QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            },
+            ElementType::Float4E2M1,
+            16,
+        ),
+        (
+            QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            },
+            ElementType::Int8,
+            16,
+        ),
+    ];
+    // Magnitudes across many binades, including the ones that tempt an exponent off by one.
+    let magnitudes = [
+        7.5f32,
+        6.0,
+        1.0,
+        0.5,
+        1e-8,
+        1e8,
+        3.0e38,
+        1.175_494_4e-38,
+        65504.0,
+        448.0,
+    ];
+    for (scheme, storage, len) in cases {
+        for magnitude in magnitudes {
+            let source = float_source(vec![len]);
+            let values: Vec<f32> = (0..len as usize)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        magnitude
+                    } else {
+                        -magnitude / 2.0
+                    }
+                })
+                .collect();
+            let data = f32_bytes(&values);
+            let target = Target::quantization(scheme).with_element_type(storage);
+            let planned = plan(&source, &target).expect("a plannable conversion");
+            let Planned::NeedsSurvey(survey) = planned else {
+                panic!("a derived quantization surveys")
+            };
+            // A refusal is acceptable; a published plan that clips is not.
+            let Ok(ready) = survey.survey(&[&[&data]]) else {
+                continue;
+            };
+            let (_, report) = run_all(&ready, &[&data]);
+            assert_eq!(
+                report.saturated_elements(),
+                0,
+                "{scheme:?} into {storage} at {magnitude}: a derived plan clipped \
+                 {} element(s)",
+                report.saturated_elements()
+            );
+        }
+    }
 }

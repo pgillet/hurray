@@ -678,6 +678,15 @@ pub(crate) enum Gate {
         src: FloatRepr,
         nan: bool,
         infinity: bool,
+        /// Also refuse a value that is finite in `src` and **not** finite in the `float32`
+        /// an operation's own arithmetic runs in.
+        ///
+        /// Set by quantization alone. ADR-044 § 15 narrows a wider source to `float32`
+        /// before the division, so a `float64` value of `1e40` is finite where the gate
+        /// reads it and an infinity where the encoder uses it — and no scheme's storage
+        /// represents one. Checking the source's own representation let that value through
+        /// to a silent saturation (finding Q336-07).
+        carrier: bool,
     },
     /// The target integer type's range does not contain the source type's, so every
     /// value must be established to fit (`element-types.md § Overflow`).
@@ -689,12 +698,22 @@ impl Gate {
     #[inline]
     pub(crate) fn refuse(&self, bits: u64) -> Option<Refused> {
         match *self {
-            Gate::NonFinite { src, nan, infinity } => {
+            Gate::NonFinite {
+                src,
+                nan,
+                infinity,
+                carrier,
+            } => {
                 let value = src.decode(bits);
                 if nan && value.is_nan() {
                     Some(Refused::Nan)
                 } else if infinity && value.is_infinite() {
                     Some(Refused::Infinite)
+                } else if carrier && value.is_finite() && !(value as f32).is_finite() {
+                    // Tested by performing the narrowing, not by comparing against
+                    // `f32::MAX`: a value just above that magnitude still rounds to a finite
+                    // `float32`, so the comparison would refuse conversions that work.
+                    Some(Refused::BeyondCarrier(value))
                 } else {
                     None
                 }
@@ -708,10 +727,14 @@ impl Gate {
 }
 
 /// Why one value refuses a conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// PartialEq only: the carrier variant holds an f64, whose NaN semantics make Eq unsound.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Refused {
     Nan,
     Infinite,
+    /// Finite in the source's own type, and not in the `float32` carrier. Carries the value
+    /// so the refusal can name it.
+    BeyondCarrier(f64),
     /// The value, so a refusal can name it rather than only its index.
     OutOfRange(i128),
 }
@@ -859,7 +882,14 @@ impl Cast {
             CastKind::Float { src, dst } => {
                 let nan = src.has_nan && !dst.has_nan;
                 let infinity = src.has_inf && !dst.has_inf;
-                (nan || infinity).then_some(Gate::NonFinite { src, nan, infinity })
+                (nan || infinity).then_some(Gate::NonFinite {
+                    src,
+                    nan,
+                    infinity,
+                    // A cast reads and writes in the carrier itself, so nothing is lost on
+                    // the way in.
+                    carrier: false,
+                })
             }
             CastKind::IntToInt { src, dst } => (!dst.contains(src)).then_some(Gate::IntegerRange {
                 src,

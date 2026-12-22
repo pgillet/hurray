@@ -189,7 +189,9 @@ let Planned::NeedsSurvey(survey) = plan(&source, &target)? else {
 };
 assert_eq!(
     survey.questions(),
-    [SurveyQuestion::NonFiniteValues { nan: true, infinity: true }]
+    // `carrier` is quantization's: its division runs in float32, so a wider source can hold
+    // a value that narrowing loses. A cast reads and writes in the carrier itself.
+    [SurveyQuestion::NonFiniteValues { nan: true, infinity: true, carrier: false }]
 );
 // The output descriptor is already final: this is a question of admissibility, not size.
 // (`outputs` is an `Option` because one survey *produces* its output rather than

@@ -47,6 +47,10 @@ pub(crate) struct SlotMap {
     /// along its own axis alone.
     strides: Vec<u64>,
     count: u64,
+    /// Distinct slots the quantized axis itself spans: its extent for a per-channel scheme,
+    /// and its block count for a block one. One means the axis selects nothing, which is
+    /// what [`SlotMap::affects_slot`] needs and the block count is the only way to know.
+    slots_along_axis: u64,
 }
 
 impl SlotMap {
@@ -90,11 +94,16 @@ impl SlotMap {
                     .fold(1u64, |acc, (_, &d)| acc.saturating_mul(d)),
             ),
         };
+        let slots_along_axis = match grouping {
+            Grouping::Channel => dims[axis],
+            Grouping::Blocks(size) => dims[axis].div_ceil(size),
+        };
         Self {
             axis,
             block_size,
             strides,
             count,
+            slots_along_axis,
         }
     }
 
@@ -111,12 +120,21 @@ impl SlotMap {
     /// parameters selecting their quanta differ — so equal *source values* no longer imply
     /// an equal *encoding* (finding Q336-01).
     ///
-    /// `true` for the quantized axis of every scheme, and for every other axis of a block
-    /// scheme, whose `outer` factor folds them all into the slot. A per-channel scheme is
-    /// the one that answers `false` off its own axis: its slot is the index along that axis
-    /// alone.
+    /// `true` for every non-quantized axis of a block scheme, whose `outer` factor folds
+    /// them all into the slot, and for the quantized axis **only where it spans more than
+    /// one slot**. A per-channel scheme answers `false` off its own axis — its slot is the
+    /// index along that axis alone — and a block scheme whose whole axis is one block
+    /// answers `false` on it too: `floor(i / block_size)` is then constant, so collapsing
+    /// that axis crosses no parameter boundary and the conversion is admissible.
+    ///
+    /// Reading this off `k == axis` alone refused a conforming single-block collapse
+    /// (finding Q336-11). The question is whether moving along the axis can change the
+    /// slot, and the block count is what answers it.
     pub(crate) fn affects_slot(&self, k: usize) -> bool {
-        k == self.axis || self.strides.get(k).is_some_and(|&stride| stride != 0)
+        if k == self.axis {
+            return self.slots_along_axis > 1;
+        }
+        self.strides.get(k).is_some_and(|&stride| stride != 0)
     }
 
     /// The slot logical index `idx` falls in.
