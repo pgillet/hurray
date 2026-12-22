@@ -119,10 +119,15 @@ A conforming writer MUST ensure:
 2. `seq_ptr` is non-decreasing: `seq_ptr[s] <= seq_ptr[s+1]` for all `s`.
 3. All physical page IDs are within bounds: `0 <= block_table[k] < num_pages` for all
    `k`.
-4. The `page_pool` buffer size is
-   `num_pages * page_size * num_heads * head_dim * element_byte_width` bytes (or the
-   sub-byte equivalent, `ceil(num_pages * page_size * num_heads * head_dim / packing_factor)`,
-   where `packing_factor` is as defined in `memory-layout.md` § Sub-Byte Types).
+4. The `page_pool` stores `stored_slots` element slots, where
+
+   ```text
+   stored_slots = num_pages * page_size * num_heads * head_dim
+   ```
+
+   and its buffer size is `stored_slots * element_byte_width` bytes (or the sub-byte
+   equivalent, `ceil(stored_slots / packing_factor)`, where `packing_factor` is as
+   defined in `memory-layout.md` § Sub-Byte Types).
 5. When the active quantization scheme carries parameters on the paged axis, its `scale`
    array (and its `zero_point` array, when it carries one) holds exactly
    `num_pages * num_heads * head_dim` entries, indexed by resolving the paged-axis block
@@ -138,20 +143,22 @@ required to validate that aliased page IDs carry identical content: aliasing is
 expressible, not validated (see § Prefix Sharing).
 
 **Logically empty batch.** A block-paged tensor with `num_seqs = 0` has `shape[0] = 0` and
-therefore `element_count = 0`, but invariant 4 governs its `page_pool` regardless: with a
-positive `num_pages` the pool stores `num_pages * page_size * num_heads * head_dim` element
-slots and its buffer is **not** empty, and the active scheme's parameter buffers are sized
-by § Paged-Axis Quantization Parameters rule 3 rather than by the logical element count.
-This is the layout-stated physical storage extent that `data-model.md` § Empty Tensors and
+therefore `element_count = 0`. Logical emptiness does not determine what the descriptor
+stores. Invariant 4 governs `stored_slots`, and § Paged-Axis Quantization Parameters
+rule 1 determines which composition rule the active scheme falls under and therefore how
+its parameter arrays are counted; neither is derived from `shape[0]` or from `num_seqs`.
+`stored_slots` is the physical storage extent that `data-model.md` § Empty Tensors and
 `file-format.md` § Empty Tensors yield to, and the `stored_extent` on which
 `memory-layout.md` § Sub-Byte Types § Padding bits keys the final-packing-group
-requirement — a pool of packed sub-byte slots has a final group to clear even when no
-sequence is in flight.
+requirement.
 
 > **Note (non-normative):** This is the representation a decode worker holds between
 > batches: allocated pages, no sequences in flight. Logical emptiness and physical storage
 > emptiness are separate properties for this layout; `element_count = 0` remains the
-> definition of an empty tensor.
+> definition of an empty tensor. Whether `stored_slots` or a parameter count is positive
+> follows from its own formula and from nothing else — both are products that include
+> `num_heads` and `head_dim`, so a zero-sized non-paged dimension empties them however
+> many pages the pool holds.
 
 **Partial trailing page.** A sequence's token count need not be a multiple of
 `page_size`; the slots in its final page beyond the valid token count are **undefined**.
@@ -393,9 +400,9 @@ whether or not that quantity is restated below.
      `N`: rule 3 derives `N` without reference to `shape[0]`. It does not trigger the
      empty-axis waiver in `quantization/per-block-affine.md` and `quantization/nf4.md`
      § Validity Constraints either, since rule 2 evaluates that waiver against
-     `pool_extent`. With a positive `num_pages` the tensor is logically empty and
-     physically non-empty at once; § Storage Invariants states what that requires of
-     `page_pool`, and `data-model.md` § Empty Tensors is the general rule it yields to.
+     `pool_extent`. What the descriptor stores is governed by invariant 4 and by rule 1's
+     scheme-specific composition, not by `shape[0]`; see § Storage Invariants, and
+     `data-model.md` § Empty Tensors for the general rule it yields to.
    - **Empty physical pool** (`num_pages = 0`). `N` is `0`.
    - **Empty non-paged dimension** (`num_heads = 0` or `head_dim = 0`, which ADR-007
      permits). `N` is `0` while `pool_extent` MAY be positive.

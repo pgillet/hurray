@@ -57,11 +57,13 @@ Empty tensors are **normatively permitted** in Hurray v1.
    > decisions 4, 7 and 8 assume that logical emptiness implies physical
    > emptiness, which holds for every layout whose stored extent is derived
    > from the shape and fails for one that is not. A block-paged tensor's
-   > `page_pool` is sized by `num_pages`, so a decode worker's cache with
-   > allocated pages and no sequences in flight is logically empty with
-   > non-zero storage — and, under `layouts/block-paged.md`
-   > § Paged-Axis Quantization Parameters rule 3, with a non-zero parameter
-   > count. Where a layout states its own physical extent, that extent governs
+   > `page_pool` is sized by `num_pages` rather than by the shape, so logical
+   > emptiness does not determine its size in either direction: a decode
+   > worker's cache holding allocated pages with no sequences in flight is
+   > logically empty while its pool and its block-structured parameter buffers
+   > are sized by § Storage Invariants and § Paged-Axis Quantization
+   > Parameters rule 3. Those sizes are products, so a zero-sized `num_heads`
+   > or `head_dim` still empties them. Where a layout states its own physical extent, that extent governs
    > and remains exact; where it does not, these decisions stand unchanged.
    > The permission is not a general licence for unused storage.
 5. The value `0` (resolved empty dimension) and the sentinel

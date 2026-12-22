@@ -241,10 +241,10 @@ group_end  = anchor_bit + ceil(stored_extent / P) * 8 * G
 and the bits from `stored_end` to `group_end` MUST be `0x0`. For a contiguous tensor this
 is exactly `element-types.md`'s requirement. A tensor whose **`stored_extent` is `0`** has
 no final packing group, so nothing is required to be cleared for it. A tensor with zero
-logical elements has `stored_extent = 0` under every layout that stores exactly the span it
-addresses; where a layout states a physical storage extent of its own, that extent governs
-and is its `stored_extent`, and a positive one keeps the requirement however few logical
-elements the tensor holds.
+logical elements has `stored_extent = 0` wherever the layout stores exactly the span it
+addresses; where a layout instead explicitly defines a physical storage extent that remains
+applicable to a logically empty tensor, that extent is its `stored_extent`, and a positive
+one keeps the requirement however few logical elements the tensor holds.
 
 > **Note (non-normative):** The two bounds differ only where the stored slots stop
 > part-way through a group. Nine 6-bit slots are 54 bits and occupy three groups, so the
@@ -285,10 +285,10 @@ reject a descriptor that violates either constraint.
 A tensor whose **`stored_extent` is `0`** addresses nothing, so neither bound applies to
 it: its buffer MUST still reach its `byte_offset`, which `metadata.md` § byte_offset
 requires to be within buffer 0 whether or not an element follows it, and needs nothing
-beyond it. A tensor with zero logical elements has `stored_extent = 0` under every layout
-that stores exactly the span it addresses; where a layout states a physical storage extent
-of its own, that extent governs and remains exact, under that layout's own buffer-size rule
-rather than the bound above.
+beyond it. A tensor with zero logical elements has `stored_extent = 0` wherever the layout
+stores exactly the span it addresses; where a layout instead explicitly defines a physical
+storage extent that remains applicable to a logically empty tensor, that extent governs and
+remains exact, under that layout's own buffer-size rule rather than the bound above.
 
 > **Note (non-normative):** For a contiguous tensor `byte_offset` is 0 and
 > `offset_max = N - 1`, so this reduces to `ceil(N / P) * G` and the two statements agree.
