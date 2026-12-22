@@ -103,16 +103,6 @@ impl SlotMap {
         self.count
     }
 
-    /// The quantized axis.
-    pub(crate) const fn axis(&self) -> usize {
-        self.axis
-    }
-
-    /// Elements per slot along that axis.
-    pub(crate) const fn block_size(&self) -> u64 {
-        self.block_size
-    }
-
     /// The slot logical index `idx` falls in.
     ///
     /// `quantization/per-block-affine.md § Block Layout`'s

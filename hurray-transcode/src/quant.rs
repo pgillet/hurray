@@ -58,15 +58,11 @@ use crate::width::ElementWidth;
 /// parameters govern it.
 #[derive(Debug, Clone)]
 pub(crate) struct Quant {
-    /// How the source element is read, and the float form it denotes.
-    src: Storage,
-    src_repr: FloatRepr,
-    /// What the destination quantum is.
-    kind: Kind,
+    /// What the descriptors determined: how the source is read, what the quantum is, and
+    /// which scheme governs it.
+    encoding: Encoding,
     /// The parameters, and how an index selects one.
     values: Values,
-    /// How the quantum is written.
-    dst: Storage,
 }
 
 /// The parameters a scheme quantizes against.
@@ -80,6 +76,23 @@ pub(crate) struct Quant {
 pub(crate) enum Values {
     /// Per-tensor affine, whose scale and zero point are descriptor *fields*.
     Tensor { scale: f32, zero_point: i32 },
+    /// A derived quantization before its survey: the parameters are a function of the
+    /// data, so there are none yet.
+    ///
+    /// This arm exists so that a pre-survey plan is a well-formed value rather than a
+    /// placeholder scale someone later mistakes for a derivation. It never reaches a run:
+    /// it lives inside a [`crate::SurveyPlan`], whose only exit is
+    /// [`crate::SurveyPlan::survey`], and that replaces it. Were a bug to run it anyway,
+    /// what follows is what ADR-044 § 4 promises of any broken precondition — a **wrong
+    /// value**, from an identity mapping, and never a write outside a destination.
+    Uncalibrated {
+        /// Whether the scheme's parameters are indexed, which decides whether an element's
+        /// quantum depends on where it is. Carried because a pre-survey plan is asked that
+        /// question — [`Quant::value_depends_on_index`] — before any parameter exists, and
+        /// answering it from the absent arrays is how a broadcast collapse would come to
+        /// discard values that differ.
+        indexed: bool,
+    },
     /// Every other scheme, one entry per slot.
     Indexed {
         slots: SlotMap,
@@ -100,14 +113,6 @@ pub(crate) enum Scales {
 }
 
 impl Scales {
-    /// Bytes one entry occupies.
-    const fn entry_bytes(&self) -> usize {
-        match self {
-            Scales::Float { repr, .. } => repr.byte_width(),
-            Scales::SharedExponent(_) => 1,
-        }
-    }
-
     /// The entries, little-endian, as the parameter buffer holds them.
     fn encode(&self) -> Vec<u8> {
         match self {
@@ -136,7 +141,7 @@ impl Values {
     /// Empty for per-tensor affine, whose parameters are descriptor fields.
     pub(crate) fn parameter_buffers(&self) -> Vec<Vec<u8>> {
         match self {
-            Values::Tensor { .. } => Vec::new(),
+            Values::Tensor { .. } | Values::Uncalibrated { .. } => Vec::new(),
             Values::Indexed {
                 scale, zero_point, ..
             } => {
@@ -153,20 +158,6 @@ impl Values {
         }
     }
 
-    /// Byte size of each parameter buffer, derived from the slot count alone so that a
-    /// plan can publish it before any parameter exists.
-    ///
-    /// Distinct entries, each array at byte offset 0 in its own — which rule 3 says
-    /// writers SHOULD prefer, and which costs nothing a shared entry would save.
-    fn parameter_sizes(slots: &SlotMap, scale_bytes: usize, zero_point: bool) -> Vec<u64> {
-        let count = slots.count();
-        let mut sizes = vec![count.saturating_mul(scale_bytes as u64)];
-        if zero_point {
-            sizes.push(count.saturating_mul(ZERO_POINT_BYTES as u64));
-        }
-        sizes
-    }
-
     /// Parameters an affine mapping leaves alone, which every scheme accepts as a
     /// descriptor field: used where a descriptor must exist before its parameters do.
     pub(crate) const fn identity_tensor() -> (f32, i32) {
@@ -178,7 +169,7 @@ impl Values {
     fn tensor_pair(&self) -> (f32, i32) {
         match self {
             Values::Tensor { scale, zero_point } => (*scale, *zero_point),
-            Values::Indexed { .. } => Self::identity_tensor(),
+            Values::Uncalibrated { .. } | Values::Indexed { .. } => Self::identity_tensor(),
         }
     }
 
@@ -187,6 +178,9 @@ impl Values {
     fn at(&self, idx: &[u64]) -> (f32, i128) {
         match self {
             Values::Tensor { scale, zero_point } => (*scale, i128::from(*zero_point)),
+            // See the arm's own documentation: unreachable through the public API, and an
+            // identity mapping rather than a panic if a bug reaches it.
+            Values::Uncalibrated { .. } => (SUBSTITUTE_SCALE, 0),
             Values::Indexed {
                 slots,
                 scale,
@@ -224,7 +218,28 @@ pub(crate) struct Quantized {
 impl Quant {
     /// How the quantum is written.
     pub(crate) fn dst_storage(&self) -> Storage {
-        self.dst
+        self.encoding.dst
+    }
+
+    /// Byte size of each parameter buffer this scheme's output carries. See
+    /// [`Encoding::parameter_sizes`].
+    pub(crate) fn parameter_sizes(&self) -> Result<Vec<u64>> {
+        self.encoding.parameter_sizes()
+    }
+
+    /// The bytes of each of those buffers. See [`Values::parameter_buffers`].
+    pub(crate) fn parameter_buffers(&self) -> Vec<Vec<u8>> {
+        self.values.parameter_buffers()
+    }
+
+    /// The quantization descriptor the output tensor carries.
+    pub(crate) fn descriptor(
+        &self,
+        scale_buffer: u32,
+        zero_point_buffer: u32,
+    ) -> Result<QuantizationDescriptor> {
+        self.encoding
+            .descriptor(&self.values, scale_buffer, zero_point_buffer)
     }
 
     /// Never: every scheme's storage is coarser than the float it encodes, so the loss is
@@ -242,7 +257,7 @@ impl Quant {
         // here, once, under § Rounding — see this module's header for why the division is
         // not evaluated in `float64` instead.
         let x = x as f32;
-        match self.kind {
+        match self.encoding.kind {
             Kind::Affine(repr) => {
                 let quantum = round_to_integer(x / scale);
                 clamp_to(quantum.saturating_add(zero_point), repr)
@@ -269,13 +284,45 @@ impl Quant {
     /// Writes one quantum into the destination.
     #[inline]
     pub(crate) fn write<D: DestinationBytes>(&self, dst: &mut D, at: usize, bits: u64) {
-        self.dst.write(dst, at, 0, bits);
+        self.encoding.dst.write(dst, at, 0, bits);
     }
 
     /// Reads the source element at `at` as the value it denotes.
     #[inline]
     pub(crate) fn read(&self, data: &[u8], at: usize) -> f64 {
-        self.src_repr.decode(self.src.read(data, at, 0))
+        self.encoding.read_value(data, at)
+    }
+
+    /// How the source element is read, so a survey can probe its bits.
+    pub(crate) fn src_storage(&self) -> Storage {
+        self.encoding.src
+    }
+
+    /// What a survey must establish before any scheme may quantize: that the data holds
+    /// no NaN and no infinity.
+    ///
+    /// Unconditional, for every scheme. No scheme's storage represents either value —
+    /// `element-types.md § Non-Finite Values` names "the storage of every quantization
+    /// scheme" among the targets that accept no non-finite source at all — and a
+    /// non-finite value also makes a derived range non-finite, so there would be no usable
+    /// scale to derive from it either (ADR-044 § 15).
+    pub(crate) fn gate(&self) -> Gate {
+        self.encoding.gate()
+    }
+
+    /// Whether an element's quantum depends on **where** it is as well as on its value.
+    ///
+    /// True for every scheme whose parameters are indexed, which is every scheme but
+    /// per-tensor affine. Two elements of equal value in different blocks quantize to
+    /// different quanta, so a broadcast collapse over them is not value-preserving — the
+    /// mirror of the rule [`crate::dequant::Dequant::value_depends_on_index`] states for
+    /// the other direction.
+    pub(crate) fn value_depends_on_index(&self) -> bool {
+        match self.values {
+            Values::Tensor { .. } => false,
+            Values::Indexed { .. } => true,
+            Values::Uncalibrated { indexed } => indexed,
+        }
     }
 }
 
@@ -382,57 +429,96 @@ pub(crate) struct Encoding {
     src_repr: FloatRepr,
     kind: Kind,
     dst: Storage,
-    scheme: SchemeShape,
+    scheme: QuantizationScheme,
     /// Absent for per-tensor affine, whose one pair governs every element.
     slots: Option<SlotMap>,
 }
 
-/// The target scheme's structural fields, as the caller named them.
+/// The quantized representation a [`crate::Target`] asks for: a scheme and its structural
+/// fields, without its parameters.
+///
+/// The parameters are deliberately absent. Which scheme a tensor carries, on which axis
+/// and in blocks of what size are properties of the *representation*, decided before any
+/// byte is read; the scale and zero point are either derived from the data or supplied
+/// separately, and ADR-044 § 9 makes that difference decide what clipping means.
+///
+/// The **storage type** is absent too: it is the output tensor's `type_tag`, which
+/// [`crate::Target::element_type`] already names. A quantization target without one asks
+/// to quantize into the source's own float type, which no scheme permits, and is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SchemeShape {
+#[non_exhaustive]
+pub enum QuantizationScheme {
+    /// One scale and zero point for the whole tensor, carried in the descriptor itself
+    /// (`quantization/per-tensor-affine.md`).
     PerTensorAffine {
+        /// Whether the zero point is fixed at zero. This scheme has no `SYMMETRIC` flag —
+        /// its zero point is a field rather than an array — so a symmetric per-tensor
+        /// tensor is simply one whose zero point is `0`.
         symmetric: bool,
     },
+    /// One scale and zero point per index along `axis`
+    /// (`quantization/per-channel-affine.md`).
     PerChannelAffine {
+        /// The quantized axis, which must be below the tensor's rank.
         axis: u32,
+        /// Whether the scheme's `SYMMETRIC` flag is set, in which case it carries no
+        /// zero-point array at all.
         symmetric: bool,
     },
+    /// One scale and zero point per block of `block_size` along `axis`, at every outer
+    /// position (`quantization/per-block-affine.md`).
     PerBlockAffine {
+        /// The quantized axis.
         axis: u32,
+        /// Elements per block: a power of two, at least 2, and at most the axis's extent.
         block_size: u32,
+        /// Whether the scheme's `SYMMETRIC` flag is set.
         symmetric: bool,
+        /// How a scale is stored: `float16`, `bfloat16` or `float32`. This is the one
+        /// scheme whose scale type is not locked to `float32`.
         scale_type: ElementType,
     },
+    /// The format's fixed 16-level grid, scaled by each block's absolute maximum
+    /// (`quantization/nf4.md`).
     Nf4 {
+        /// The quantized axis.
         axis: u32,
+        /// Elements per block: a power of two, at least 8.
         block_size: u32,
     },
+    /// OCP microscaling: one `float8_e8m0` shared exponent per block
+    /// (`quantization/mxfp.md`).
     Mxfp {
+        /// The quantized axis, whose extent must be a positive multiple of `block_size` —
+        /// this scheme permits no partial trailing block.
         axis: u32,
+        /// Elements per block: a power of two in `[16, 2048]`.
         block_size: u32,
     },
 }
 
-impl SchemeShape {
+impl QuantizationScheme {
     /// The quantized axis, or `None` for the one scheme that has none.
     const fn axis(self) -> Option<u32> {
         match self {
-            SchemeShape::PerTensorAffine { .. } => None,
-            SchemeShape::PerChannelAffine { axis, .. }
-            | SchemeShape::PerBlockAffine { axis, .. }
-            | SchemeShape::Nf4 { axis, .. }
-            | SchemeShape::Mxfp { axis, .. } => Some(axis),
+            QuantizationScheme::PerTensorAffine { .. } => None,
+            QuantizationScheme::PerChannelAffine { axis, .. }
+            | QuantizationScheme::PerBlockAffine { axis, .. }
+            | QuantizationScheme::Nf4 { axis, .. }
+            | QuantizationScheme::Mxfp { axis, .. } => Some(axis),
         }
     }
 
     /// How this scheme groups elements onto slots.
     const fn grouping(self) -> Option<Grouping> {
         match self {
-            SchemeShape::PerTensorAffine { .. } => None,
-            SchemeShape::PerChannelAffine { .. } => Some(Grouping::Channel),
-            SchemeShape::PerBlockAffine { block_size, .. }
-            | SchemeShape::Nf4 { block_size, .. }
-            | SchemeShape::Mxfp { block_size, .. } => Some(Grouping::Blocks(block_size as u64)),
+            QuantizationScheme::PerTensorAffine { .. } => None,
+            QuantizationScheme::PerChannelAffine { .. } => Some(Grouping::Channel),
+            QuantizationScheme::PerBlockAffine { block_size, .. }
+            | QuantizationScheme::Nf4 { block_size, .. }
+            | QuantizationScheme::Mxfp { block_size, .. } => {
+                Some(Grouping::Blocks(block_size as u64))
+            }
         }
     }
 
@@ -440,23 +526,23 @@ impl SchemeShape {
     /// all, so the question is only the affine schemes' `SYMMETRIC` flag.
     const fn has_zero_point_array(self) -> bool {
         match self {
-            SchemeShape::PerChannelAffine { symmetric, .. }
-            | SchemeShape::PerBlockAffine { symmetric, .. } => !symmetric,
+            QuantizationScheme::PerChannelAffine { symmetric, .. }
+            | QuantizationScheme::PerBlockAffine { symmetric, .. } => !symmetric,
             // Per-tensor's zero point is a descriptor field, not an array.
-            SchemeShape::PerTensorAffine { .. }
-            | SchemeShape::Nf4 { .. }
-            | SchemeShape::Mxfp { .. } => false,
+            QuantizationScheme::PerTensorAffine { .. }
+            | QuantizationScheme::Nf4 { .. }
+            | QuantizationScheme::Mxfp { .. } => false,
         }
     }
 
     /// Whether this scheme's zero point is fixed at zero.
     const fn symmetric(self) -> bool {
         match self {
-            SchemeShape::PerTensorAffine { symmetric }
-            | SchemeShape::PerChannelAffine { symmetric, .. }
-            | SchemeShape::PerBlockAffine { symmetric, .. } => symmetric,
+            QuantizationScheme::PerTensorAffine { symmetric }
+            | QuantizationScheme::PerChannelAffine { symmetric, .. }
+            | QuantizationScheme::PerBlockAffine { symmetric, .. } => symmetric,
             // Neither has a zero point to place (`nf4.md`, `mxfp.md`).
-            SchemeShape::Nf4 { .. } | SchemeShape::Mxfp { .. } => true,
+            QuantizationScheme::Nf4 { .. } | QuantizationScheme::Mxfp { .. } => true,
         }
     }
 
@@ -465,14 +551,14 @@ impl SchemeShape {
         Ok(match self {
             // Both lock `scale_type_tag` to `float32` in this version of the
             // specification (`per-tensor-affine.md`, `per-channel-affine.md`, [OQ-3]).
-            SchemeShape::PerTensorAffine { .. }
-            | SchemeShape::PerChannelAffine { .. }
+            QuantizationScheme::PerTensorAffine { .. }
+            | QuantizationScheme::PerChannelAffine { .. }
             // NF4's scale is the block's absolute maximum, a `float32` (`nf4.md`).
-            | SchemeShape::Nf4 { .. } => ScaleForm::Float(FloatRepr::F32),
-            SchemeShape::PerBlockAffine { scale_type, .. } => {
+            | QuantizationScheme::Nf4 { .. } => ScaleForm::Float(FloatRepr::F32),
+            QuantizationScheme::PerBlockAffine { scale_type, .. } => {
                 ScaleForm::Float(scale_repr(scale_type)?)
             }
-            SchemeShape::Mxfp { .. } => ScaleForm::SharedExponent,
+            QuantizationScheme::Mxfp { .. } => ScaleForm::SharedExponent,
         })
     }
 }
@@ -508,7 +594,7 @@ impl Encoding {
         from: ElementType,
         storage: ElementType,
         shape: &Shape,
-        scheme: SchemeShape,
+        scheme: QuantizationScheme,
         src_width: ElementWidth,
         dst_width: ElementWidth,
     ) -> Result<Self> {
@@ -606,17 +692,44 @@ impl Encoding {
     /// This encoding with its parameters, which is the only form that can run.
     pub(crate) fn with(&self, values: Values) -> Quant {
         Quant {
-            src: self.src,
-            src_repr: self.src_repr,
-            kind: self.kind,
+            encoding: self.clone(),
             values,
-            dst: self.dst,
         }
     }
 
-    /// How the source element is read, so a survey can probe it.
-    pub(crate) fn src_storage(&self) -> Storage {
-        self.src
+    /// This encoding's parameters before its survey has run. See
+    /// [`Values::Uncalibrated`].
+    pub(crate) fn uncalibrated(&self) -> Values {
+        Values::Uncalibrated {
+            indexed: self.slots.is_some(),
+        }
+    }
+
+    /// Whether this scheme's parameters live in the descriptor rather than in a buffer,
+    /// which is what makes a derived plan's output descriptor undetermined until its
+    /// survey has run.
+    ///
+    /// True for per-tensor affine alone: its scale and zero point are fields of the
+    /// scheme descriptor (`per-tensor-affine.md § Binary Encoding`), so a derivation
+    /// changes the descriptor itself and not only a buffer's contents.
+    pub(crate) fn descriptor_carries_parameters(&self) -> bool {
+        self.slots.is_none()
+    }
+
+    /// The slot count as a `usize`, or a refusal where this host cannot hold an array
+    /// that long — a count comes from the shape, so a conforming descriptor can declare
+    /// more slots than a `Vec` can index.
+    pub(crate) fn slot_entries(&self) -> Result<usize> {
+        match &self.slots {
+            Some(slots) => slots.entries("a quantization scheme's parameter count"),
+            None => Ok(1),
+        }
+    }
+
+    /// The value the source element at `at` denotes.
+    #[inline]
+    pub(crate) fn read_value(&self, data: &[u8], at: usize) -> f64 {
+        self.src_repr.decode(self.src.read(data, at, 0))
     }
 
     /// What a survey must establish before any scheme may quantize: that the data holds
@@ -676,7 +789,7 @@ impl Encoding {
     }
 }
 
-impl SchemeShape {
+impl QuantizationScheme {
     /// This scheme as the descriptor a quantized tensor carries, built through
     /// `hurray-core` so that every validity rule is enforced in one place.
     ///
@@ -691,7 +804,7 @@ impl SchemeShape {
     ) -> Result<QuantizationDescriptor> {
         let (scale, zero_point) = tensor_pair;
         Ok(match self {
-            SchemeShape::PerTensorAffine { symmetric } => {
+            QuantizationScheme::PerTensorAffine { symmetric } => {
                 // The flag is expressed in the value for this scheme alone: per-tensor
                 // affine has no `SYMMETRIC` bit, its zero point being a field rather than
                 // an array, so a symmetric per-tensor tensor is one whose zero point is 0
@@ -699,14 +812,14 @@ impl SchemeShape {
                 let zero_point = if symmetric { 0 } else { zero_point };
                 QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(scale, zero_point)?)
             }
-            SchemeShape::PerChannelAffine { axis, symmetric } => {
+            QuantizationScheme::PerChannelAffine { axis, symmetric } => {
                 QuantizationDescriptor::PerChannelAffine(if symmetric {
                     PerChannelAffine::new_symmetric(axis, scale_buffer)?
                 } else {
                     PerChannelAffine::new_asymmetric(axis, scale_buffer, zero_point_buffer)?
                 })
             }
-            SchemeShape::PerBlockAffine {
+            QuantizationScheme::PerBlockAffine {
                 axis,
                 block_size,
                 symmetric,
@@ -722,10 +835,10 @@ impl SchemeShape {
                     scale_type,
                 )?
             }),
-            SchemeShape::Nf4 { axis, block_size } => {
+            QuantizationScheme::Nf4 { axis, block_size } => {
                 QuantizationDescriptor::Nf4(Nf4::new(axis, block_size, scale_buffer)?)
             }
-            SchemeShape::Mxfp { axis, block_size } => {
+            QuantizationScheme::Mxfp { axis, block_size } => {
                 QuantizationDescriptor::Mxfp(Mxfp::new(axis, block_size, scale_buffer)?)
             }
         })
@@ -837,12 +950,12 @@ impl Parameters {
 /// would (ADR-044 § 7). An untouched slot keeps the identity below, which is what a
 /// tensor with an empty axis presents at every slot.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Range {
+pub(crate) struct ValueRange {
     min: f64,
     max: f64,
 }
 
-impl Range {
+impl ValueRange {
     /// The identity: a slot no element fell in.
     pub(crate) const EMPTY: Self = Self {
         min: f64::INFINITY,
@@ -905,7 +1018,7 @@ impl Encoding {
     ///
     /// [`Error::QuantizationRangeUnrepresentable`] where a symmetric scheme over unsigned
     /// storage meets a negative value, which no scale can place inside the storage range.
-    pub(crate) fn derive(&self, ranges: &[Range]) -> Result<Values> {
+    pub(crate) fn derive(&self, ranges: &[ValueRange]) -> Result<Values> {
         let symmetric = self.scheme.symmetric();
         match (&self.slots, self.kind) {
             (None, Kind::Affine(repr)) => {
@@ -954,7 +1067,7 @@ impl Encoding {
                     zero_point: self.scheme.has_zero_point_array().then_some(zero_points),
                 })
             }
-            // A per-tensor scheme is affine by definition — `SchemeShape::PerTensorAffine`
+            // A per-tensor scheme is affine by definition — `QuantizationScheme::PerTensorAffine`
             // is the only arm without an axis — so this pair cannot occur. Answered rather
             // than asserted, with the identity, which quantizes nothing.
             (None, _) => Ok(Values::Tensor {
@@ -972,7 +1085,7 @@ impl Encoding {
 /// ulp until neither endpoint leaves the storage range. ADR-044 § 9 asks for exactly this,
 /// because the interaction of two roundings with a clamp is where a hand-waved invariant
 /// about real numbers fails.
-fn derive_affine(range: Range, repr: IntRepr, symmetric: bool) -> Result<(f32, i32)> {
+fn derive_affine(range: ValueRange, repr: IntRepr, symmetric: bool) -> Result<(f32, i32)> {
     let (mut scale, mut zero_point) = if symmetric {
         (symmetric_scale(range, repr)?, 0)
     } else {
@@ -1004,7 +1117,7 @@ const WIDENING_LIMIT: u32 = 4;
 /// Stated per endpoint rather than from an absolute maximum, because the storage range
 /// need not be symmetric: `int8` reaches `-128` but only `+127`, and `uint8` reaches no
 /// negative value at all — which is the one case no scale can fix.
-fn symmetric_scale(range: Range, repr: IntRepr) -> Result<f32> {
+fn symmetric_scale(range: ValueRange, repr: IntRepr) -> Result<f32> {
     let mut exact = 0.0f64;
     if range.max > 0.0 {
         exact = exact.max(range.max / repr.max() as f64);
@@ -1040,7 +1153,7 @@ fn symmetric_scale(range: Range, repr: IntRepr) -> Result<f32> {
 /// `2^31 - 1`. A scale chosen from the width alone then needs a zero point the descriptor
 /// cannot hold, and clamping it to one it can is how a range comes to be placed off its
 /// own endpoint.
-fn asymmetric_candidate(range: Range, repr: IntRepr) -> (f32, i32) {
+fn asymmetric_candidate(range: ValueRange, repr: IntRepr) -> (f32, i32) {
     let scale = if range.is_empty() {
         SUBSTITUTE_SCALE
     } else {
@@ -1075,7 +1188,7 @@ fn zero_point_ceiling(repr: IntRepr) -> i128 {
 /// [`endpoints_fit`] to check instead of two. Deriving it from `lo / s` as a real number
 /// instead costs a second rounding that the per-element arithmetic then does differently,
 /// which is how an `int32` range came to be placed hundreds of quanta off its own endpoint.
-fn place_zero_point(range: Range, scale: f32, repr: IntRepr) -> i32 {
+fn place_zero_point(range: ValueRange, scale: f32, repr: IntRepr) -> i32 {
     let lo = if range.is_empty() {
         0.0
     } else {
@@ -1096,7 +1209,7 @@ fn place_zero_point(range: Range, scale: f32, repr: IntRepr) -> i32 {
 
 /// Whether both ends of the observed range quantize inside the storage range, in the
 /// arithmetic the run will use.
-fn endpoints_fit(range: Range, scale: f32, zero_point: i32, repr: IntRepr) -> bool {
+fn endpoints_fit(range: ValueRange, scale: f32, zero_point: i32, repr: IntRepr) -> bool {
     if range.is_empty() {
         return true;
     }
@@ -1113,7 +1226,7 @@ fn endpoints_fit(range: Range, scale: f32, zero_point: i32, repr: IntRepr) -> bo
 /// block's largest magnitude in the storage type's top binade. `0x00` and `0xFF` are
 /// reserved patterns `mxfp.md` forbids in a scale buffer, so the byte is clamped inside
 /// them.
-fn derive_shared_exponent(range: Range, quantum: Quantum) -> u8 {
+fn derive_shared_exponent(range: ValueRange, quantum: Quantum) -> u8 {
     let absmax = range.absmax();
     // An all-zero block: `2^0` is a scale, and every value in the block encodes as zero
     // under it. A reserved pattern is what a derivation from `log2(0)` would otherwise
@@ -1197,8 +1310,8 @@ mod tests {
         }
     }
 
-    fn range(min: f64, max: f64) -> Range {
-        let mut r = Range::EMPTY;
+    fn range(min: f64, max: f64) -> ValueRange {
+        let mut r = ValueRange::EMPTY;
         r.update(min);
         r.update(max);
         r
@@ -1206,7 +1319,7 @@ mod tests {
 
     /// The ranges worth deriving against: either side of zero, straddling it barely, at
     /// both ends of `float32`'s exponent span, and on a rounding boundary.
-    fn interesting_ranges() -> Vec<Range> {
+    fn interesting_ranges() -> Vec<ValueRange> {
         let mut ranges = vec![
             range(-1.0, 1.0),
             range(-6.0, 2.0),
@@ -1221,7 +1334,7 @@ mod tests {
             range(-0.0, 0.0),
             range(7.0, 7.0),
             range(-7.5, -7.5),
-            Range::EMPTY,
+            ValueRange::EMPTY,
         ];
         // A spread of pseudo-random asymmetric ranges, deterministic so a failure repeats.
         let mut state = 0x2545_F491_4F6C_DD1Du64;
