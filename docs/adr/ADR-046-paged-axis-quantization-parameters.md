@@ -216,9 +216,12 @@ follow, and all three must be stated because each is a way to get the byte size 
   The ADR-007 empty-axis shortcut in `per-block-affine.md` and `nf4.md` is about the
   *substituted* extent, `pool_extent`.
 
-An empty **pool** (`num_pages = 0`) does give `N = 0`, and `quantization.md` § Buffer
-Table Placement Rules rule 3's `N = 0` branch governs it: `byte_size` MUST be `0`,
-pointers MAY be null. One derived refusal comes with it — MXFP requires the quantized
+An empty **pool** (`num_pages = 0`) does give `N = 0`, and so does a zero-sized
+`num_heads` or `head_dim`, `N` being a product. Whenever `N` is `0` the parameter entry's
+`byte_size` MUST be `0` and its pointer MAY be null — attributed per scheme, since
+`quantization.md` § Buffer Table Placement Rules rule 3 is scoped to a scheme referencing
+both a scale and an explicit zero-point array and is not a universal authority: a symmetric
+affine scheme, NF4 and MXFP are sized by their own § Referenced Buffer(s). One derived refusal comes with it — MXFP requires the quantized
 extent to be a *positive* multiple of `block_size`, so an MXFP-quantized descriptor over
 an empty pool MUST be rejected. That is allowed to stand rather than waived: every other
 scheme remains available for an empty pool, and a layout-specific waiver of a scheme's

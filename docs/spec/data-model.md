@@ -454,22 +454,23 @@ only row-major (`0x01`) is permitted for scalars.
 A tensor is **empty** if `element_count = 0`. This occurs when at least one
 dimension has size `0`. An empty tensor is valid.
 
-An empty tensor's data buffer has size `0` bytes, unless the layout states a
-physical storage extent of its own, in which case that extent governs and MUST
-be satisfied exactly. Only a layout-stated extent displaces the zero-byte rule:
-this paragraph permits no unused storage that a layout does not itself require.
-Every dense, strided, sparse and space-filling-curve layout in this
-specification stores exactly the elements its tensor holds, so for all of them
-an empty tensor's data buffer size is `0`.
+An empty tensor's data buffer has size `0` bytes, unless the layout explicitly
+defines a physical storage extent that remains applicable to a logically empty
+tensor, in which case that extent governs and MUST be satisfied exactly. Only
+such an extent displaces the zero-byte rule: this paragraph permits no unused
+storage that a layout does not itself require.
 
-> **Note (non-normative):** `layouts/block-paged.md` is the one layout that
-> differs. Its `page_pool` holds `num_pages` whole pages whether or not any
-> sequence is in flight, so a logically empty batch with a positive `num_pages`
-> has a non-empty `page_pool` and non-empty quantization-parameter buffers — see
-> `layouts/block-paged.md` § Storage Invariants and § Paged-Axis Quantization
-> Parameters rule 7. Logical emptiness and physical storage emptiness are
-> separate properties there; `element_count = 0` remains the definition of an
-> empty tensor.
+> **Note (non-normative):** `layouts/block-paged.md` is the case this
+> specification defines. Its `page_pool` extent is a function of `num_pages`,
+> `page_size` and the non-paged dimensions rather than of `shape[0]`, so it
+> remains applicable when the batch holds no sequences — see
+> `layouts/block-paged.md` § Storage Invariants. Logical emptiness and physical
+> storage emptiness are separate properties there; `element_count = 0` remains
+> the definition of an empty tensor. Which of that layout's quantities are
+> positive follows from their own formulas and not from logical emptiness: both
+> the stored slot count and the quantization-parameter count are products that
+> include the non-paged dimensions, so a zero-sized one empties them however
+> many pages the pool holds.
 
 An empty tensor MUST still carry a complete, valid descriptor with a correct
 element type, layout tag, buffer table, and any applicable quantization
