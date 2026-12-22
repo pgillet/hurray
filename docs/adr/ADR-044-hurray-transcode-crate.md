@@ -1040,6 +1040,60 @@ because a round-trip test cannot find it — two symmetric errors cancel.
   containing a NaN or an infinity**, exactly as it refuses a cast to `float4_e2m1`, rather
   than letting a clamp invent a finite value for it. The first pass had this rule for
   sub-byte float targets only, which was the same gap in a narrower place.
+> **Amendment (2026-12-22, #335).** The bullet above is the only part of the quantize
+> direction the specification reaches. Implementing it found that
+> `element-types.md § Conversion Arithmetic` routes "quantize … every scheme in
+> `quantization.md`" to "those sections' formulas", and that **no scheme section has a
+> forward formula at all** — all five state a § Dequantization Formula and nothing in the
+> other direction. § Rounding reaches the division by a scale and § Non-Finite Values
+> reaches the refusal; everything between them is unstated.
+>
+> That gap is filed as [#335](https://github.com/pgillet/hurray/issues/335) and is pinned
+> here meanwhile, because `CLAUDE.md`'s no-flag rule means this crate must give exactly one
+> answer. There is a real asymmetry to record first: the format defines the **decode**
+> direction, so any encoder emitting a conforming descriptor is conforming and two
+> implementations may legitimately choose different scales. But given the *same* parameters
+> they should produce the same quanta, and these four rules are what make that so:
+>
+> | Scheme | Quantum stored for a value `x` |
+> |---|---|
+> | per-tensor / per-channel / per-block affine | `clamp(rne(x / s) + z, q_min, q_max)` |
+> | NF4 | the code whose grid entry is nearest `x / s`, ties to the **even code** |
+> | MXFP | `x / 2^(e - 127)`, encoded in the storage type, an overflow saturating to its largest finite magnitude |
+>
+> - **The zero point is added after the rounding.** `z` is an exact integer, and folding it
+>   into the quotient would round the sum rather than the division § Rounding names. The two
+>   differ at a tie.
+> - **The division is `float32`, a wider source narrowed to it first.** A quantized tensor's
+>   logical value *is* a `float32` — that is what every dequantization formula produces — so
+>   a `float64` source reaches its quanta through `float32` whatever this crate does, and
+>   rounding once at the end would make the two directions disagree about the value they
+>   denote. It is the mirror of the "widens, never recomputes" rule below.
+> - **NF4's tie goes to the even code**, which is the same rule IEEE 754 applies to a stored
+>   significand, applied to the stored code. "The nearer, and the lower on a tie" is *not*
+>   it: code 1 is the lower of the pair (1, 2) and the odd one.
+> - **An MXFP overflow saturates rather than becoming an infinity.** § Overflow's infinity
+>   arm is about a float *target*; the target here is a quantized tensor whose logical value
+>   is finite, so an infinity in its storage would denote a value the scheme cannot mean.
+>   Unreachable with a derived exponent; reachable with a supplied one, and counted as
+>   saturation by § 9.
+>
+> Two further rules of § 9's derivation turned out to be load-bearing, and both were found
+> by the property test that asserts a derived scale cannot clip rather than by reading:
+>
+> - **The zero point is placed from the *quantized* low endpoint**, `z = q_min - rne(lo / s)`,
+>   not from `lo / s` as a real number. The second costs a rounding the per-element
+>   arithmetic then does differently, and for `int32` storage — whose quanta a `float32`
+>   quotient resolves only to steps of 256 — that placed the range hundreds of quanta off
+>   its own endpoint. Deriving it from the quantized endpoint makes the low end exact by
+>   construction and leaves one endpoint for the widening loop instead of two.
+> - **An asymmetric scale has two lower bounds, not one.** Besides the range's width fitting
+>   the storage range's quanta, the zero point placing it must be *storable*: `zero_point` is
+>   an `int32` field whatever the storage type's width, so `uint32` storage reaches quantum
+>   `2^32 - 1` and carries a zero point no higher than `2^31 - 1`. A scale chosen from the
+>   width alone then needs a zero point the descriptor cannot hold, and clamping it to one it
+>   can is how a conforming range comes to be placed off its own endpoint.
+
 - **Dequantization reproduces the spec's arithmetic exactly, not something better.** The
   subtraction is exact, the difference is converted to `float32`, the multiply is `float32`,
   and a `float64` target widens that `float32` result rather than recomputing the multiply in
