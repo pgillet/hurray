@@ -881,6 +881,10 @@ impl Encoding {
             src: self.src_repr,
             nan: true,
             infinity: true,
+            // The narrowing ADR-044 § 15 prescribes is part of this scheme's arithmetic, so
+            // a value that does not survive it is one this conversion cannot encode — the
+            // same refusal as a NaN, for the same reason.
+            carrier: true,
         }
     }
 
@@ -1304,7 +1308,10 @@ impl Encoding {
     /// # Errors
     ///
     /// [`Error::QuantizationRangeUnrepresentable`] where a symmetric scheme over unsigned
-    /// storage meets a negative value, which no scale can place inside the storage range.
+    /// storage meets a negative value, which no **positive** scale can place inside the
+    /// storage range — and this crate derives positive scales, which is a policy rather than
+    /// a limit of the format. [`Error::QuantizationScaleUnrepresentable`] where no scale the
+    /// scheme can store satisfies the no-clipping contract for a slot's range.
     pub(crate) fn derive(&self, ranges: &[ValueRange]) -> Result<Values> {
         let symmetric = self.scheme.symmetric();
         // The format the scale will be **stored** in, which is the format the derivation
@@ -1346,9 +1353,9 @@ impl Encoding {
                                     .map_err(|e| at_slot(e, slot))?
                             });
                         }
-                        Kind::Mxfp(quantum) => {
-                            exponents.push(derive_shared_exponent(range, quantum))
-                        }
+                        Kind::Mxfp(quantum) => exponents.push(
+                            derive_shared_exponent(range, quantum).map_err(|e| at_slot(e, slot))?,
+                        ),
                     }
                 }
                 let scale = match (kind, scale_form) {
@@ -1458,9 +1465,15 @@ const WIDENING_LIMIT: u32 = 4;
 /// The scale a symmetric scheme needs: the one that places both endpoints inside the
 /// storage range with the zero point fixed at zero.
 ///
-/// Stated per endpoint rather than from an absolute maximum, because the storage range
-/// need not be symmetric: `int8` reaches `-128` but only `+127`, and `uint8` reaches no
-/// negative value at all — which is the one case no scale can fix.
+/// Stated per endpoint rather than from an absolute maximum, because the storage range need
+/// not be symmetric: `int8` reaches `-128` but only `+127`, and `uint8` reaches no negative
+/// quantum at all — which, with a **positive** scale, is the one case no scale can fix.
+///
+/// "Positive" is load-bearing and is this crate's policy, not the format's rule: `scale`
+/// need only be finite and non-zero, so a negative one is conforming and would encode a
+/// wholly non-positive range here. It would not encode a range spanning both signs — one
+/// fixed zero point and unsigned quanta reach only one side of zero — so the refusal below
+/// is right for the mixed-sign case either way, and conservative for the non-positive one.
 fn symmetric_scale(range: ValueRange, repr: IntRepr, scale_repr: FloatRepr) -> Result<f32> {
     let mut exact = 0.0f64;
     if range.max > 0.0 {
@@ -1564,7 +1577,17 @@ fn endpoints_fit(range: ValueRange, scale: f32, zero_point: i32, repr: IntRepr) 
     [range.min, range.max].into_iter().all(|endpoint| {
         let quantum = round_to_integer(endpoint as f32 / scale);
         let placed = quantum.saturating_add(i128::from(zero_point));
-        repr.min() <= placed && placed <= repr.max()
+        if placed < repr.min() || placed > repr.max() {
+            return false;
+        }
+        // And the value it denotes must be finite. `quantization.md`'s dequantization
+        // multiply is `float32` and may overflow, which the format permits — but a *derived*
+        // plan turning a finite source into an infinite logical value is this crate
+        // promising a fidelity it does not deliver, so the widening loop treats it as a
+        // candidate that does not fit (finding Q336-07). A supplied scale may still do it:
+        // that is the caller's parameters denoting what they denote.
+        let reconstructed = (placed - i128::from(zero_point)) as f32 * scale;
+        reconstructed.is_finite()
     })
 }
 
@@ -1574,13 +1597,13 @@ fn endpoints_fit(range: ValueRange, scale: f32, zero_point: i32, repr: IntRepr) 
 /// block's largest magnitude in the storage type's top binade. `0x00` and `0xFF` are
 /// reserved patterns `mxfp.md` forbids in a scale buffer, so the byte is clamped inside
 /// them.
-fn derive_shared_exponent(range: ValueRange, quantum: Quantum) -> u8 {
+fn derive_shared_exponent(range: ValueRange, quantum: Quantum) -> Result<u8> {
     let absmax = range.absmax();
     // An all-zero block: `2^0` is a scale, and every value in the block encodes as zero
     // under it. A reserved pattern is what a derivation from `log2(0)` would otherwise
     // produce.
     if absmax == 0.0 {
-        return MXFP_UNIT_EXPONENT;
+        return Ok(MXFP_UNIT_EXPONENT);
     }
     let exponent = floor_log2(absmax) - quantum_emax(quantum);
     let byte = (exponent + MXFP_UNIT_EXPONENT as i32).clamp(1, 254) as u8;
@@ -1588,8 +1611,7 @@ fn derive_shared_exponent(range: ValueRange, quantum: Quantum) -> u8 {
     // `float32` and the encoding rounds, so the endpoint can leave the storage range by a
     // rounding that the exponent arithmetic knows nothing about. A *larger* exponent is a
     // larger scale, hence a smaller quotient.
-    let mut byte = byte;
-    for _ in 0..WIDENING_LIMIT {
+    for byte in (byte..=254).take(WIDENING_LIMIT as usize) {
         let scale = hurray_core::Mxfp::scale_value(byte);
         let scaled = (absmax as f32) / scale;
         // Asked of the *encoder*, not of the result: a format with no infinity clamps a
@@ -1601,12 +1623,17 @@ fn derive_shared_exponent(range: ValueRange, quantum: Quantum) -> u8 {
                 Quantum::Int(repr) => round_to_integer(scaled) <= repr.max(),
                 Quantum::Float(repr) => !repr.encode_checked(f64::from(scaled)).1,
             };
-        if fits || byte >= 254 {
-            break;
+        if fits {
+            return Ok(byte);
         }
-        byte += 1;
     }
-    byte
+    // The same rule the affine widening loop follows, and it was missing here: a bounded
+    // search that returns its last candidate is not a tripwire. Returning an exponent whose
+    // invariant failed published a *derived* plan that saturated every element of its block
+    // while § 9 promises a derived plan cannot clip at all (finding Q336-07).
+    Err(Error::QuantizationScaleUnrepresentable {
+        exact: f64::from(absmax as f32),
+    })
 }
 
 /// The `float8_e8m0` byte denoting `2^0`, which is the scale an all-zero block carries.
@@ -1800,8 +1827,8 @@ mod tests {
         }
     }
 
-    /// A symmetric scheme over unsigned storage has no encoding for a negative value, and
-    /// says so rather than clamping it to zero.
+    /// A symmetric scheme over unsigned storage has no encoding for a negative value under
+    /// this crate's positive-scale derivation, and says so rather than clamping it to zero.
     #[test]
     fn a_symmetric_unsigned_scheme_refuses_a_negative_value() {
         let repr = int_repr(ElementType::Uint8);
@@ -1844,7 +1871,12 @@ mod tests {
         ];
         for quantum in quanta {
             for range in interesting_ranges() {
-                let byte = derive_shared_exponent(range, quantum);
+                let Ok(byte) = derive_shared_exponent(range, quantum) else {
+                    // A range this storage type cannot hold at any permitted exponent is a
+                    // refusal, and the carrier gate refuses the inputs that reach it — so
+                    // there is nothing to assert about the exponent it did not produce.
+                    continue;
+                };
                 assert!(
                     byte != 0x00 && byte != 0xFF,
                     "a reserved float8_e8m0 pattern"
@@ -1864,12 +1896,12 @@ mod tests {
                 // being clipped (finding Q336-05).
                 match quantum {
                     Quantum::Int(repr) => assert!(
-                        round_to_integer(scaled) <= repr.max() || byte == 254,
+                        round_to_integer(scaled) <= repr.max(),
                         "{quantum:?} {range:?} scaled {scaled} past {}",
                         repr.max()
                     ),
                     Quantum::Float(repr) => assert!(
-                        !repr.encode_checked(f64::from(scaled)).1 || byte == 254,
+                        !repr.encode_checked(f64::from(scaled)).1,
                         "{quantum:?} {range:?} scaled {scaled} overflowed its storage"
                     ),
                 }

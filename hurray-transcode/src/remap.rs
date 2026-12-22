@@ -1569,6 +1569,10 @@ impl Remap {
                         value,
                         index: idx.clone(),
                     },
+                    Refused::BeyondCarrier(value) => Error::QuantizationValueBeyondCarrier {
+                        value,
+                        index: idx.clone(),
+                    },
                     Refused::Nan | Refused::Infinite => Error::NonFiniteNotRepresentable {
                         found: if refused == Refused::Nan {
                             "a NaN"

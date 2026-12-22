@@ -1155,6 +1155,53 @@ because a round-trip test cannot find it — two symmetric errors cancel.
 > a negative-only range has no encoding under that policy. The format's capability and the
 > crate's policy are different statements, and only the second was ever load-bearing.
 
+> **Amendment (2026-12-22, round 2 of the same review).** Eight of the ten findings above
+> were resolved by that commit; two were not, and the round found two more. The one blocking
+> defect had a cause worth naming, because it is the *same shape* as the invariant three
+> paragraphs up:
+>
+> **A survey must establish its facts about the values the arithmetic will use, not the
+> values the buffer holds.** The non-finite gate decoded the source's own element type, so a
+> `float64` value of `1e40` is finite where the gate reads it and an infinity where the
+> encoder divides by it — the narrowing this section prescribes happens *between* them. A
+> supplied-parameter plan then published a saturation where this section's own matrix row
+> says the value must be refused, and `Error::QuantizationValueBeyondCarrier` existed with no
+> code constructing it. **An error variant is not evidence that a check runs.** The gate now
+> carries a `carrier` flag and tests the narrowing by performing it — not by comparing against
+> `float32`'s largest finite value, since a `float64` just above that still rounds to a finite
+> `float32`.
+>
+> **And the bounded-search rule applies to every search, not the one that prompted it.** The
+> previous amendment said "the widening loop now refuses"; that was true of `derive_affine`
+> and false of `derive_shared_exponent`, which still returned its last candidate. A derived
+> MXFP plan therefore saturated all sixteen elements of its block while § 9 promises a derived
+> plan cannot clip at all. The MXFP derivation is now fallible. The lesson generalises past
+> this crate: **a correction stated as a rule has to be applied everywhere the rule reaches,
+> and the commit message claiming it is not the check.**
+>
+> Three smaller corrections:
+>
+> - **A derived plan must not denote an infinity either.** Quantizing `f32::MAX` into
+>   symmetric `int8` chose a scale for which the quantum `127` fits and `127 × scale`
+>   overflows to an infinity, with no saturation reported. `quantization.md` permits a
+>   dequantization multiply to overflow, so that is not an invalid descriptor — but a derived
+>   plan turning a finite source into an infinite logical value is this crate promising a
+>   fidelity it does not deliver. The endpoint check now requires the reconstruction to be
+>   finite, which makes such a range a refusal. A *supplied* scale may still reach an
+>   infinity: those are the caller's parameters denoting what they denote.
+> - **The broadcast refusal was too broad.** `affects_slot` answered `true` for the quantized
+>   axis unconditionally, where the question is whether *moving along* that axis changes the
+>   slot. A block scheme whose whole axis is one block has a constant `floor(i / block_size)`,
+>   so collapsing it crosses no parameter boundary and the conversion is admissible. The
+>   refusal now consults the slot count along the axis. The regression test that was supposed
+>   to establish the original defect used exactly such a single-block geometry, so it had been
+>   codifying the over-refusal rather than testing the corruption.
+> - **§ 9's symmetric-unsigned refusal needed one more distinction.** Saying the restriction is
+>   this crate's positive-scale policy was right; recommending a negative scale as the remedy
+>   was not. A negative scale encodes a wholly *non-positive* range, and nothing encodes a
+>   mixed-sign range with one fixed zero point and unsigned quanta. The diagnostic now says
+>   both.
+
 - **Dequantization reproduces the spec's arithmetic exactly, not something better.** The
   subtraction is exact, the difference is converted to `float32`, the multiply is `float32`,
   and a `float64` target widens that `float32` result rather than recomputing the multiply in

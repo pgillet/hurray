@@ -379,6 +379,9 @@ impl Dequant {
         let nan = nan && !self.dst_repr.has_nan;
         let infinity = infinity && !self.dst_repr.has_inf;
         (nan || infinity).then_some(Gate::NonFinite {
+            // A dequantization's result is already the `float32` its formula produces, so
+            // there is no narrowing for a value to be lost in.
+            carrier: false,
             src: FloatRepr::F32,
             nan,
             infinity,

@@ -287,15 +287,21 @@ What it refuses:
 - **A broadcast destination whose collapsed axis selects the scheme's parameters.** A
   collapse writes one storage element for several logical indices, and the survey that makes
   it sound establishes that their source *values* are equal — which for an indexed scheme is
-  not enough, since two equal values in different slots need different quanta. A per-channel
-  scheme collapsing some *other* axis keeps every shared index in one slot and converts.
+  not enough, since two equal values in different slots need different quanta. Two cases stay
+  admissible, because no slot varies in them: a per-channel scheme collapsing some *other*
+  axis, and a block scheme whose whole quantized axis is a single block.
 - **Supplied parameters the scheme forbids**, at plan time: a zero or non-finite affine
   scale, a negative NF4 magnitude, a zero point outside the storage type's range, a reserved
   `float8_e8m0` byte, and a non-zero zero point on a symmetric scheme, whose descriptor has
   no field to carry one.
 - **A range needing a scale the scheme cannot store**, which a `float16` or `bfloat16`
   per-block scale reaches long before `float32` does. Clamping it would be a scale that
-  clips, which is the one thing a derived parameter promises not to do.
+  clips, which is the one thing a derived parameter promises not to do. A range no scale can
+  *reconstruct* finitely is refused for the same reason — a derived plan does not turn a
+  finite source into an infinite logical value, though a supplied scale may.
+- **A value finite in the source's type and not in `float32`.** The division is `float32`, so
+  a `float64` source holding `1e40` has no quantum at all: the survey refuses it exactly as
+  it refuses a NaN.
 - **Requantization asked for as one conversion** — a quantized source with a quantization
   target. The loss would belong to the path rather than to either representation, and it
   compounds. The route is explicit: dequantize to a float type, then quantize that.
