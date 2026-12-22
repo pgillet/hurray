@@ -192,7 +192,10 @@ assert_eq!(
     [SurveyQuestion::NonFiniteValues { nan: true, infinity: true }]
 );
 // The output descriptor is already final: this is a question of admissibility, not size.
-assert_eq!(survey.outputs()[0].element_type, ElementType::Float4E2M1);
+// (`outputs` is an `Option` because one survey *produces* its output rather than
+// approving it — a quantization whose parameters this crate derives. A cast's is known.)
+let outputs = survey.outputs().expect("a question of admissibility");
+assert_eq!(outputs[0].element_type, ElementType::Float4E2M1);
 
 // Finite data: admissible. Five 4-bit elements occupy three bytes, and the unused
 // final nibble is cleared.

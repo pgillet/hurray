@@ -253,8 +253,7 @@ valid** there and encodes an all-zero block, while a negative one is not.
 |---|---|
 | a quantized source with no target element type | Moving a quantized tensor as it stands, and the exact scheme promotions, belong to the quantized-to-quantized pass. |
 | an integer, `bool` or complex target | A dequantization formula produces a real-valued float; the specification governs nothing else out of one. |
-| a per-block affine or NF4 source with a **partial trailing block** | `per-block-affine.md § Padding` puts a full block's storage at every outer position, and the layout descriptor — which addresses every element — carries no stride that reaches it. The two readings disagree about where the next outer position starts, so neither is assumed ([#318](https://github.com/pgillet/hurray/issues/318)). A quantized axis that divides into whole blocks is unambiguous and converts. |
-| quantizing a float tensor | Not implemented yet: the parameters have to be derived from the data, which is a survey and its own pass. |
+| an MXFP source whose axis is not a whole multiple of `block_size` | MXFP permits no partial trailing block (`mxfp.md § Validity Constraints`), so the descriptor itself is invalid. Per-block affine and NF4 both permit one and convert — see below. |
 | requantization — one scheme to another, rewriting the data buffer | Out of scope permanently. The loss would be a property of the path rather than of the target, and it compounds. Dequantize and quantize is the explicit composition, which this crate documents and does not wrap in one call. |
 
 ## Scope
@@ -263,14 +262,25 @@ This converts buffers you already hold. There is no file reader here and no cali
 the scale and zero point are whatever the descriptor and its buffers say, and this crate
 computes the formula over them exactly.
 
+A **partial trailing block** converts, for the two schemes that permit one.
+`per-block-affine.md § Partial Trailing Blocks` is what settles it: a block groups logical
+indices and "imposes no storage arrangement of its own", so every element's address comes
+from the layout exactly as for an unquantized tensor and the partial block needs no storage
+beyond its valid elements. The scale array holds one entry per block, the partial one
+included. This crate refused the case while that was an open question
+([#318](https://github.com/pgillet/hurray/issues/318), since closed).
+
 Two things a dequantization deliberately does not do. It does not *re-derive* parameters —
-a survey that computes a scale from data is the quantize direction. And it does not
+a survey that computes a scale from data is [the quantize
+direction](quantizing-tensors.md). And it does not
 validate the structural parts of a scheme at run time beyond what it reads: an axis, a
 block size and a buffer index are descriptor facts, refused at plan time, before a caller
 allocates anything.
 
 ## See also
 
+- [Quantizing a Tensor](quantizing-tensors.md) — the direction back, where the parameters
+  come from and what clipping means
 - [Authoring Quantized Tensors](authoring-quantized-tensors.md) — building the descriptor
   this page reads
 - [Converting an Externally Quantized Tensor](converting-external-quantized-tensors.md) —

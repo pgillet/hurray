@@ -252,6 +252,8 @@ assert t.statistics.value_mean is None
 
 ## See also
 
+- [Quantizing a Tensor](quantizing-tensors.md) — having the crate build the descriptor and
+  the parameters from a float tensor instead
 - [Dequantizing a Tensor](dequantizing-tensors.md) — reading a descriptor built here back
   as the float values it stands for
 - [Quantized Inference](quantized-inference.md) — choosing a scheme

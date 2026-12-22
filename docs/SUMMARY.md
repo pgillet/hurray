@@ -57,6 +57,7 @@
 - [Buffer Alignment and Placement](cookbook/buffer-placement.md)
 - [Casting a Tensor's Element Type](cookbook/casting-element-types.md)
 - [Dequantizing a Tensor](cookbook/dequantizing-tensors.md)
+- [Quantizing a Tensor](cookbook/quantizing-tensors.md)
 - [Private Extension Element Types](cookbook/extension-types.md)
 - [Layer 0: Element Types and Shape](cookbook/layer-0-element-types-and-shape.md)
 - [Layer 1: Buffer Protocol](cookbook/layer-1-buffer-protocol.md)

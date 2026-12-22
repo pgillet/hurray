@@ -24,11 +24,12 @@ tiled, Morton and Hilbert — for every element type, packed sub-byte types incl
 re-places a buffer at a different alignment or `byte_offset`; and it converts the
 **element type** within the floating-point family, `complex64` ↔ `complex128` included,
 within the integer family, and out of `bool` or an integer type into either, under the
-arithmetic `element-types.md § Conversion Arithmetic` pins. It **dequantizes** a tensor of
-any of the five schemes into a float type, which composes with all of the above in one
-pass. Four dense variants and one quantization-scheme shape are `deferred` on a
-specification question rather than on implementation work, each with its issue below.
-Every other implementable row reads `deferred`. The rows that read
+arithmetic `element-types.md § Conversion Arithmetic` pins. It converts **quantization** in both directions, for all
+five schemes — per-tensor, per-channel and per-block affine, NF4 and MXFP — dequantizing
+into a float type and quantizing a float tensor into one, with the parameters either derived
+from the data or supplied by the caller; both compose with everything above in one pass.
+Four dense variants are `deferred` on a specification question rather than on implementation
+work, each with its issue below. Every other implementable row reads `deferred`. The rows that read
 `refused` are decided and permanent, and the reason is recorded with each.
 
 Unlike [Implementation Status](implementation-status.md), this page is **hand-maintained**.
@@ -121,13 +122,17 @@ chunk's output offset is the exclusive prefix sum of the per-chunk counts (§ 6)
 
 | Conversion | Status | Since | Governed by |
 |---|---|---|---|
-| quantize: float → per-tensor / per-channel / per-block affine, NF4, MXFP | `deferred` | — | § 8, § 9, § 15 |
+| quantize: float → per-tensor / per-channel / per-block affine, NF4, MXFP, parameters **derived** | `survey-gated` | 0.3.0 | § 8, § 9, § 15. Always surveyed, and the survey *produces* the plan rather than approving one: the parameters are a function of the data, so a derived per-tensor affine target has no output descriptor to publish until it has run (that scheme's scale and zero point are descriptor fields). The survey refuses a NaN or an infinity, which no scheme's storage represents. Composes with a layout, a placement and a sub-byte destination in one pass. |
+| quantize with the parameters **supplied** by the caller | `survey-gated` | 0.3.0 | § 9 — the provenance decides what clipping means. Supplied parameters saturate a value outside the range they describe, and the run reports how many elements were clamped (`RunReport::saturated_elements`); a derived scale cannot clip at all. Still surveyed, for the non-finite question every scheme asks. Refused at plan time where the parameter form is not the scheme's or an array's length is not the slot count. |
+| quantize a `float64` source | `survey-gated` | 0.3.0 | § 15's amendment — the value is narrowed to `float32` and the division is `float32`, because a quantized tensor's logical value *is* a `float32`. Rounding once in `float64` would be more accurate and would make the two directions disagree about the value they denote. |
+| quantize into a storage type a scheme forbids, or without naming one | `refused` | — | Each scheme's § Valid Storage Types, enforced through `hurray-core`. The storage type is the output's `type_tag`, which `Target::element_type` names; a quantization target without one would ask for the source's own float type, which no scheme permits. |
 | dequantize: any scheme → `float32` or `float64` | `supported` | 0.3.0 | § 7, § 15, each scheme's § Dequantization Formula. Exact: `float32` is what every formula produces and `float64` widens that result rather than recomputing the multiplication — which would be more accurate and a different answer (§ 15). Asked for with a float `Target::element_type`, a quantized tensor's `type_tag` being its *storage* type; composes with a layout, a cast and a placement in one pass. MXFP is pinned to `float32` where `mxfp.md` permits "`float32` (or higher)" ([#276](https://github.com/pgillet/hurray/issues/276)), and an affine difference is computed exactly where the specified `int32` can overflow for `int32`/`uint32` storage ([#319](https://github.com/pgillet/hurray/issues/319)). |
 | dequantize → narrower float (`bfloat16`, `float16`, either `float8`, the sub-byte floats) | `supported` | 0.3.0 | § 7 (dequantize, then a narrowing cast — lossy by composition, so the statistics section is dropped). Survey-gated into a target lacking a value the scheme can produce: an affine multiply can overflow to an infinity and MXFP's storage can hold a NaN, while NF4's grid — bounded by `[-1, 1]` times a finite scale — produces neither, so NF4 reaches `float4_e2m1` with no survey at all. |
-| dequantize a per-block affine or NF4 tensor with a **partial trailing block** | `deferred` | — | `per-block-affine.md § Padding` places a full block's storage at every outer position, and the layout descriptor — which addresses every element — carries no stride that reaches it; `memory-layout.md § Buffer Size` leaves no room for one either. The two readings disagree about where the next outer position starts, and the crate picks neither ([#318](https://github.com/pgillet/hurray/issues/318)). A quantized axis that divides into whole blocks is unambiguous and is supported above. MXFP forbids partial blocks outright, so it is unaffected. |
+| a per-block affine or NF4 tensor with a **partial trailing block**, either direction | `supported` | 0.3.0 | `quantization.md § Partial Block Policy` permits one for both schemes, and `per-block-affine.md § Partial Trailing Blocks` settles what it costs — nothing: "a block is a group of logical indices. It imposes no storage arrangement of its own", so every element's address comes from the layout exactly as for an unquantized tensor, and the partial block needs no storage beyond its valid elements. The scale array holds one entry per block, the partial one included. This was `deferred` while that was an open question ([#318](https://github.com/pgillet/hurray/issues/318), closed by the rule above). MXFP permits no partial block and rejects the descriptor, which is its own § Validity Constraints rather than this crate's. |
 | dequantize with the scale and zero-point arrays in **one shared buffer entry** | `supported` | 0.3.0 | `quantization.md § Buffer Table Placement Rules` rule 3, read as the concatenation `[scales \| zero_points]` that same rule requires a reader to interpret — its "both arrays start at byte offset 0" is unsatisfiable as written ([#320](https://github.com/pgillet/hurray/issues/320)). A shared entry's size is checked as a lower bound, a separate one's exactly. |
 | per-block affine scale in `float16` or `bfloat16` | `supported` | 0.3.0 | `per-block-affine.md § Dequantization Formula` — widened losslessly to `float32` before the multiplication. The other affine schemes lock `scale_type_tag` to `float32` in this version. |
 | move a quantized tensor unchanged (a layout, alignment or `byte_offset` change with the scheme carried) | `deferred` | — | § 14c's companion half: the storage buffer is remapped and the metadata buffers are aliased, where a promotion rewrites the metadata and leaves the storage alone. Refused by name today — a quantized source with no target element type — so that it cannot be mistaken for a dequantization. |
+| requantization requested as one conversion (a quantized source with a quantization target) | `refused` | — | Refused by name at plan time, naming the two-step route: dequantize to a float type, then quantize that. The loss would be a property of the path rather than of either representation (§ 1), which is the same ground the row below stands on. |
 | per-tensor affine → per-channel affine (scale and zero point replicated) | `deferred` | — | § 14c |
 | per-channel affine → per-block affine (each channel's scale replicated over its blocks) | `deferred` | — | § 14c |
 | symmetric → asymmetric (all-zero zero-point buffer) | `deferred` | — | § 14c |
@@ -137,9 +142,20 @@ chunk's output offset is the exclusive prefix sum of the per-chunk counts (§ 6)
 | `scale_type_tag` conversion | `refused` | — | Per-tensor and per-channel affine lock `scale_type_tag` to `float32` in this version of the specification, so there is nothing to convert between; per-block affine permits `float16`, `bfloat16` and `float32`, and rewriting its scale array between them would change the parameters rather than the representation — a requantization by another name (§ 14c, `quantization.md`). Reading all three is supported above. |
 | quantization of an extension-typed tensor | `refused` | — | § 14g. |
 
-Quantization parameters are always derived from the data through a survey, never from the
-descriptor's advisory statistics (§ 8). A caller that supplies its own range gets saturation
-rather than an error, and the run reports how many elements saturated (§ 9).
+Quantization parameters this crate derives come from the data through a survey, never from
+the descriptor's advisory statistics (§ 8): `metadata.md` forbids a reader from relying on a
+statistic for correctness, and a scale derived from an understated `value_abs_max` clips — a
+loss the target does not declare, which is the one thing this crate exists not to do. A
+caller that supplies its own range gets saturation rather than an error, and the run reports
+how many elements saturated (§ 9).
+
+The **forward formulas are the crate's, not the format's**. `element-types.md § Conversion
+Arithmetic` routes quantization to "those sections' formulas" and no scheme section has one
+([#335](https://github.com/pgillet/hurray/issues/335)); ADR-044 § 15's amendment pins what
+this crate does until it has an answer to follow. The format defines the decode direction, so
+a writer that chooses different scales is still conforming — but given the same parameters,
+two conforming writers should produce the same quanta, and that is what the pinned rules make
+true.
 
 A dequantization reads its scheme's parameter buffers alongside the data, and whether those
 hold values the scheme permits is **survey-gated**: every scheme but per-tensor affine keeps

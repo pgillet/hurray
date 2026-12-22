@@ -138,11 +138,50 @@
 //!
 //! Moving a quantized tensor *as it stands*, and the exact scheme promotions a consumer
 //! that implements one scheme needs, are the quantized-to-quantized pass's business and
-//! are refused by name. So is a per-block affine or NF4 tensor whose quantized axis does
-//! not divide into whole blocks: `per-block-affine.md § Padding` puts a full block's
-//! storage at every outer position, the layout descriptor that addresses every element
-//! carries no stride that reaches it, and the two readings disagree about where the next
-//! outer position starts ([#318](https://github.com/pgillet/hurray/issues/318)).
+//! are refused by name — as is requantization asked for as one conversion, whose route is
+//! to dequantize to a float type and quantize that.
+//!
+//! A **partial trailing block** converts in both directions for the two schemes that permit
+//! one. `per-block-affine.md § Partial Trailing Blocks` is what settles it, and what it
+//! costs is nothing: a block groups logical indices and imposes no storage arrangement of
+//! its own, so every element's address comes from the layout exactly as for an unquantized
+//! tensor. MXFP permits no partial block and rejects such a descriptor, which is its own
+//! validity rule rather than this crate's.
+//!
+//! The **reverse direction** is here too: a float tensor encoded as the quanta a scheme's
+//! parameters scale, for the same five schemes. It is not the mirror image of the above.
+//! A dequantization has one answer and the specification states it; a quantization has a
+//! *family* of answers — any scale and zero point produce a conforming tensor — so the
+//! format pins only two rules about it, round-to-nearest-ties-to-even on the division by
+//! the scale and a refusal to encode a NaN or an infinity, and leaves the rest open
+//! ([#335](https://github.com/pgillet/hurray/issues/335)). What this crate does meanwhile
+//! is pinned in ADR-044 § 15: the zero point added *after* the rounding, the division in
+//! `float32` with a wider source narrowed to it first, NF4's nearest grid entry with ties
+//! to the even code, and an MXFP overflow saturating rather than becoming an infinity.
+//!
+//! **Where the parameters come from decides what clipping means**, which is why there are
+//! two constructors and no flag.
+//! [`Target::quantization`] *derives* them from a survey of the data, and clipping then
+//! cannot occur: the scale covers the surveyed range by construction, verified in the
+//! arithmetic that will run rather than argued about in the reals — rounded away from
+//! zero, both endpoints quantized through the run's own `float32` division, and widened by
+//! an ulp until neither leaves the storage range.
+//! [`Target::quantization_with_parameters`] takes the caller's, a value outside their range
+//! **saturates**, and the run reports how many elements were clamped
+//! ([`RunReport::saturated_elements`]). A caller that chose a percentile range chose its
+//! clipping; what is refused is clipping nobody can observe.
+//!
+//! Deriving the parameters makes the survey *produce* the plan rather than approve one.
+//! For a derived **per-tensor affine** target that reaches the output descriptor itself —
+//! its scale and zero point are descriptor fields rather than buffer contents — so
+//! [`SurveyPlan::outputs`] is `None` until the survey has run, rather than publishing one
+//! with a made-up scale a caller could not tell from a real one. The destinations are
+//! published either way, a slot count being a function of the shape.
+//!
+//! A quantized output is also this crate's first **multi-buffer destination**: the scales
+//! take buffer 1 of the output's table and an explicit zero-point array takes buffer 2, at
+//! the indices `quantization.md § Buffer Table Placement Rules` fixes and as the distinct
+//! entries rule 3 says writers should prefer. The run fills all of them.
 //!
 //! Four layout variants are refused because the specification does not determine their
 //! buffer size: a tiled layout with strided outer or inner strides, a recursive tiling

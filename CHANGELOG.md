@@ -15,6 +15,48 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: quantization, for all five schemes**
+  ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 §§ 8, 9, 15). The
+  direction back: a float tensor encoded as the quanta a scheme's parameters scale —
+  per-tensor, per-channel and per-block affine, NF4 and MXFP — composing with the layout,
+  the placement and a packed destination in one pass, so `float32` row-major becomes
+  per-block `uint4` column-major at page alignment in a single traversal.
+
+  **Where the parameters come from decides what clipping means**, which is why there are
+  two constructors and no flag. `Target::quantization(scheme)` derives them from a survey
+  of the data and cannot clip: the scale is rounded away from zero, the zero point is
+  placed from the *quantized* low endpoint, and both endpoints are then quantized through
+  the run's own `float32` division and the scale widened by an ulp until neither leaves the
+  storage range. `Target::quantization_with_parameters(scheme, parameters)` takes the
+  caller's calibration — a percentile range clips outliers deliberately — saturates a value
+  outside it, and reports how many elements were clamped through the new
+  `RunReport::saturated_elements`. Mapping *to* an endpoint is not saturation: a value that
+  quantizes to exactly `127` has been represented, not clipped.
+
+  Deriving the parameters makes the survey **produce** the plan rather than approve one,
+  which is new. For a derived per-tensor affine target that reaches the output descriptor
+  itself — its scale and zero point are descriptor fields rather than buffer contents — so
+  `SurveyPlan::outputs` now returns an `Option` and is `None` until that survey has run,
+  rather than publishing a descriptor with a made-up scale a caller could not tell from a
+  real one. Every other scheme's descriptor is determined by the shape and the request;
+  `SurveyPlan::destinations` publishes the sizes either way.
+
+  It is also the crate's first **multi-buffer output**: the scales take buffer 1 of the
+  output's table and an explicit zero-point array buffer 2, at the indices
+  `quantization.md § Buffer Table Placement Rules` fixes and as the distinct entries rule 3
+  prefers. The run fills all of them.
+
+  The **forward arithmetic is pinned by the crate, not by the format**.
+  `element-types.md § Conversion Arithmetic` routes quantization to "those sections'
+  formulas" and no scheme section has one
+  ([#335](https://github.com/pgillet/hurray/issues/335)); ADR-044 § 15's amendment states
+  what this crate does meanwhile — `clamp(rne(x / s) + z, q_min, q_max)` with the zero point
+  added *after* the rounding, the division in `float32` with a wider source narrowed to it
+  first, NF4's nearest grid entry with ties to the **even code**, and an MXFP overflow
+  saturating rather than becoming an infinity. A derived scale is never taken from the
+  descriptor's advisory statistics, which `metadata.md` forbids relying on for correctness
+  and which would clip without a symptom (ADR-044 § 8).
+
 - **`hurray-transcode`: dequantization, for all five quantization schemes**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 §§ 7, 15,
   `quantization.md`). A quantized tensor converts to the float values it stands for:
@@ -618,6 +660,16 @@ workspace share one version and are released together.
   `hurray-transcode`, optional and off by default. No API change.
 
 ### Fixed
+
+- **`hurray-transcode`: a per-block affine or NF4 tensor with a partial trailing block
+  converts** ([#318](https://github.com/pgillet/hurray/issues/318)). The crate refused one
+  while the specification left the padding's position open; `per-block-affine.md § Partial
+  Trailing Blocks` has since settled it, and what it costs is nothing — a block groups
+  logical indices and "imposes no storage arrangement of its own", so every element's
+  address comes from the layout exactly as for an unquantized tensor and the partial block
+  needs no storage beyond its valid elements. The refusal is gone in both directions, and
+  the scale array holds one entry per block, the partial one included. MXFP still permits
+  none, which is its own validity rule.
 
 - **Specification: a quantized block-paged tensor's parameter array had three
   incompatible definitions** ([#325](https://github.com/pgillet/hurray/issues/325),
