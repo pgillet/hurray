@@ -125,9 +125,9 @@ A conforming writer MUST ensure:
    stored_slots = num_pages * page_size * num_heads * head_dim
    ```
 
-   and its buffer size is `stored_slots * element_byte_width` bytes (or the sub-byte
-   equivalent, `ceil(stored_slots / packing_factor)`, where `packing_factor` is as
-   defined in `memory-layout.md` § Sub-Byte Types).
+   and its buffer size is the size `element-types.md` § Buffer Size Calculation gives for
+   `stored_slots` contiguous elements of the tensor's storage type. The pool is contiguous
+   in storage, so that section's expression applies to it directly.
 5. When the active quantization scheme carries parameters on the paged axis, its `scale`
    array (and its `zero_point` array, when it carries one) holds exactly
    `num_pages * num_heads * head_dim` entries, indexed by resolving the paged-axis block
@@ -155,10 +155,7 @@ requirement.
 > **Note (non-normative):** This is the representation a decode worker holds between
 > batches: allocated pages, no sequences in flight. Logical emptiness and physical storage
 > emptiness are separate properties for this layout; `element_count = 0` remains the
-> definition of an empty tensor. Whether `stored_slots` or a parameter count is positive
-> follows from its own formula and from nothing else — both are products that include
-> `num_heads` and `head_dim`, so a zero-sized non-paged dimension empties them however
-> many pages the pool holds.
+> definition of an empty tensor.
 
 **Partial trailing page.** A sequence's token count need not be a multiple of
 `page_size`; the slots in its final page beyond the valid token count are **undefined**.

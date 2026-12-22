@@ -466,11 +466,7 @@ storage that a layout does not itself require.
 > remains applicable when the batch holds no sequences — see
 > `layouts/block-paged.md` § Storage Invariants. Logical emptiness and physical
 > storage emptiness are separate properties there; `element_count = 0` remains
-> the definition of an empty tensor. Which of that layout's quantities are
-> positive follows from their own formulas and not from logical emptiness: both
-> the stored slot count and the quantization-parameter count are products that
-> include the non-paged dimensions, so a zero-sized one empties them however
-> many pages the pool holds.
+> the definition of an empty tensor.
 
 An empty tensor MUST still carry a complete, valid descriptor with a correct
 element type, layout tag, buffer table, and any applicable quantization

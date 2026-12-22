@@ -122,7 +122,8 @@ An empty tensor (any dimension size `0`) has data buffer byte size `0`, unless t
 layout explicitly defines a physical storage extent that remains applicable to a
 logically empty tensor, in which case that extent governs and MUST be satisfied
 exactly (`data-model.md` § Empty Tensors; `layouts/block-paged.md` defines such an
-extent). Its data buffer region occupies exactly the declared byte size. The writer MUST still insert sufficient padding
+extent). Its data region is measured by its index entry's `data_length`, as for any
+other tensor (§ Index Section, § Data Buffer Placement). The writer MUST still insert sufficient padding
 after the descriptor to satisfy alignment requirements for the *next* descriptor.
 
 ---
