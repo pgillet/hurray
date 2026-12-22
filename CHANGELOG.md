@@ -46,6 +46,20 @@ workspace share one version and are released together.
   `quantization.md § Buffer Table Placement Rules` fixes and as the distinct entries rule 3
   prefers. The run fills all of them.
 
+  Ten findings from an independent adversarial review were corrected before this landed,
+  seven of them P1 correctness defects. Four shared one cause, now a rule: **the parameters
+  the encoder divides by must be the parameters the descriptor publishes.** A scale is
+  canonicalised into its scheme's own `scale_type_tag` before any element is quantized, a
+  derived one is rounded outward *in that type*, and a range needing a scale the type cannot
+  hold is refused. Supplied parameters are validated at plan time against that stored form —
+  a zero or non-finite scale, a negative NF4 magnitude, a zero point outside the storage
+  range and a reserved `float8_e8m0` byte were all previously published. Saturation is now
+  what the encoder reports rather than what the result looks like, since § Overflow clamps a
+  finite overflow to the largest finite magnitude and "the result is finite" is true of a
+  clipped value too. An indexed quantization into a **broadcast** destination is refused
+  where the collapsed axis selects the scheme's parameters: equal source values no longer
+  imply equal encodings once a scale is chosen per slot.
+
   The **forward arithmetic is pinned by the crate, not by the format**.
   `element-types.md § Conversion Arithmetic` routes quantization to "those sections'
   formulas" and no scheme section has one

@@ -103,16 +103,50 @@ pub(crate) enum Values {
 }
 
 /// A scheme's scales, in the form its buffer stores.
+///
+/// # The canonicalisation invariant
+///
+/// **Every value here is exactly what the parameter buffer will hold**, already round
+/// tripped through the scheme's own `scale_type_tag`. That is not tidiness: per-block
+/// affine may store its scales in `float16` or `bfloat16`, and quantizing against an `f32`
+/// scale while *publishing* its rounded form means the encoder and every conforming reader
+/// use different numbers. A supplied scale of `1.0004` stores as `float16` `1.0`, and the
+/// quantum for `1.5003` is 1 against the first and 2 against the second — a wrong stored
+/// quantum, not a rounding difference (finding Q336-04).
+///
+/// So [`Scales::canonical`] is the only constructor: it encodes and decodes before anything
+/// reads a value, and validity is checked on the result rather than on the request.
 #[derive(Debug, Clone)]
 pub(crate) enum Scales {
-    /// An affine or NF4 scale, held as the `float32` it denotes and written in the
-    /// scheme's own `scale_type_tag`.
+    /// An affine or NF4 scale, held as the `float32` its stored form decodes to and written
+    /// in the scheme's own `scale_type_tag`.
     Float { repr: FloatRepr, values: Vec<f32> },
     /// MXFP's shared exponent, one `float8_e8m0` byte per block.
     SharedExponent(Vec<u8>),
 }
 
 impl Scales {
+    /// Scales as their stored form denotes them: each encoded into `repr` and decoded back,
+    /// so that [`Values::at`] and [`Scales::encode`] cannot disagree.
+    fn canonical(repr: FloatRepr, values: impl IntoIterator<Item = f32>) -> Self {
+        Scales::Float {
+            repr,
+            values: values
+                .into_iter()
+                .map(|value| canonical_scale(repr, value))
+                .collect(),
+        }
+    }
+
+    /// Every scale, for validation. Empty for MXFP, whose shared exponents are validated
+    /// as bytes.
+    fn values(&self) -> &[f32] {
+        match self {
+            Scales::Float { values, .. } => values,
+            Scales::SharedExponent(_) => &[],
+        }
+    }
+
     /// The entries, little-endian, as the parameter buffer holds them.
     fn encode(&self) -> Vec<u8> {
         match self {
@@ -128,6 +162,14 @@ impl Scales {
             Scales::SharedExponent(bytes) => bytes.clone(),
         }
     }
+}
+
+/// `value` as its stored `repr` denotes it: encoded and decoded back.
+///
+/// The round trip is the point — see [`Scales`]. For a `float32` `repr` it is the identity,
+/// which is why the schemes that lock `scale_type_tag` to `float32` are unaffected.
+fn canonical_scale(repr: FloatRepr, value: f32) -> f32 {
+    repr.decode(repr.encode(f64::from(value))) as f32
 }
 
 /// Bytes one zero point occupies, whatever the storage type's width
@@ -216,6 +258,12 @@ pub(crate) struct Quantized {
 }
 
 impl Quant {
+    /// The first of `axes` whose collapse would change a parameter slot, if any. See
+    /// [`Encoding::slot_affecting`].
+    pub(crate) fn slot_affecting(&self, axes: &[u32]) -> Option<u32> {
+        self.encoding.slot_affecting(axes)
+    }
+
     /// How the quantum is written.
     pub(crate) fn dst_storage(&self) -> Storage {
         self.encoding.dst
@@ -262,17 +310,17 @@ impl Quant {
                 let quantum = round_to_integer(x / scale);
                 clamp_to(quantum.saturating_add(zero_point), repr)
             }
-            Kind::Nf4 => Quantized {
-                bits: nearest_grid_code(x, scale),
-                // NF4 cannot clip: the grid spans `[-1, 1]` and a derived scale is the
-                // block's absolute maximum, so every value divides into that span. A
-                // *supplied* scale smaller than the data saturates at `±1.0` instead, and
-                // that is what the comparison below detects — the only clipping this
-                // scheme has.
-                saturated: scale != 0.0 && (x / scale).abs() > 1.0,
-            },
+            Kind::Nf4 => nearest_grid_code(x, scale),
             Kind::Mxfp(quantum) => {
                 let scaled = x / scale;
+                // A finite value divided by a valid but tiny shared exponent overflows
+                // `float32` — `4.0 / 2^-126` does — and no storage type here encodes an
+                // infinity. It saturates at the storage edge of its own sign, counted,
+                // rather than reaching an encoder whose precondition is a finite input
+                // (finding Q336-05).
+                if !scaled.is_finite() {
+                    return saturate_to_edge(scaled, quantum);
+                }
                 match quantum {
                     Quantum::Int(repr) => clamp_to(round_to_integer(scaled), repr),
                     Quantum::Float(repr) => encode_finite(scaled, repr),
@@ -353,55 +401,114 @@ fn clamp_to(quantum: i128, repr: IntRepr) -> Quantized {
 ///
 /// MXFP's storage holds a factor of a finite logical value, so an infinity there would
 /// denote a value the scheme cannot mean — `element-types.md § Overflow`'s infinity arm is
-/// about a *float target*, and the target here is a quantized tensor. A derived exponent
-/// cannot reach this; a supplied one can, and it is saturation § 9 counts.
+/// about a *float target*, and the target here is a quantized tensor.
+///
+/// **Whether it overflowed comes from the encoder, not from the result.** § Overflow already
+/// clamps a finite overflow to the largest finite magnitude for a format with no infinity,
+/// so "the result decodes to something finite" is true of a clamped value too — testing that
+/// is how every element of a `float4_e2m1` block came to be clipped from 7.5 to 6.0 with a
+/// reported saturation count of zero (finding Q336-05).
 #[inline]
 fn encode_finite(value: f32, repr: FloatRepr) -> Quantized {
-    let bits = repr.encode(f64::from(value));
-    if repr.decode(bits).is_finite() {
+    let (bits, overflowed) = repr.encode_checked(f64::from(value));
+    if !overflowed {
         return Quantized {
             bits,
             saturated: false,
         };
     }
-    let largest = repr.encode(largest_finite(repr).copysign(f64::from(value)));
     Quantized {
-        bits: largest,
+        bits: repr.encode(largest_finite(repr).copysign(f64::from(value))),
         saturated: true,
     }
 }
 
-/// The code whose NF4 grid entry is nearest `x / scale`, ties to the even code.
+/// The storage edge of `value`'s sign, for a quotient that is not finite at all.
 ///
-/// The grid is not uniform, so a tie is reachable at every midpoint between adjacent
-/// entries and the rule has to be stated rather than inherited from a rounding mode.
+/// A NaN has no sign to follow and no magnitude to saturate towards, so it takes zero —
+/// which is the honest answer for the `0 / 0` that is the only way to reach it from the
+/// finite data a survey admits.
 #[inline]
-fn nearest_grid_code(x: f32, scale: f32) -> u64 {
+fn saturate_to_edge(value: f32, quantum: Quantum) -> Quantized {
+    let bits = match (quantum, value.is_nan()) {
+        (Quantum::Int(repr), true) => repr.encode(0),
+        (Quantum::Float(repr), true) => repr.encode(0.0),
+        (Quantum::Int(repr), false) => {
+            repr.encode(if value > 0.0 { repr.max() } else { repr.min() })
+        }
+        (Quantum::Float(repr), false) => {
+            repr.encode(largest_finite(repr).copysign(f64::from(value)))
+        }
+    };
+    Quantized {
+        bits,
+        saturated: true,
+    }
+}
+
+/// The code whose NF4 grid entry is nearest `x / scale`, ties to the even code, with the
+/// saturation that reaching an endpoint from *outside* the grid implies.
+///
+/// # Why the endpoints are answered before the search
+///
+/// The grid spans `[-1, 1]`, so a quotient outside it saturates at an endpoint — and the
+/// nearest-entry search cannot be trusted to find that endpoint. Every distance is computed
+/// in `float32`, and for a large enough quotient all sixteen of them round to the *same*
+/// value: the tie rule then fires sixteen times and keeps the last even code, 14, whose
+/// entry is `+0.72…`. A quotient of `-1e10` came back as a **positive** number that way
+/// (finding Q336-06), and an overflowed quotient is worse still, every distance being
+/// infinite.
+///
+/// So the two ends are answered directly — which is also the only place saturation can arise
+/// — and the search runs on the interior, where the distances mean something.
+#[inline]
+fn nearest_grid_code(x: f32, scale: f32) -> Quantized {
     // A zero scale is NF4's valid encoding of an all-zero block (`nf4.md`), and the only
-    // value it can represent is zero: the grid times zero is zero whatever the code. So
-    // the quotient is not formed at all — it would be a NaN for `x = 0` and an infinity
-    // otherwise — and the grid's own zero is the answer.
+    // value it can represent is zero: the grid times zero is zero whatever the code. So the
+    // quotient is not formed at all — it would be a NaN for `x = 0` and an infinity
+    // otherwise — and the grid's own zero is the answer. A **non-zero** value encoded into
+    // such a block has been clipped to zero, which is saturation however small it was.
     if scale == 0.0 {
-        return NF4_ZERO_CODE;
+        return Quantized {
+            bits: NF4_ZERO_CODE,
+            saturated: x != 0.0,
+        };
     }
     let target = x / scale;
+    if target < -1.0 {
+        return Quantized {
+            bits: 0,
+            saturated: true,
+        };
+    }
+    if target > 1.0 {
+        return Quantized {
+            bits: (NF4_LUT.len() - 1) as u64,
+            saturated: true,
+        };
+    }
     let mut best = 0usize;
     let mut best_distance = f32::INFINITY;
     for (code, &level) in NF4_LUT.iter().enumerate() {
         let distance = (level - target).abs();
         // Strictly nearer wins, and an exact tie keeps the **even code**. The grid is not
         // uniform, so a midpoint is reachable between every adjacent pair and the rule has
-        // to be chosen rather than inherited: ties-to-even on the stored code is the same
-        // rule IEEE 754 applies to a stored significand, which is what
-        // `element-types.md § Rounding` names for every other narrowing this crate
-        // performs. "The lower of the two" would not be it — code 1 is the lower of the
-        // pair (1, 2) and the odd one.
+        // to be chosen rather than inherited: ties-to-even on the stored code is the rule
+        // IEEE 754 applies to a stored significand, which is what
+        // `element-types.md § Rounding` names for every other narrowing this crate performs.
+        // "The lower of the two" would not be it — code 1 is the lower of the pair (1, 2)
+        // and the odd one.
         if distance < best_distance || (distance == best_distance && code.is_multiple_of(2)) {
             best = code;
             best_distance = distance;
         }
     }
-    best as u64
+    Quantized {
+        // Inside the grid's span, so nothing was clipped to get here — an exact `±1.0`
+        // included, which is represented rather than saturated.
+        bits: best as u64,
+        saturated: false,
+    }
 }
 
 /// The grid entry that is `0.0`, which is NF4's representation of an all-zero block.
@@ -571,6 +678,18 @@ enum ScaleForm {
 }
 
 impl ScaleForm {
+    /// The float form a scale is stored in. Every scheme but MXFP has one; MXFP's scale is
+    /// a shared exponent byte, which is not a float format at all.
+    fn float(self) -> Result<FloatRepr> {
+        match self {
+            ScaleForm::Float(repr) => Ok(repr),
+            ScaleForm::SharedExponent => Err(hurray_core::Error::InvalidQuantization(
+                "a shared exponent is not a float scale type".to_string(),
+            )
+            .into()),
+        }
+    }
+
     const fn bytes(self) -> usize {
         match self {
             ScaleForm::Float(repr) => repr.byte_width(),
@@ -683,6 +802,18 @@ impl Encoding {
         self.slots.as_ref().map_or(1, SlotMap::count)
     }
 
+    /// The first of `axes` whose collapse would change a parameter slot, if any.
+    ///
+    /// See [`crate::slots::SlotMap::affects_slot`]. A per-tensor scheme has no slots to
+    /// change and answers `None` for every axis, which is what keeps the broadcast collapse
+    /// available to it.
+    pub(crate) fn slot_affecting(&self, axes: &[u32]) -> Option<u32> {
+        let slots = self.slots.as_ref()?;
+        axes.iter()
+            .copied()
+            .find(|&axis| slots.affects_slot(axis as usize))
+    }
+
     /// The slot logical index `idx` falls in — one slot for a per-tensor scheme.
     #[inline]
     pub(crate) fn slot(&self, idx: &[u64]) -> u64 {
@@ -716,12 +847,17 @@ impl Encoding {
         self.slots.is_none()
     }
 
-    /// The slot count as a `usize`, or a refusal where this host cannot hold an array
-    /// that long — a count comes from the shape, so a conforming descriptor can declare
-    /// more slots than a `Vec` can index.
+    /// The number of parameter slots, as a count of survey accumulators this host can hold.
+    ///
+    /// Sized against the accumulator the survey will allocate one of per slot, not against
+    /// the count alone: a shape may declare more slots than a `Vec` of them can exist, and a
+    /// tensor with no elements at all can declare them (finding Q336-08).
     pub(crate) fn slot_entries(&self) -> Result<usize> {
         match &self.slots {
-            Some(slots) => slots.entries("a quantization scheme's parameter count"),
+            Some(slots) => slots.entries(
+                core::mem::size_of::<ValueRange>(),
+                "a quantization scheme's per-slot survey accumulators",
+            ),
             None => Ok(1),
         }
     }
@@ -765,28 +901,155 @@ impl Encoding {
     ///
     /// [`Error::QuantizationParameterShape`] when the supplied form is not the one the
     /// scheme carries — a single pair for a scheme with arrays, or arrays for per-tensor
-    /// affine — and [`Error::QuantizationParameterCount`] when an array's length is not
-    /// the slot count the shape determines.
+    /// affine — [`Error::QuantizationParameterCount`] when an array's length is not the slot
+    /// count the shape determines, and [`Error::SuppliedParameterInvalid`] for a value the
+    /// scheme forbids.
     pub(crate) fn supplied(&self, parameters: Parameters) -> Result<Values> {
         let expected = self.slot_count();
-        match (&self.slots, parameters) {
+        let values = match (&self.slots, parameters) {
             (None, Parameters::Tensor { scale, zero_point }) => {
-                Ok(Values::Tensor { scale, zero_point })
+                let repr = self.scheme.scale_entry()?.float()?;
+                // Canonical for per-tensor too, where it is the identity — this version of
+                // the specification locks that scheme's `scale_type_tag` to `float32` — so
+                // that no path into a `Values` skips the round trip.
+                Values::Tensor {
+                    scale: canonical_scale(repr, scale),
+                    zero_point,
+                }
             }
             (Some(slots), parameters) => {
-                let (scale, zero_point) =
-                    parameters.into_arrays(self.scheme.scale_entry()?, expected)?;
-                Ok(Values::Indexed {
+                let (scale, zero_point) = parameters.into_arrays(
+                    self.scheme.scale_entry()?,
+                    expected,
+                    self.scheme.has_zero_point_array(),
+                )?;
+                Values::Indexed {
                     slots: slots.clone(),
                     scale,
                     zero_point: self.scheme.has_zero_point_array().then_some(zero_point),
+                }
+            }
+            (None, _) => {
+                return Err(Error::QuantizationParameterShape {
+                    expected: "one scale and zero point, which is what per-tensor affine \
+                               carries",
                 })
             }
-            (None, _) => Err(Error::QuantizationParameterShape {
-                expected: "one scale and zero point, which is what per-tensor affine carries",
-            }),
+        };
+        self.validate(&values)?;
+        Ok(values)
+    }
+
+    /// Establishes that these parameters are ones their scheme permits.
+    ///
+    /// The mirror of [`crate::dequant::Dequant::validate_values`], which asks the same
+    /// questions of a tensor arriving from elsewhere — and it has to be asked here too,
+    /// because building the output descriptor through `hurray-core` cannot reach it: a dense
+    /// descriptor carries an opaque scheme payload and buffer *handles*, so nothing in it
+    /// inspects parameter bytes a run has yet to write (finding Q336-03).
+    ///
+    /// Applied to derived parameters as well as supplied ones, so that an internal
+    /// derivation defect becomes a refusal rather than a published invalid tensor.
+    pub(crate) fn validate(&self, values: &Values) -> Result<()> {
+        let nf4 = matches!(self.kind, Kind::Nf4);
+        let storage = match self.kind {
+            Kind::Affine(repr) => Some(repr),
+            Kind::Nf4 | Kind::Mxfp(_) => None,
+        };
+        match values {
+            // Nothing to check: a pre-survey plan has no parameters yet, and the survey
+            // validates what it derives.
+            Values::Uncalibrated { .. } => Ok(()),
+            Values::Tensor { scale, zero_point } => {
+                check_scale(*scale, nf4, 0)?;
+                // A symmetric per-tensor scheme has no `SYMMETRIC` flag to set: its zero
+                // point simply *is* zero, and the descriptor this request builds carries 0
+                // whatever the caller passed. Storing quanta against 5 while publishing 0
+                // denotes values five steps from the ones asked for, so the contradiction is
+                // refused rather than silently resolved either way (finding Q336-03).
+                if self.scheme.symmetric() && *zero_point != 0 {
+                    return Err(Error::SuppliedParameterInvalid {
+                        role: "zero point",
+                        slot: 0,
+                        reason: "a symmetric scheme's zero point is zero, and its descriptor \
+                                 cannot carry another",
+                    });
+                }
+                if let Some(repr) = storage {
+                    check_zero_point(i128::from(*zero_point), repr, 0)?;
+                }
+                Ok(())
+            }
+            Values::Indexed {
+                scale, zero_point, ..
+            } => {
+                for (slot, &value) in scale.values().iter().enumerate() {
+                    check_scale(value, nf4, slot as u64)?;
+                }
+                if let Scales::SharedExponent(bytes) = scale {
+                    for (slot, &byte) in bytes.iter().enumerate() {
+                        // `0x00` and `0xFF` are reserved NaN patterns of `float8_e8m0`, and
+                        // MXFP forbids both in a scale buffer (`mxfp.md`, OCP MX v1.0 § 5.6).
+                        if matches!(byte, 0x00 | 0xFF) {
+                            return Err(Error::SuppliedParameterInvalid {
+                                role: "scale",
+                                slot: slot as u64,
+                                reason: "0x00 and 0xFF are reserved float8_e8m0 patterns \
+                                         that MXFP forbids in a scale buffer",
+                            });
+                        }
+                    }
+                }
+                let (Some(zero_points), Some(repr)) = (zero_point, storage) else {
+                    return Ok(());
+                };
+                for (slot, &value) in zero_points.iter().enumerate() {
+                    check_zero_point(i128::from(value), repr, slot as u64)?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// One scale, against its scheme's own rule.
+///
+/// Affine: finite and non-zero. NF4: finite and non-negative — its scale is a block's
+/// absolute maximum (`nf4.md`), so zero validly encodes an all-zero block while a negative
+/// value is not a magnitude at all.
+fn check_scale(scale: f32, nf4: bool, slot: u64) -> Result<()> {
+    let reason = if !scale.is_finite() {
+        Some("a scale must be finite")
+    } else if nf4 && scale < 0.0 {
+        Some("NF4's scale is a block's absolute maximum, which cannot be negative")
+    } else if !nf4 && scale == 0.0 {
+        Some("an affine scale must be non-zero")
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(Error::SuppliedParameterInvalid {
+            role: "scale",
+            slot,
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// One zero point, against the storage type's range.
+///
+/// A zero point is subtracted from a stored quantum, so one outside that range is a value no
+/// element could have been quantized against (`quantization.md § Zero-Point Convention`).
+fn check_zero_point(zero_point: i128, repr: IntRepr, slot: u64) -> Result<()> {
+    if zero_point < repr.min() || zero_point > repr.max() {
+        return Err(Error::SuppliedParameterInvalid {
+            role: "zero point",
+            slot,
+            reason: "a zero point must lie within the storage type's representable range",
+        });
+    }
+    Ok(())
 }
 
 impl QuantizationScheme {
@@ -888,7 +1151,12 @@ pub enum Parameters {
 
 impl Parameters {
     /// The supplied arrays, checked against the form and count the scheme needs.
-    fn into_arrays(self, form: ScaleForm, expected: u64) -> Result<(Scales, Vec<i32>)> {
+    fn into_arrays(
+        self,
+        form: ScaleForm,
+        expected: u64,
+        zero_point_array: bool,
+    ) -> Result<(Scales, Vec<i32>)> {
         let (scale, zero_points) = match (self, form) {
             (
                 Parameters::PerSlot {
@@ -896,13 +1164,9 @@ impl Parameters {
                     zero_points,
                 },
                 ScaleForm::Float(repr),
-            ) => (
-                Scales::Float {
-                    repr,
-                    values: scales,
-                },
-                zero_points,
-            ),
+                // Canonicalised here, before anything reads a value: the scale the encoder
+                // divides by must be the scale the buffer publishes (see `Scales`).
+            ) => (Scales::canonical(repr, scales), zero_points),
             (Parameters::SharedExponents(bytes), ScaleForm::SharedExponent) => {
                 (Scales::SharedExponent(bytes), Vec::new())
             }
@@ -930,10 +1194,15 @@ impl Parameters {
                 found,
             });
         }
-        if !zero_points.is_empty() && zero_points.len() as u64 != expected {
+        // Cardinality is the **scheme's** question, not the array's. An asymmetric scheme
+        // needs exactly one zero point per slot, and an empty vector satisfies that only for
+        // a slotless tensor — reading the check off `is_empty()` let a missing array through
+        // to a run that indexed it (finding Q336-02).
+        let required = if zero_point_array { expected } else { 0 };
+        if zero_points.len() as u64 != required {
             return Err(Error::QuantizationParameterCount {
                 role: "zero point",
-                expected,
+                expected: required,
                 found: zero_points.len(),
             });
         }
@@ -984,21 +1253,39 @@ impl ValueRange {
     }
 }
 
-/// The smallest `float32` at or above `exact`, which is what keeps a derived scale from
-/// clipping the very endpoint it was derived from.
+/// The smallest scale **this scheme stores** that is at or above `exact`, or a refusal
+/// where it stores none.
 ///
-/// ADR-044 § 9: "`value_abs_max` covers the data" is a statement about real numbers, and
-/// the division that follows is `float32` arithmetic. A scale rounded one ulp *below* the
-/// exact ratio makes the endpoint divide to just above the target's maximum, which rounds
-/// outwards and leaves the range — in a scheme derived precisely so that nothing would
-/// clip. Rounding away from zero cannot have that effect: a larger denominator cannot
-/// increase a quotient.
-fn scale_at_or_above(exact: f64) -> f32 {
-    let rounded = exact as f32;
-    if f64::from(rounded) >= exact {
-        return rounded;
+/// Two findings meet here. ADR-044 § 9 wants a scale rounded away from zero, because one
+/// rounded an ulp *below* the exact ratio makes the extreme value divide to just past the
+/// storage maximum, which rounds outwards and leaves the range — in a scheme derived
+/// precisely so that nothing would clip. And the rounding has to happen in the scale's own
+/// stored format: stepping a `float32` by one of its ulps says nothing about the `float16`
+/// the descriptor will carry (finding Q336-04).
+///
+/// A range needing a scale the format cannot hold is **refused**, not clamped: a clamped
+/// scale is a scale that clips, which is the one thing a derived parameter promises not to
+/// do (finding Q336-07).
+fn scale_at_or_above(repr: FloatRepr, exact: f64) -> Result<f32> {
+    // A NaN fails every comparison, which `is_finite` is what catches.
+    if !exact.is_finite() || exact <= 0.0 {
+        return Err(Error::QuantizationScaleUnrepresentable { exact });
     }
-    rounded.next_up()
+    repr.at_or_above(exact)
+        .map(|scale| scale as f32)
+        .filter(|scale| scale.is_finite() && *scale != 0.0)
+        .ok_or(Error::QuantizationScaleUnrepresentable { exact })
+}
+
+/// The next scale above `scale` that this scheme stores, for the widening loop, or `None`
+/// where it stores none.
+fn next_scale_above(repr: FloatRepr, scale: f32) -> Option<f32> {
+    let bits = repr.encode(f64::from(scale));
+    if bits >= repr.max_finite() {
+        return None;
+    }
+    let stepped = repr.decode(bits + 1) as f32;
+    stepped.is_finite().then_some(stepped)
 }
 
 /// A scale no scheme rejects, for a slot whose values are all zero — or which holds no
@@ -1020,61 +1307,95 @@ impl Encoding {
     /// storage meets a negative value, which no scale can place inside the storage range.
     pub(crate) fn derive(&self, ranges: &[ValueRange]) -> Result<Values> {
         let symmetric = self.scheme.symmetric();
-        match (&self.slots, self.kind) {
-            (None, Kind::Affine(repr)) => {
-                let (scale, zero_point) = derive_affine(ranges[0], repr, symmetric)?;
-                Ok(Values::Tensor { scale, zero_point })
+        // The format the scale will be **stored** in, which is the format the derivation
+        // must round in: a `float32` ulp says nothing about the `float16` a per-block
+        // descriptor carries (finding Q336-04).
+        let scale_form = self.scheme.scale_entry()?;
+        let values = match (&self.slots, self.kind) {
+            (None, Kind::Affine(int)) => {
+                let (scale, zero_point) =
+                    derive_affine(ranges[0], int, scale_form.float()?, symmetric)?;
+                Values::Tensor { scale, zero_point }
             }
             (Some(slots), kind) => {
                 let mut scales = Vec::with_capacity(ranges.len());
                 let mut zero_points = Vec::with_capacity(ranges.len());
                 let mut exponents = Vec::with_capacity(ranges.len());
-                for &range in ranges {
+                for (slot, &range) in ranges.iter().enumerate() {
+                    let slot = slot as u64;
                     match kind {
-                        Kind::Affine(repr) => {
-                            let (scale, zero_point) = derive_affine(range, repr, symmetric)?;
+                        Kind::Affine(int) => {
+                            let (scale, zero_point) =
+                                derive_affine(range, int, scale_form.float()?, symmetric)
+                                    .map_err(|e| at_slot(e, slot))?;
                             scales.push(scale);
                             zero_points.push(zero_point);
                         }
                         // NF4's scale *is* the block's absolute maximum (`nf4.md`), and a
                         // zero one is its valid encoding of an all-zero block — so unlike
                         // every affine scheme there is nothing to substitute. Rounded away
-                        // from zero for the reason `scale_at_or_above` gives: a scale
-                        // below the exact absolute maximum would make that element divide
-                        // past the grid's `±1.0`.
-                        Kind::Nf4 => scales.push(scale_at_or_above(range.absmax())),
+                        // from zero for the reason `scale_at_or_above` gives: a scale below
+                        // the exact absolute maximum would make that element divide past
+                        // the grid's `±1.0`.
+                        Kind::Nf4 => {
+                            let absmax = range.absmax();
+                            scales.push(if absmax == 0.0 {
+                                0.0
+                            } else {
+                                scale_at_or_above(scale_form.float()?, absmax)
+                                    .map_err(|e| at_slot(e, slot))?
+                            });
+                        }
                         Kind::Mxfp(quantum) => {
                             exponents.push(derive_shared_exponent(range, quantum))
                         }
                     }
                 }
-                let scale = match kind {
-                    Kind::Mxfp(_) => Scales::SharedExponent(exponents),
-                    _ => Scales::Float {
-                        repr: match self.scheme.scale_entry()? {
-                            ScaleForm::Float(repr) => repr,
-                            // Unreachable by construction and typed away rather than
-                            // asserted: MXFP is the one scheme with a shared exponent and
-                            // it took the arm above.
-                            ScaleForm::SharedExponent => FloatRepr::F32,
-                        },
-                        values: scales,
-                    },
+                let scale = match (kind, scale_form) {
+                    (Kind::Mxfp(_), _) | (_, ScaleForm::SharedExponent) => {
+                        Scales::SharedExponent(exponents)
+                    }
+                    // Already at or above their exact ratios *in this format*, so this is
+                    // the identity — and it is applied anyway, because "canonical" is then
+                    // a property of every path into `Scales` rather than of some of them.
+                    (_, ScaleForm::Float(repr)) => Scales::canonical(repr, scales),
                 };
-                Ok(Values::Indexed {
+                Values::Indexed {
                     slots: slots.clone(),
                     scale,
                     zero_point: self.scheme.has_zero_point_array().then_some(zero_points),
-                })
+                }
             }
-            // A per-tensor scheme is affine by definition — `QuantizationScheme::PerTensorAffine`
-            // is the only arm without an axis — so this pair cannot occur. Answered rather
-            // than asserted, with the identity, which quantizes nothing.
-            (None, _) => Ok(Values::Tensor {
+            // A per-tensor scheme is affine by definition — `PerTensorAffine` is the only
+            // arm without an axis — so this pair cannot occur. Answered rather than
+            // asserted, with the identity, which quantizes nothing.
+            (None, _) => Values::Tensor {
                 scale: SUBSTITUTE_SCALE,
                 zero_point: 0,
-            }),
+            },
+        };
+        // A derived parameter is validated like a supplied one. A derivation that produced
+        // an invalid scale is an internal defect rather than a caller error, and this is
+        // what turns it into a refusal instead of a published non-conforming tensor
+        // (finding Q336-07).
+        self.validate(&values)?;
+        Ok(values)
+    }
+}
+
+/// A derivation refusal, told which slot it came from.
+///
+/// A per-channel tensor with one bad channel out of a thousand should say which, and the
+/// derivation works one slot at a time without knowing where it sits.
+fn at_slot(error: Error, slot: u64) -> Error {
+    match error {
+        Error::QuantizationRangeUnrepresentable { value, .. } => {
+            Error::QuantizationRangeUnrepresentable {
+                value,
+                slot: Some(slot),
+            }
         }
+        other => other,
     }
 }
 
@@ -1085,11 +1406,16 @@ impl Encoding {
 /// ulp until neither endpoint leaves the storage range. ADR-044 § 9 asks for exactly this,
 /// because the interaction of two roundings with a clamp is where a hand-waved invariant
 /// about real numbers fails.
-fn derive_affine(range: ValueRange, repr: IntRepr, symmetric: bool) -> Result<(f32, i32)> {
+fn derive_affine(
+    range: ValueRange,
+    repr: IntRepr,
+    scale_repr: FloatRepr,
+    symmetric: bool,
+) -> Result<(f32, i32)> {
     let (mut scale, mut zero_point) = if symmetric {
-        (symmetric_scale(range, repr)?, 0)
+        (symmetric_scale(range, repr, scale_repr)?, 0)
     } else {
-        asymmetric_candidate(range, repr)
+        asymmetric_candidate(range, repr, scale_repr)?
     };
     // Terminates: a larger denominator cannot increase a quotient, so each widening moves
     // both endpoints' quanta towards zero, and one or two ulps settle every case. The
@@ -1100,12 +1426,30 @@ fn derive_affine(range: ValueRange, repr: IntRepr, symmetric: bool) -> Result<(f
         if endpoints_fit(range, scale, zero_point, repr) {
             return Ok((scale, zero_point));
         }
-        scale = scale.next_up();
+        // Stepped in the scale's **stored** format, so what is verified is what the
+        // descriptor will carry. A format with nothing above this scale cannot satisfy the
+        // contract at all, and that is a refusal rather than a silently clipping plan.
+        let Some(stepped) = next_scale_above(scale_repr, scale) else {
+            return Err(Error::QuantizationScaleUnrepresentable {
+                exact: f64::from(scale),
+            });
+        };
+        scale = stepped;
         if !symmetric {
             zero_point = place_zero_point(range, scale, repr);
         }
     }
-    Ok((scale, zero_point))
+    // The loop is a bounded search, not a policy. Reaching its limit without establishing
+    // the invariant means the derivation failed, and returning the last candidate anyway
+    // publishes a plan that clips while promising not to — the limit has to be a refusal
+    // to be a tripwire at all (finding Q336-07).
+    if endpoints_fit(range, scale, zero_point, repr) {
+        Ok((scale, zero_point))
+    } else {
+        Err(Error::QuantizationScaleUnrepresentable {
+            exact: f64::from(scale),
+        })
+    }
 }
 
 /// Widenings before the derivation stops trying. See [`derive_affine`].
@@ -1117,7 +1461,7 @@ const WIDENING_LIMIT: u32 = 4;
 /// Stated per endpoint rather than from an absolute maximum, because the storage range
 /// need not be symmetric: `int8` reaches `-128` but only `+127`, and `uint8` reaches no
 /// negative value at all — which is the one case no scale can fix.
-fn symmetric_scale(range: ValueRange, repr: IntRepr) -> Result<f32> {
+fn symmetric_scale(range: ValueRange, repr: IntRepr, scale_repr: FloatRepr) -> Result<f32> {
     let mut exact = 0.0f64;
     if range.max > 0.0 {
         exact = exact.max(range.max / repr.max() as f64);
@@ -1126,16 +1470,16 @@ fn symmetric_scale(range: ValueRange, repr: IntRepr) -> Result<f32> {
         if repr.min() == 0 {
             return Err(Error::QuantizationRangeUnrepresentable {
                 value: range.min,
-                index: Vec::new(),
+                slot: None,
             });
         }
         exact = exact.max(range.min / repr.min() as f64);
     }
-    Ok(if exact > 0.0 {
-        scale_at_or_above(exact)
+    if exact > 0.0 {
+        scale_at_or_above(scale_repr, exact)
     } else {
-        SUBSTITUTE_SCALE
-    })
+        Ok(canonical_scale(scale_repr, SUBSTITUTE_SCALE))
+    }
 }
 
 /// An asymmetric scheme's candidate scale and zero point.
@@ -1153,9 +1497,13 @@ fn symmetric_scale(range: ValueRange, repr: IntRepr) -> Result<f32> {
 /// `2^31 - 1`. A scale chosen from the width alone then needs a zero point the descriptor
 /// cannot hold, and clamping it to one it can is how a range comes to be placed off its
 /// own endpoint.
-fn asymmetric_candidate(range: ValueRange, repr: IntRepr) -> (f32, i32) {
+fn asymmetric_candidate(
+    range: ValueRange,
+    repr: IntRepr,
+    scale_repr: FloatRepr,
+) -> Result<(f32, i32)> {
     let scale = if range.is_empty() {
-        SUBSTITUTE_SCALE
+        canonical_scale(scale_repr, SUBSTITUTE_SCALE)
     } else {
         let lo = range.min.min(0.0);
         let hi = range.max.max(0.0);
@@ -1165,12 +1513,12 @@ fn asymmetric_candidate(range: ValueRange, repr: IntRepr) -> (f32, i32) {
         let placement = -lo / (zero_point_ceiling(repr) - repr.min()) as f64;
         let exact = width.max(placement);
         if exact > 0.0 {
-            scale_at_or_above(exact)
+            scale_at_or_above(scale_repr, exact)?
         } else {
-            SUBSTITUTE_SCALE
+            canonical_scale(scale_repr, SUBSTITUTE_SCALE)
         }
     };
-    (scale, place_zero_point(range, scale, repr))
+    Ok((scale, place_zero_point(range, scale, repr)))
 }
 
 /// The highest zero point a descriptor can carry for this storage type: its own maximum,
@@ -1244,10 +1592,15 @@ fn derive_shared_exponent(range: ValueRange, quantum: Quantum) -> u8 {
     for _ in 0..WIDENING_LIMIT {
         let scale = hurray_core::Mxfp::scale_value(byte);
         let scaled = (absmax as f32) / scale;
-        let fits = match quantum {
-            Quantum::Int(repr) => round_to_integer(scaled) <= repr.max(),
-            Quantum::Float(repr) => repr.decode(repr.encode(f64::from(scaled))).is_finite(),
-        };
+        // Asked of the *encoder*, not of the result: a format with no infinity clamps a
+        // finite overflow to its largest finite value, so "the result is finite" is true of
+        // a clipped value too, and the loop would declare success having clipped every
+        // element of the block (finding Q336-05).
+        let fits = scaled.is_finite()
+            && match quantum {
+                Quantum::Int(repr) => round_to_integer(scaled) <= repr.max(),
+                Quantum::Float(repr) => !repr.encode_checked(f64::from(scaled)).1,
+            };
         if fits || byte >= 254 {
             break;
         }
@@ -1373,7 +1726,7 @@ mod tests {
             let repr = int_repr(ty);
             for range in interesting_ranges() {
                 for symmetric in [true, false] {
-                    let derived = derive_affine(range, repr, symmetric);
+                    let derived = derive_affine(range, repr, FloatRepr::F32, symmetric);
                     let Ok((scale, zero_point)) = derived else {
                         // The one refusal: a symmetric scheme over unsigned storage
                         // meeting a negative value, which no scale can place.
@@ -1406,7 +1759,8 @@ mod tests {
             if range.min < 0.0 && repr.min() == 0 {
                 continue;
             }
-            let (_, zero_point) = derive_affine(range, repr, true).expect("signed storage");
+            let (_, zero_point) =
+                derive_affine(range, repr, FloatRepr::F32, true).expect("signed storage");
             assert_eq!(zero_point, 0, "{range:?}");
         }
     }
@@ -1417,7 +1771,8 @@ mod tests {
     fn an_asymmetric_derivation_represents_zero_exactly() {
         let repr = int_repr(ElementType::Uint8);
         for range in [range(1.0, 5.0), range(-5.0, -1.0), range(-2.0, 7.0)] {
-            let (scale, zero_point) = derive_affine(range, repr, false).expect("asymmetric");
+            let (scale, zero_point) =
+                derive_affine(range, repr, FloatRepr::F32, false).expect("asymmetric");
             let quantized = round_to_integer(0.0f32 / scale).saturating_add(i128::from(zero_point));
             assert!(
                 repr.min() <= quantized && quantized <= repr.max(),
@@ -1437,7 +1792,8 @@ mod tests {
         for value in [0.0, 7.0, -7.5, 1e30] {
             for symmetric in [true, false] {
                 let (scale, zero_point) =
-                    derive_affine(range(value, value), repr, symmetric).expect("signed storage");
+                    derive_affine(range(value, value), repr, FloatRepr::F32, symmetric)
+                        .expect("signed storage");
                 assert!(scale.is_finite() && scale != 0.0);
                 assert!(endpoints_fit(range(value, value), scale, zero_point, repr));
             }
@@ -1449,13 +1805,13 @@ mod tests {
     #[test]
     fn a_symmetric_unsigned_scheme_refuses_a_negative_value() {
         let repr = int_repr(ElementType::Uint8);
-        let refused = derive_affine(range(-1.0, 1.0), repr, true);
+        let refused = derive_affine(range(-1.0, 1.0), repr, FloatRepr::F32, true);
         assert!(matches!(
             refused,
             Err(Error::QuantizationRangeUnrepresentable { .. })
         ));
         // The same data with a zero point to place is fine.
-        assert!(derive_affine(range(-1.0, 1.0), repr, false).is_ok());
+        assert!(derive_affine(range(-1.0, 1.0), repr, FloatRepr::F32, false).is_ok());
     }
 
     #[test]
@@ -1500,6 +1856,12 @@ mod tests {
                 }
                 let scale = hurray_core::Mxfp::scale_value(byte);
                 let scaled = (absmax as f32) / scale;
+                // The oracle is whether the *encoder* had to clamp, not whether its
+                // result is finite. A format with no infinity clamps a finite overflow to
+                // its largest finite value, so the finiteness test is true of a clipped
+                // value too — reusing the implementation's own predicate as the oracle is
+                // how this test passed while every element of a `float4_e2m1` block was
+                // being clipped (finding Q336-05).
                 match quantum {
                     Quantum::Int(repr) => assert!(
                         round_to_integer(scaled) <= repr.max() || byte == 254,
@@ -1507,7 +1869,7 @@ mod tests {
                         repr.max()
                     ),
                     Quantum::Float(repr) => assert!(
-                        repr.decode(repr.encode(f64::from(scaled))).is_finite() || byte == 254,
+                        !repr.encode_checked(f64::from(scaled)).1 || byte == 254,
                         "{quantum:?} {range:?} scaled {scaled} overflowed its storage"
                     ),
                 }
@@ -1533,7 +1895,7 @@ mod tests {
     fn a_grid_midpoint_ties_to_the_even_code() {
         for code in 0..NF4_LUT.len() - 1 {
             let midpoint = (NF4_LUT[code] + NF4_LUT[code + 1]) / 2.0;
-            let chosen = nearest_grid_code(midpoint, 1.0);
+            let chosen = nearest_grid_code(midpoint, 1.0).bits;
             // Only an exactly-representable midpoint is a tie; the others land nearer one
             // side and this asserts the choice the distances actually imply.
             let distances = (
@@ -1567,7 +1929,7 @@ mod tests {
 
     #[test]
     fn a_zero_scale_encodes_the_grid_s_zero() {
-        assert_eq!(nearest_grid_code(0.0, 0.0), NF4_ZERO_CODE);
-        assert_eq!(nearest_grid_code(5.0, 0.0), NF4_ZERO_CODE);
+        assert_eq!(nearest_grid_code(0.0, 0.0).bits, NF4_ZERO_CODE);
+        assert_eq!(nearest_grid_code(5.0, 0.0).bits, NF4_ZERO_CODE);
     }
 }

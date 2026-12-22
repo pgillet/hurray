@@ -674,7 +674,11 @@ impl RunReport {
         self.elements
     }
 
-    /// Bytes written.
+    /// Bytes of **element** data written.
+    ///
+    /// A quantization's parameter buffers are not counted: they are a fixed cost of the
+    /// representation rather than a measure of the conversion's work, and folding them in
+    /// would make the figure depend on the scheme's granularity instead of on the tensor.
     ///
     /// For a **packed** element type this is the volume the moved elements amount to —
     /// `⌈elements × bits / 8⌉` — and not a count of distinct bytes touched: eight `bool`
@@ -1026,7 +1030,16 @@ impl ReadyPlan {
     /// many items (a broadcast reads one element once per repeat), which is why the
     /// invariant is stated over writes (ADR-044 § 6).
     pub fn work_item_count(&self) -> usize {
-        self.work.as_ref().map_or(0, Remap::item_count)
+        let data_items = self.work.as_ref().map_or(0, Remap::item_count);
+        // A quantization's parameter buffers belong to work item 0, so that item has to
+        // exist even where the *data* cover is empty: an empty tensor with a non-empty
+        // channel axis declares scales, and a caller driving `0..work_item_count()` would
+        // otherwise write none of them while `run` wrote them all — the same plan producing
+        // two different outputs (finding Q336-09).
+        if data_items == 0 && !self.parameters.is_empty() {
+            return 1;
+        }
+        data_items
     }
 
     /// Performs the conversion.
@@ -1054,11 +1067,11 @@ impl ReadyPlan {
     ) -> Result<RunReport> {
         let src = self.validate_inputs(inputs)?;
         self.validate_destinations(outputs)?;
-        // Written by the item range that covers the first work item, which exactly one
-        // range does — the same idiom the packed tail clear uses for the last. Writing
-        // them on every call would have two threads of a hand-driven partition writing one
-        // byte, which is the invariant § 6 rests on.
-        if items.start == 0 {
+        // The parameter buffers belong to work item 0, so exactly one range in any
+        // partition writes them — the mirror of the packed tail clear, which belongs to the
+        // last. Keyed on *containing* item 0 rather than on starting at it, so that the
+        // empty range `0..0` writes nothing, as `run_range` promises of every empty range.
+        if items.contains(&0) {
             self.write_parameters(outputs);
         }
         let (Some(mut dst), Some(remap)) = (self.data_destination(outputs), self.work.as_ref())
@@ -1198,12 +1211,22 @@ impl ReadyPlan {
 /// tensor it describes — padding included, for a tiled or Morton layout — and
 /// [`Error::UnsupportedConversion`] for a pair this version does not implement: a sparse,
 /// block-paged or composite layout, a quantized source with no target element type (which
-/// is what asks for the dequantization), a per-block affine or NF4 source with a partial
-/// trailing block, or one of the four dense variants whose buffer size the specification
-/// does not determine (a strided tile grid, strided intra-tile strides, a recursive tiling
-/// whose tile shape does not divide its parent's, and unequal `morton_bits`); and
-/// [`Error::BeyondHostLimit`] for a layout whose span this host cannot address — eight
-/// times sooner for a packed element type, whose addresses are bits.
+/// is what asks for the dequantization), a quantized source *and* a quantization target
+/// (which is requantization, and composes out of the two directions), or one of the four
+/// dense variants whose buffer size the specification does not determine (a strided tile
+/// grid, strided intra-tile strides, a recursive tiling whose tile shape does not divide its
+/// parent's, and unequal `morton_bits`); and [`Error::BeyondHostLimit`] for a layout whose
+/// span this host cannot address — eight times sooner for a packed element type, whose
+/// addresses are bits, and for a quantization scheme declaring more parameter slots than
+/// this host can hold an array of.
+///
+/// A quantization target adds the refusals its parameters imply:
+/// [`Error::QuantizationParameterShape`] and [`Error::QuantizationParameterCount`] for
+/// supplied parameters that are not the form or the cardinality the scheme carries,
+/// [`Error::SuppliedParameterInvalid`] for a supplied value the scheme forbids, and
+/// [`Error::UnsupportedConversion`] again for a broadcast destination whose collapsed axis
+/// selects the scheme's parameters — where one stored quantum would have to stand for
+/// logical elements whose scales differ.
 ///
 /// A quantized source adds two more, both from its scheme's own requirements:
 /// [`Error::ParameterBufferSize`] for a scale or zero-point buffer whose declared size is
@@ -1578,6 +1601,33 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         .map(Remap::collapsed_axes)
         .unwrap_or_default();
     if !collapsed.is_empty() {
+        // A broadcast collapse writes one destination element for several logical indices,
+        // and the survey that makes it sound establishes that their source *values* are
+        // equal. For an indexed quantization that is necessary and not sufficient: the
+        // parameters are selected by the logical index, so two equal values in different
+        // slots need different quanta and cannot share a storage element. Published as
+        // `Ready`, that silently denoted [2.0, 127.0] for a source of [2.0, 2.0] — the
+        // forward counterpart of PR #321's dequantization regression (finding Q336-01).
+        //
+        // Refused rather than repaired, and the refusal is keyed on whether the collapsed
+        // axis actually moves the slot: a per-channel scheme collapsing some *other* axis
+        // keeps every shared index in one slot and stays admissible.
+        if let Some(Work::Quantize(quant)) = ready.work.as_ref().map(Remap::work) {
+            if let Some(axis) = quant.slot_affecting(&collapsed) {
+                return Err(Error::UnsupportedConversion {
+                    from: format!("element type {}", source.element_type),
+                    to: format!(
+                        "a tensor quantized with scheme {:?} broadcast along axis {axis}",
+                        target.requested_quantization()
+                    ),
+                    reason: "collapsing an axis that selects this scheme's quantization \
+                             parameters would make one stored quantum stand for logical \
+                             elements whose scales differ, so equal source values no longer \
+                             imply equal encodings. Materialise the axis, or quantize with a \
+                             scheme whose parameters that axis does not select",
+                });
+            }
+        }
         questions.push(SurveyQuestion::BroadcastRepetition { axes: collapsed });
     }
     // A derived quantization always surveys, whatever else the data has to establish: the
