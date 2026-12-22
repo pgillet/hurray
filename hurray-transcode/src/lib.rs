@@ -226,7 +226,10 @@ mod packed;
 #[cfg(feature = "rayon")]
 mod parallel;
 mod plan;
+mod quant;
 mod remap;
+mod scheme;
+mod slots;
 mod width;
 
 pub use aligned::AlignedDestination;

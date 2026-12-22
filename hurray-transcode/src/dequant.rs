@@ -37,9 +37,11 @@ use hurray_core::{
     NF4_LUT,
 };
 
-use crate::cast::{value_form, FloatRepr, Gate, IntRepr, Storage, ValueForm};
+use crate::cast::{value_form, FloatRepr, Gate, Storage, ValueForm};
 use crate::dest::DestinationBytes;
 use crate::error::{Error, Result};
+use crate::scheme::{invalid_storage, quantum_of, scale_repr, Kind};
+use crate::slots::{Grouping, SlotMap};
 use crate::width::ElementWidth;
 
 /// A planned dequantization: how a stored quantum is read, which parameters govern it,
@@ -53,50 +55,6 @@ pub(crate) struct Dequant {
     dst_repr: FloatRepr,
 }
 
-/// What a stored quantum and its parameters come to, by scheme — the three formulas of
-/// this module's table, with the storage interpretation each needs.
-#[derive(Debug, Clone, Copy)]
-enum Kind {
-    /// The affine schemes: `scale * (q - zero_point)`, `q` a stored integer.
-    Affine(IntRepr),
-    /// NF4: `scale * NF4_LUT[q]`, `q` a 4-bit index into the format's own grid.
-    Nf4,
-    /// MXFP: `scale * value_of(q)`, `q` an integer or a float by its storage type.
-    Mxfp(Quantum),
-}
-
-/// How MXFP's storage element denotes a number: MXFP is the one scheme whose storage may
-/// be a float type (MXFP8, MXFP6, MXFP4) as well as an integer one (MXINT8, MXINT4).
-#[derive(Debug, Clone, Copy)]
-enum Quantum {
-    Int(IntRepr),
-    Float(FloatRepr),
-}
-
-impl Quantum {
-    /// The real number the stored element denotes, in the formula's `float32`.
-    #[inline]
-    fn value(self, bits: u64) -> f32 {
-        match self {
-            // Exact for every MXFP integer storage type: `int8` and `int4` magnitudes are
-            // far below `float32`'s 24 significand bits.
-            Quantum::Int(repr) => repr.decode(bits) as f32,
-            // Exact likewise: every MXFP float storage type is a subset of `float32`,
-            // NaN and infinity included.
-            Quantum::Float(repr) => repr.decode(bits) as f32,
-        }
-    }
-
-    /// Whether this storage can hold a NaN, which is the only way an MXFP tensor's
-    /// dequantized value becomes one.
-    fn has_nan(self) -> bool {
-        match self {
-            Quantum::Int(_) => false,
-            Quantum::Float(repr) => repr.has_nan,
-        }
-    }
-}
-
 /// Which parameters govern which element.
 #[derive(Debug, Clone)]
 enum Params {
@@ -107,50 +65,16 @@ enum Params {
     /// `axis` (per-channel), or one per block of `block_size` along it (per-block affine,
     /// NF4, MXFP).
     ///
-    /// Per-channel is the degenerate case of the same arithmetic — `block_size = 1` with
-    /// no contribution from any other axis — which is why there is one arm here and not
-    /// two. `quantization/per-block-affine.md § Block Layout` defines the block index as
-    /// `outer * num_blocks_per_axis + floor(i_axis / block_size)` with `outer` the
-    /// row-major index over the remaining dimensions, and `strides` is that `outer`
-    /// factored per axis so the slot is one fold and one division.
+    /// Which slot an index falls in is [`SlotMap`]'s, which both directions share.
     Indexed {
-        axis: usize,
-        block_size: u64,
-        strides: Vec<u64>,
-        /// Parameter entries, which both arrays have exactly one of.
-        count: u64,
+        /// The index-to-slot map, shared with the quantize direction so that the two
+        /// cannot disagree about which scale governs which element.
+        slots: SlotMap,
         scale: ScaleArray,
         /// Absent for a symmetric scheme, whose zero point is implicitly zero, and for
         /// NF4 and MXFP, which have none at all.
         zero_point: Option<ZeroPointArray>,
     },
-}
-
-/// How a scheme groups elements onto parameter slots — the two shapes the specification
-/// defines, and the only difference between them: whether an element's *other* axes move
-/// the slot.
-///
-/// Kept as a named choice rather than as a `block_size` of 1, which would be the same
-/// arithmetic by accident: every block scheme's minimum `block_size` is at least 2, so
-/// "one element per block" is unsayable in the format and a reader that inferred
-/// per-channel from it would be relying on that.
-#[derive(Debug, Clone, Copy)]
-enum Grouping {
-    /// One slot per index along the quantized axis (per-channel affine).
-    Channel,
-    /// One slot per block of this many elements along it, at every outer position
-    /// (per-block affine, NF4, MXFP).
-    Blocks(u64),
-}
-
-impl Grouping {
-    /// Elements per slot along the quantized axis.
-    const fn block_size(self) -> u64 {
-        match self {
-            Grouping::Channel => 1,
-            Grouping::Blocks(size) => size,
-        }
-    }
 }
 
 /// Where a scale array sits, and how one of its entries is stored.
@@ -573,10 +497,9 @@ impl Dequant {
     /// keeps true on every call.
     pub(crate) fn validate_values(&self, buffers: &[&[u8]]) -> Result<()> {
         let Params::Indexed {
-            count,
+            slots,
             scale,
             zero_point,
-            ..
         } = &self.params
         else {
             // A per-tensor scale and zero point are descriptor fields, validated by
@@ -586,7 +509,7 @@ impl Dequant {
         };
 
         let scales = array_bytes(buffers, scale.buffer, Role::Scale, scale.end())?;
-        for slot in 0..*count {
+        for slot in 0..slots.count() {
             let invalid = match scale.entry {
                 // `0x00` and `0xFF` are reserved NaN patterns of `float8_e8m0`, and MXFP
                 // forbids both in a scale buffer (`mxfp.md`, OCP MX v1.0 § 5.6). Checked
@@ -627,7 +550,7 @@ impl Dequant {
             Role::ZeroPoint,
             zero_point.end(),
         )?;
-        for slot in 0..*count {
+        for slot in 0..slots.count() {
             let value = zero_point.read(buffers, slot);
             if value < storage.min() || value > storage.max() {
                 return Err(Error::InvalidQuantizationParameter {
@@ -672,20 +595,6 @@ impl Dequant {
     }
 }
 
-/// The parameter slot logical index `idx` falls in.
-///
-/// `quantization/per-block-affine.md § Block Layout`'s
-/// `outer * num_blocks_per_axis + floor(i_axis / block_size)`, with `outer`'s row-major
-/// multipliers folded into `strides` — zero for every axis of a per-channel scheme, whose
-/// slot is the index along its axis alone.
-#[inline]
-fn slot_of(axis: usize, block_size: u64, strides: &[u64], idx: &[u64]) -> u64 {
-    idx.iter()
-        .zip(strides.iter())
-        .fold(0u64, |acc, (&i, &stride)| acc + i * stride)
-        + idx[axis] / block_size
-}
-
 /// Which of a scheme's two parameter arrays a check is about, so a refusal names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -714,14 +623,11 @@ impl Params {
         match self {
             Params::Tensor { scale, zero_point } => (*scale, *zero_point),
             Params::Indexed {
-                axis,
-                block_size,
-                strides,
+                slots,
                 scale,
                 zero_point,
-                ..
             } => {
-                let slot = slot_of(*axis, *block_size, strides, idx);
+                let slot = slots.slot(idx);
                 (
                     scale.read(buffers, slot),
                     zero_point.map_or(0, |zp| zp.read(buffers, slot)),
@@ -730,7 +636,7 @@ impl Params {
         }
     }
 
-    /// The buffer-backed arm, with the block arithmetic factored per axis.
+    /// The buffer-backed arm: the shared slot map, plus where each array sits.
     fn indexed(
         shape: &Shape,
         axis: usize,
@@ -739,45 +645,8 @@ impl Params {
         scale_buffer: u32,
         zero_point_buffer: Option<u32>,
     ) -> Result<Self> {
-        let dims = shape.dims();
-        let block_size = grouping.block_size();
-        let mut strides = vec![0u64; dims.len()];
-        if let Grouping::Blocks(_) = grouping {
-            // `outer` is the row-major index over every dimension but `axis`, and a block
-            // slot is `outer * num_blocks_per_axis + i_axis / block_size`. Folding
-            // `num_blocks_per_axis` into each axis's own multiplier turns that into one
-            // dot product plus one division, with the quantized axis contributing nothing
-            // to the first term.
-            let mut running = dims[axis].div_ceil(block_size);
-            for k in (0..dims.len()).rev() {
-                if k == axis {
-                    continue;
-                }
-                strides[k] = running;
-                running = running.saturating_mul(dims[k]);
-            }
-        }
-        // Each scheme's § Referenced Buffers states this number, and it is **not** derived
-        // from the index space: a per-channel array holds one entry per index along its
-        // axis whatever the other axes are, so a tensor with an empty *other* axis has no
-        // elements and still declares its scales. A block array multiplies by those other
-        // axes, which is what makes ADR-007's empty-axis waiver — zero blocks, zero-byte
-        // buffers — fall out rather than need a case.
-        //
-        // That every index maps inside this count is the invariant the reads rely on, and
-        // it is asserted as a test over the same `strides` rather than used as the
-        // definition here: deriving the length from the largest slot got the per-channel
-        // empty-axis case wrong in exactly the direction that refuses a conforming
-        // descriptor.
-        let count = match grouping {
-            Grouping::Channel => dims[axis],
-            Grouping::Blocks(size) => dims[axis].div_ceil(size).saturating_mul(
-                dims.iter()
-                    .enumerate()
-                    .filter(|&(k, _)| k != axis)
-                    .fold(1u64, |acc, (_, &d)| acc.saturating_mul(d)),
-            ),
-        };
+        let slots = SlotMap::new(shape.dims(), axis, grouping);
+        let count = slots.count();
         // Both spans are derived here, under a check: a shape may declare a parameter
         // count whose byte span this host cannot address — and the planner reaches this
         // *before* it proves the tensor's own addresses representable, so there is no
@@ -801,10 +670,7 @@ impl Params {
             });
         }
         Ok(Params::Indexed {
-            axis,
-            block_size,
-            strides,
-            count,
+            slots,
             scale: ScaleArray {
                 buffer: scale_buffer as usize,
                 base: 0,
@@ -930,208 +796,11 @@ fn declares(
     })
 }
 
-/// How a scheme reads one stored quantum, from the scheme and the storage type together.
-///
-/// Fallible rather than total, and the error is the same one
-/// [`QuantizationDescriptor::is_valid_storage_type`] raises: that check has already passed
-/// when this runs, so the arms below cannot fail — but saying so with an error rather than
-/// a panic is what keeps the two lists' agreement a fact to be rechecked instead of an
-/// assumption to be crashed on.
-fn quantum_of(scheme: &QuantizationDescriptor, storage: ElementType) -> Result<Kind> {
-    let form = value_form(storage);
-    let kind = match (scheme, form) {
-        (
-            QuantizationDescriptor::PerTensorAffine(_)
-            | QuantizationDescriptor::PerChannelAffine(_)
-            | QuantizationDescriptor::PerBlockAffine(_),
-            Some(ValueForm::Int(repr)),
-        ) => Kind::Affine(repr),
-        // NF4's storage is `uint4`, and the code is an index rather than a number — the
-        // grid is what gives it a value, so no integer form is needed.
-        (QuantizationDescriptor::Nf4(_), Some(ValueForm::Int(_))) => Kind::Nf4,
-        (QuantizationDescriptor::Mxfp(_), Some(ValueForm::Int(repr))) => {
-            Kind::Mxfp(Quantum::Int(repr))
-        }
-        (QuantizationDescriptor::Mxfp(_), Some(ValueForm::Float { repr, .. })) => {
-            Kind::Mxfp(Quantum::Float(repr))
-        }
-        _ => return Err(invalid_storage(scheme, storage)),
-    };
-    Ok(kind)
-}
-
-/// The float form of a `scale_type_tag`.
-///
-/// `float32` for per-tensor and per-channel affine, which this version of the
-/// specification locks to it, and one of `float16`, `bfloat16` or `float32` for per-block
-/// affine — a set `hurray-core` enforces when the scheme decodes, which is why the error
-/// here is unreachable rather than a case a caller meets.
-fn scale_repr(scale_type: ElementType) -> Result<FloatRepr> {
-    match value_form(scale_type) {
-        Some(ValueForm::Float { repr, .. }) => Ok(repr),
-        _ => Err(hurray_core::Error::InvalidQuantization(format!(
-            "element type {scale_type} is not a scale type any quantization scheme defines"
-        ))
-        .into()),
-    }
-}
-
-/// The error a storage type the scheme does not permit raises.
-fn invalid_storage(scheme: &QuantizationDescriptor, storage: ElementType) -> Error {
-    hurray_core::Error::InvalidQuantization(format!(
-        "element type {storage} is not a valid storage type for quantization scheme \
-         0x{:02X}",
-        scheme.scheme_tag().tag()
-    ))
-    .into()
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `per-block-affine.md § Block Layout`, evaluated the way it is written: `outer` is
-    /// the row-major index over every dimension but `axis`, formed here with its own loop
-    /// rather than with the folded multipliers under test.
-    fn block_index(dims: &[u64], axis: usize, block_size: u64, idx: &[u64]) -> u64 {
-        let mut outer = 0u64;
-        for (k, (&i, &d)) in idx.iter().zip(dims.iter()).enumerate() {
-            if k == axis {
-                continue;
-            }
-            outer = outer * d + i;
-        }
-        outer * dims[axis].div_ceil(block_size) + idx[axis] / block_size
-    }
-
-    fn indexed(dims: Vec<u64>, axis: usize, grouping: Grouping) -> Params {
-        indexed_or_err(dims, axis, grouping).expect("a span this host can address")
-    }
-
-    fn indexed_or_err(dims: Vec<u64>, axis: usize, grouping: Grouping) -> Result<Params> {
-        Params::indexed(
-            &Shape::new(dims).unwrap(),
-            axis,
-            grouping,
-            ScaleEntry::Float(FloatRepr::F32),
-            1,
-            None,
-        )
-    }
-
-    fn parts(params: &Params) -> (usize, u64, Vec<u64>, u64) {
-        match params {
-            Params::Indexed {
-                axis,
-                block_size,
-                strides,
-                count,
-                ..
-            } => (*axis, *block_size, strides.clone(), *count),
-            Params::Tensor { .. } => panic!("an indexed scheme"),
-        }
-    }
-
-    /// The folded multipliers compute the specification's block index, for every index of
-    /// a rank-3 tensor and for every axis — including the two where `outer` skips a
-    /// dimension in the middle and at the end.
-    #[test]
-    fn the_folded_strides_compute_the_specification_s_block_index() {
-        let dims = vec![3u64, 5, 4];
-        for axis in 0..3usize {
-            for block_size in [2u64, 4] {
-                if block_size > dims[axis] {
-                    continue;
-                }
-                let params = indexed(dims.clone(), axis, Grouping::Blocks(block_size));
-                let (_, _, strides, _) = parts(&params);
-                for i in 0..dims[0] {
-                    for j in 0..dims[1] {
-                        for k in 0..dims[2] {
-                            let idx = [i, j, k];
-                            assert_eq!(
-                                slot_of(axis, block_size, &strides, &idx),
-                                block_index(&dims, axis, block_size, &idx),
-                                "axis {axis}, block {block_size}, index {idx:?}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The entry count is the specification's `num_blocks` for a block scheme, and
-    /// `shape[axis]` for a per-channel one — which is the case the block formula's outer
-    /// factor gets wrong, since a per-channel slot ignores every other axis.
-    #[test]
-    fn the_entry_count_is_the_scheme_s_own_parameter_count() {
-        let dims = vec![3u64, 5, 4];
-        for axis in 0..3usize {
-            let (_, _, _, channels) = parts(&indexed(dims.clone(), axis, Grouping::Channel));
-            assert_eq!(channels, dims[axis], "per-channel on axis {axis}");
-
-            let (_, _, _, blocks) = parts(&indexed(dims.clone(), axis, Grouping::Blocks(2)));
-            let outer: u64 = dims
-                .iter()
-                .enumerate()
-                .filter(|&(k, _)| k != axis)
-                .map(|(_, &d)| d)
-                .product();
-            assert_eq!(
-                blocks,
-                dims[axis].div_ceil(2) * outer,
-                "per-block on axis {axis}"
-            );
-        }
-    }
-
-    /// Every index maps inside the array the count declares — the bound the parameter
-    /// reads rely on, stated over the same arithmetic that produced both.
-    #[test]
-    fn every_index_falls_inside_the_declared_parameter_array() {
-        let dims = vec![2u64, 7, 3];
-        for axis in 0..3usize {
-            for grouping in [Grouping::Channel, Grouping::Blocks(2)] {
-                let block_size = grouping.block_size();
-                let params = indexed(dims.clone(), axis, grouping);
-                let (_, _, strides, count) = parts(&params);
-                for i in 0..dims[0] {
-                    for j in 0..dims[1] {
-                        for k in 0..dims[2] {
-                            assert!(
-                                slot_of(axis, block_size, &strides, &[i, j, k]) < count,
-                                "axis {axis}, block {block_size}, index {:?}",
-                                [i, j, k]
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// An empty axis zeroes a **block** scheme's parameter count — ADR-007's waiver, which
-    /// falls out of `num_blocks` multiplying by every other axis — and a per-channel
-    /// scheme's only when the empty axis is its own. A tensor with an empty *other* axis
-    /// has no elements and still declares one scale per channel, which is what
-    /// `per-channel-affine.md § Referenced Buffers` sizes its buffer from.
-    #[test]
-    fn an_empty_axis_zeroes_a_block_count_but_not_every_channel_count() {
-        // Blocks: zero either way, whichever axis is empty.
-        let (_, _, _, count) = parts(&indexed(vec![0, 8], 1, Grouping::Blocks(4)));
-        assert_eq!(count, 0);
-        let (_, _, _, count) = parts(&indexed(vec![8, 0], 0, Grouping::Blocks(4)));
-        assert_eq!(count, 0);
-
-        // Channel: its own axis empty is zero; another axis empty is not.
-        let (_, _, _, count) = parts(&indexed(vec![3, 0], 1, Grouping::Channel));
-        assert_eq!(count, 0);
-        let (_, _, _, count) = parts(&indexed(vec![0, 3], 1, Grouping::Channel));
-        assert_eq!(count, 3);
-    }
 
     /// One scale entry is the width its `scale_type_tag` names, and a shared exponent is
     /// one byte.

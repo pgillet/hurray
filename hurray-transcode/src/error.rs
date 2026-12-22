@@ -402,6 +402,52 @@ pub enum Error {
         slot: u64,
     },
 
+    /// Supplied quantization parameters are not in the form the target scheme carries:
+    /// a single scale and zero point for a scheme whose parameters live in arrays, arrays
+    /// for per-tensor affine, or affine scales where MXFP wants shared exponents.
+    ///
+    /// A plan-time refusal about the *request*, not about the data: the shape a scheme's
+    /// parameters take is a property of the scheme alone.
+    #[error("this target's quantization scheme carries {expected}")]
+    QuantizationParameterShape {
+        /// What the scheme carries, so a caller can see what to send instead.
+        expected: &'static str,
+    },
+
+    /// A supplied quantization-parameter array's length is not the slot count the shape
+    /// determines.
+    ///
+    /// The count is `shape[axis]` for a per-channel scheme and `num_blocks` for a block
+    /// one (`quantization/per-block-affine.md § Block Layout`), so an array of a different
+    /// length would leave some element with no parameter or carry one no element selects.
+    #[error("the {role} array holds {found} entries where this scheme needs {expected}")]
+    QuantizationParameterCount {
+        /// Which array: `"scale"` or `"zero point"`.
+        role: &'static str,
+        /// Entries the scheme's parameter count requires.
+        expected: u64,
+        /// Entries the caller supplied.
+        found: usize,
+    },
+
+    /// Deriving a scale from the data cannot place the surveyed range inside the storage
+    /// type's own range, whatever the scale.
+    ///
+    /// The one case is a symmetric scheme over unsigned storage: with the zero point
+    /// fixed at zero, every quantum is non-negative and so is every value it denotes, so
+    /// data holding a negative value has no symmetric encoding at all. An asymmetric
+    /// scheme places the range with its zero point and has no such limit.
+    #[error(
+        "a symmetric scheme over unsigned storage cannot represent the value {value} at \
+         index {index:?}, every quantum of it denoting a non-negative value"
+    )]
+    QuantizationRangeUnrepresentable {
+        /// A value the scheme cannot encode.
+        value: f64,
+        /// Where it is, in logical index order.
+        index: Vec<u64>,
+    },
+
     /// Everything `hurray-core` rejects: an invalid descriptor, an invalid layout for a
     /// shape, address arithmetic that overflows.
     #[error(transparent)]
