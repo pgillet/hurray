@@ -1,4 +1,5 @@
-//! Dequantization: a quantized tensor converted to the float values it stands for.
+//! Quantization, both directions: a quantized tensor read as the float values it stands
+//! for, and a float tensor encoded as the quanta a scheme's parameters scale.
 //!
 //! The arithmetic under test is each scheme's own § Dequantization Formula in
 //! `docs/spec/quantization/`, and these tests are written against **it**:
@@ -22,7 +23,8 @@ use hurray_core::{
     MIN_BUFFER_ALIGNMENT,
 };
 use hurray_transcode::{
-    plan, AlignedDestination, Error, Planned, ReadyPlan, RunReport, SurveyQuestion, Target,
+    plan, AlignedDestination, Error, Parameters, Planned, QuantizationScheme, ReadyPlan, RunReport,
+    SurveyQuestion, Target,
 };
 
 // ── The specification's own NF4 table, transcribed from `nf4.md § Lookup Table` ──
@@ -824,33 +826,40 @@ fn a_collapse_compares_infinities_as_the_values_they_are() {
 // ── Refusals, and data that contradicts its descriptor ────────────────────────
 
 #[test]
-fn a_partial_trailing_block_is_refused_with_the_contradiction_named() {
-    // `shape[axis] = 6` with `block_size = 4`: the specification requires a full block's
-    // storage at every outer position and the layout has nowhere to put it (#318).
-    for scheme in [
-        QuantizationDescriptor::PerBlockAffine(
-            PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
-        ),
-        QuantizationDescriptor::Nf4(Nf4::new(0, 8, 1).unwrap()),
-    ] {
-        let (dims, storage, scale_bytes) = match scheme {
-            QuantizationDescriptor::Nf4(_) => (vec![12u64], ElementType::Uint4, 2 * 4),
-            _ => (vec![6u64], ElementType::Int8, 2 * 4),
-        };
-        let source = quantized(storage, dims, &scheme, &[scale_bytes]);
-        let refused = plan(&source, &Target::element_type(ElementType::Float32)).unwrap_err();
-        assert!(
-            matches!(&refused, Error::UnsupportedConversion { reason, .. }
-                if reason.contains("partial trailing block")),
-            "got {refused:?}"
-        );
+fn a_partial_trailing_block_dequantizes_from_the_layout_s_own_addresses() {
+    // `shape[axis] = 6` with `block_size = 4`: one full block and one holding two valid
+    // elements. `quantization.md § Partial Block Policy` permits it for per-block affine
+    // and NF4, and `per-block-affine.md § Partial Trailing Blocks` settles what it costs —
+    // nothing: "a block is a group of logical indices. It imposes no storage arrangement
+    // of its own", so every element's address comes from the layout exactly as for an
+    // unquantized tensor and the partial block needs no storage beyond its valid elements.
+    //
+    // This crate refused the case while that was an open question ([#318], closed by the
+    // rule above). The scale array holds one entry per block, the partial one included.
+    let scheme = QuantizationDescriptor::PerBlockAffine(
+        PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
+    );
+    let source = quantized(ElementType::Int8, vec![6], &scheme, &[2 * 4]);
+    let data = [1i8, 2, 3, 4, 5, 6].map(|q| q as u8);
+    let scales = f32_bytes(&[2.0, 10.0]);
+
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&data, &scales],
+    );
+    // The first four elements take block 0's scale and the last two block 1's, with no
+    // gap between them: `[0]` through `[3]` are 2.0 times their quanta, `[4]` and `[5]`
+    // are 10.0 times theirs.
+    for (i, expected) in [2.0f32, 4.0, 6.0, 8.0, 50.0, 60.0].iter().enumerate() {
+        assert_eq!(f32_at(&out, i), *expected, "element {i}");
     }
 }
 
 #[test]
-fn a_whole_block_axis_is_what_makes_the_same_scheme_convertible() {
-    // The companion to the refusal above: eight elements in blocks of four is the case the
-    // two readings of § Padding agree on, and it converts.
+fn a_whole_block_axis_dequantizes_block_by_block() {
+    // The companion to the partial case above: eight elements in blocks of four, where
+    // every block is full.
     let scheme = QuantizationDescriptor::PerBlockAffine(
         PerBlockAffine::new_symmetric(0, 4, 1, ElementType::Float32).unwrap(),
     );
@@ -1294,4 +1303,531 @@ fn collapsed_row(data: &[u8], scales: &[u8]) -> Vec<f32> {
     // The cover is one row of two: a collapsed axis writes each repeat once.
     assert_eq!(ready.destinations(0)[0].byte_size, 2 * 4);
     (0..2).map(|i| f32_at(&out, i)).collect()
+}
+
+// ── Quantization: the forward direction ───────────────────────────────────────
+//
+// The specification states no forward formula — none of the five scheme sections has one
+// ([#335](https://github.com/pgillet/hurray/issues/335)) — so these tests are written
+// against the two rules it *does* state and against ADR-044 § 15, which pins the rest:
+//
+// - **The round trip is the oracle.** A quantum is checked by dequantizing it through the
+//   same scheme's own § Dequantization Formula, which the format does state and which the
+//   tests above cover independently. An encoder checked only against itself proves nothing.
+// - **A derived plan is asserted to clip nothing**, which is ADR-044 § 9's guarantee and
+//   the reason the derivation verifies rather than argues.
+// - **A supplied plan is asserted to clip and to say so**, because unobservable clipping
+//   is the failure § 9 exists to prevent.
+
+/// Allocates every destination a plan published and runs it, returning them in
+/// buffer-table order: the data buffer, then the scheme's parameter buffers.
+fn run_all(ready: &ReadyPlan, buffers: &[&[u8]]) -> (Vec<Vec<u8>>, RunReport) {
+    let mut allocated: Vec<AlignedDestination> = ready
+        .destinations(0)
+        .iter()
+        .map(|&d| AlignedDestination::for_destination(d).unwrap())
+        .collect();
+    let mut slices: Vec<&mut [u8]> = allocated
+        .iter_mut()
+        .map(AlignedDestination::as_mut_slice)
+        .collect();
+    let report = ready
+        .run(&[buffers], &mut [slices.as_mut_slice()])
+        .expect("validated destinations");
+    drop(slices);
+    (
+        allocated.iter().map(|d| d.as_slice().to_vec()).collect(),
+        report,
+    )
+}
+
+/// An unquantized row-major `float32` tensor.
+fn float_source(dims: Vec<u64>) -> TensorDescriptor {
+    let shape = Shape::new(dims).unwrap();
+    let byte_size = buffer_size_bytes(ElementType::Float32, shape.element_count().unwrap());
+    TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Float32,
+        shape,
+        0,
+        LayoutDescriptor::RowMajor,
+        vec![BufferHandle::new(
+            byte_size,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+/// Quantizes `values` and dequantizes the result back to `float32`, returning what came
+/// back along with the run's report.
+///
+/// The second half is the oracle: it is the specification's own dequantization formula,
+/// planned from the descriptor the quantization published, so an encoder that wrote the
+/// wrong quantum or the wrong scale cannot agree with it.
+fn round_trip(values: &[f32], dims: Vec<u64>, target: &Target) -> (Vec<f32>, RunReport) {
+    let source = float_source(dims);
+    let data = f32_bytes(values);
+    let forward = ready(&source, target, &[&data]);
+    let (out, report) = run_all(&forward, &[&data]);
+    let quantized = &forward.outputs()[0];
+
+    let views: Vec<&[u8]> = out.iter().map(Vec::as_slice).collect();
+    let back = ready(
+        quantized,
+        &Target::element_type(ElementType::Float32),
+        &views,
+    );
+    let floats = run(&back, &views).0;
+    let count = values.len();
+    ((0..count).map(|i| f32_at(&floats, i)).collect(), report)
+}
+
+/// The largest error a scheme may introduce for a value, given the scale governing it:
+/// half a quantum, which is what round-to-nearest means.
+fn half_a_quantum(scale: f32) -> f32 {
+    scale / 2.0
+}
+
+#[test]
+fn per_tensor_affine_round_trips_within_half_a_quantum() {
+    let values = [-1.0f32, -0.25, 0.0, 0.5, 1.0, 0.125, -0.875, 0.333];
+    for symmetric in [true, false] {
+        for storage in [ElementType::Int8, ElementType::Uint8] {
+            if symmetric && storage == ElementType::Uint8 {
+                // A symmetric scheme over unsigned storage denotes no negative value, and
+                // the derivation refuses rather than clamping. Asserted on its own below.
+                continue;
+            }
+            let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric })
+                .with_element_type(storage);
+            let (back, report) = round_trip(&values, vec![8], &target);
+            assert_eq!(
+                report.saturated_elements(),
+                0,
+                "a derived scale clipped, which ADR-044 § 9 forbids"
+            );
+            // The scale is the range's width over the storage range's, so half a quantum
+            // is bounded by the width over twice that count.
+            let tolerance = half_a_quantum(2.0 / 254.0) + f32::EPSILON;
+            for (value, got) in values.iter().zip(back.iter()) {
+                assert!(
+                    (value - got).abs() <= tolerance,
+                    "{storage} symmetric={symmetric}: {value} came back as {got}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn per_channel_affine_quantizes_each_channel_against_its_own_scale() {
+    // Two channels of wildly different magnitude, which is what per-channel exists for: a
+    // single tensor-wide scale would quantize the second row to almost nothing.
+    let values = [1000.0f32, -500.0, 250.0, 0.001, -0.002, 0.0005];
+    let target = Target::quantization(QuantizationScheme::PerChannelAffine {
+        axis: 0,
+        symmetric: true,
+    })
+    .with_element_type(ElementType::Int8);
+    let (back, report) = round_trip(&values, vec![2, 3], &target);
+    assert_eq!(report.saturated_elements(), 0);
+
+    // Each row within half a quantum *of its own row's* scale, which is the property a
+    // tensor-wide scale would not have.
+    for (row, &absmax) in [1000.0f32, 0.002].iter().enumerate() {
+        let tolerance = half_a_quantum(absmax / 127.0) * 1.01;
+        for column in 0..3 {
+            let i = row * 3 + column;
+            assert!(
+                (values[i] - back[i]).abs() <= tolerance,
+                "row {row}: {} came back as {}",
+                values[i],
+                back[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn the_output_carries_its_scheme_and_the_buffers_that_scheme_references() {
+    let values: Vec<f32> = (0..8).map(|i| i as f32).collect();
+    let source = float_source(vec![2, 4]);
+    let data = f32_bytes(&values);
+
+    // Asymmetric per-block: three buffers — data, scales, zero points — at the indices
+    // `quantization.md § Buffer Table Placement Rules` fixes.
+    let target = Target::quantization(QuantizationScheme::PerBlockAffine {
+        axis: 1,
+        block_size: 2,
+        symmetric: false,
+        scale_type: ElementType::Float32,
+    })
+    .with_element_type(ElementType::Int8);
+    let ready = ready(&source, &target, &[&data]);
+    let out = &ready.outputs()[0];
+    assert_eq!(out.element_type, ElementType::Int8);
+    assert_eq!(out.buffers.len(), 3);
+    // Four blocks: two per row, at two outer positions.
+    assert_eq!(out.buffers[1].byte_size(), 4 * 4);
+    assert_eq!(out.buffers[2].byte_size(), 4 * 4);
+    let (scheme, _) = QuantizationDescriptor::decode(out.quantization.as_ref().unwrap()).unwrap();
+    let QuantizationDescriptor::PerBlockAffine(q) = scheme else {
+        panic!("the scheme the target asked for")
+    };
+    assert_eq!(q.scale_buffer_index(), 1);
+    assert_eq!(q.zero_point_buffer_index(), Some(2));
+    assert!(!q.is_symmetric());
+
+    // And the run fills all three.
+    let (buffers, _) = run_all(&ready, &[&data]);
+    assert_eq!(buffers.len(), 3);
+    assert_eq!(buffers[1].len(), 16);
+    assert_ne!(buffers[1], vec![0u8; 16], "the scales were never written");
+}
+
+#[test]
+fn a_symmetric_scheme_has_no_zero_point_buffer() {
+    let source = float_source(vec![4]);
+    let target = Target::quantization(QuantizationScheme::PerChannelAffine {
+        axis: 0,
+        symmetric: true,
+    })
+    .with_element_type(ElementType::Int8);
+    let data = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+    let ready = ready(&source, &target, &[&data]);
+    assert_eq!(ready.outputs()[0].buffers.len(), 2);
+    assert_eq!(ready.destinations(0).len(), 2);
+}
+
+#[test]
+fn nf4_round_trips_onto_its_own_grid() {
+    // One block of eight, whose absolute maximum is 2.0: every value should come back as
+    // 2.0 times a grid entry.
+    let values = [2.0f32, -2.0, 0.0, 1.0, -0.5, 0.25, 1.5, -1.25];
+    let target = Target::quantization(QuantizationScheme::Nf4 {
+        axis: 0,
+        block_size: 8,
+    })
+    .with_element_type(ElementType::Uint4);
+    let (back, report) = round_trip(&values, vec![8], &target);
+    assert_eq!(report.saturated_elements(), 0, "NF4 cannot clip");
+    for (value, got) in values.iter().zip(back.iter()) {
+        let nearest = NF4_LEVELS
+            .iter()
+            .map(|level| level * 2.0)
+            .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+            .unwrap();
+        assert_eq!(*got, nearest, "{value} came back as {got}");
+    }
+    // The endpoints are exact: the grid's own ±1.0 times the block's absolute maximum.
+    assert_eq!(back[0], 2.0);
+    assert_eq!(back[1], -2.0);
+    assert_eq!(back[2], 0.0);
+}
+
+#[test]
+fn mxfp_round_trips_through_a_shared_exponent() {
+    let values = [1.0f32, 2.0, 4.0, 0.5, -1.0, -2.0, 3.0, 0.25];
+    let values: Vec<f32> = values.iter().cycle().take(16).copied().collect();
+    let target = Target::quantization(QuantizationScheme::Mxfp {
+        axis: 0,
+        block_size: 16,
+    })
+    .with_element_type(ElementType::Float8E4M3);
+    let (back, report) = round_trip(&values, vec![16], &target);
+    assert_eq!(report.saturated_elements(), 0);
+    // Every value here is a power of two or a small multiple of one, and `float8_e4m3`
+    // holds three significand bits, so the block's shared exponent reproduces them all
+    // exactly.
+    for (value, got) in values.iter().zip(back.iter()) {
+        assert_eq!(value, got, "{value} came back as {got}");
+    }
+}
+
+#[test]
+fn supplied_parameters_saturate_and_the_run_says_how_often() {
+    // A deliberately narrow range: a percentile calibration that clips its outliers.
+    let values = [0.0f32, 0.5, 1.0, 10.0, -10.0, 0.25];
+    let source = float_source(vec![6]);
+    let data = f32_bytes(&values);
+    let target = Target::quantization_with_parameters(
+        QuantizationScheme::PerTensorAffine { symmetric: true },
+        Parameters::Tensor {
+            scale: 1.0 / 127.0,
+            zero_point: 0,
+        },
+    )
+    .with_element_type(ElementType::Int8);
+
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+    else {
+        panic!("every quantization surveys for non-finite values")
+    };
+    // Supplied parameters need no derivation: the only question is the one every scheme
+    // asks.
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::NonFiniteValues {
+            nan: true,
+            infinity: true
+        }]
+    );
+    let ready = survey.survey(&[&[&data]]).expect("finite values");
+    let (_, report) = run_all(&ready, &[&data]);
+    // The two values outside ±1.0, and only those: 1.0 itself maps to exactly 127, which
+    // is representation and not clipping.
+    assert_eq!(report.saturated_elements(), 2);
+    assert_eq!(report.elements_written(), 6);
+}
+
+#[test]
+fn a_derived_plan_surveys_even_when_nothing_else_needs_establishing() {
+    // An empty tensor: no value can be a NaN, so the usual question is already answered —
+    // and the parameters still have to come from somewhere.
+    let source = float_source(vec![0]);
+    let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+        .with_element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+    else {
+        panic!("a derived quantization always surveys")
+    };
+    assert_eq!(
+        survey.questions(),
+        [SurveyQuestion::DerivedQuantizationParameters]
+    );
+    // Per-tensor affine's parameters are descriptor fields, so there is no descriptor to
+    // publish until they exist.
+    assert!(survey.outputs().is_none());
+    // The destinations are published either way: a slot count is a function of the shape.
+    assert_eq!(survey.destinations(0)[0].byte_size, 0);
+
+    let ready = survey.survey(&[&[&[]]]).expect("an empty tensor");
+    let out = &ready.outputs()[0];
+    let (scheme, _) = QuantizationDescriptor::decode(out.quantization.as_ref().unwrap()).unwrap();
+    let QuantizationDescriptor::PerTensorAffine(q) = scheme else {
+        panic!("per-tensor affine")
+    };
+    // `quantization.md` requires a finite non-zero scale, and an empty tensor is an
+    // ordinary tensor.
+    assert!(q.scale().is_finite() && q.scale() != 0.0);
+}
+
+#[test]
+fn a_buffered_scheme_publishes_its_descriptor_before_the_survey() {
+    // Only per-tensor affine's descriptor depends on the data. A per-channel descriptor is
+    // determined by the shape and the request, with only its buffers' contents left over.
+    let source = float_source(vec![3, 2]);
+    let target = Target::quantization(QuantizationScheme::PerChannelAffine {
+        axis: 0,
+        symmetric: true,
+    })
+    .with_element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+    else {
+        panic!("a derived quantization always surveys")
+    };
+    let outputs = survey
+        .outputs()
+        .expect("a scheme whose parameters are buffers");
+    assert_eq!(outputs[0].buffers.len(), 2);
+    assert_eq!(outputs[0].buffers[1].byte_size(), 3 * 4);
+}
+
+#[test]
+fn quantizing_drops_the_source_s_statistics() {
+    let mut source = float_source(vec![4]);
+    source.statistics = Some(Statistics {
+        computed_mask: StatisticsMask(StatisticsMask::VALUE_RANGE_VALID),
+        nnz: 0,
+        sparsity_ratio: 0.0,
+        value_min: -1.0,
+        value_max: 1.0,
+        value_abs_max: 1.0,
+        value_mean: 0.0,
+        value_stddev: 0.0,
+        nm_n: 0,
+        nm_m: 0,
+        has_nan: false,
+        has_inf: false,
+    });
+    let data = f32_bytes(&[-1.0, 0.0, 0.5, 1.0]);
+    let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+        .with_element_type(ElementType::Int8);
+    let ready = ready(&source, &target, &[&data]);
+    // ADR-044 § 7: a plan with a target-declared loss clears the section rather than
+    // carrying a bound, `metadata.md` having no encoding for "approximately".
+    assert!(ready.outputs()[0].statistics.is_none());
+}
+
+#[test]
+fn a_non_finite_value_refuses_every_scheme() {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let source = float_source(vec![4]);
+        let data = f32_bytes(&[1.0, value, 0.5, 0.25]);
+        let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+            .with_element_type(ElementType::Int8);
+        let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+        else {
+            panic!("a quantization surveys")
+        };
+        let refused = survey.survey(&[&[&data]]).expect_err("a non-finite value");
+        let named = matches!(
+            &refused,
+            Error::NonFiniteNotRepresentable { index, .. } if index == &vec![1]
+        );
+        assert!(
+            named,
+            "{value} was not refused at its own index: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn requantizing_is_refused_and_says_what_to_do_instead() {
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(0.5, 0).unwrap());
+    let source = quantized(ElementType::Int8, vec![4], &scheme, &[]);
+    let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+        .with_element_type(ElementType::Int8);
+    let refused = plan(&source, &target).expect_err("a quantized source");
+    assert!(matches!(refused, Error::UnsupportedConversion { .. }));
+}
+
+#[test]
+fn quantizing_without_a_storage_type_is_refused() {
+    let source = float_source(vec![4]);
+    let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true });
+    let refused = plan(&source, &target).expect_err("no storage type");
+    assert!(matches!(refused, Error::UnsupportedConversion { .. }));
+}
+
+#[test]
+fn a_storage_type_the_scheme_forbids_is_refused() {
+    let source = float_source(vec![8]);
+    // NF4's storage is `uint4` and nothing else (`nf4.md § Valid Storage Types`).
+    let target = Target::quantization(QuantizationScheme::Nf4 {
+        axis: 0,
+        block_size: 8,
+    })
+    .with_element_type(ElementType::Int8);
+    assert!(plan(&source, &target).is_err());
+}
+
+#[test]
+fn supplied_parameters_of_the_wrong_count_are_refused_at_plan_time() {
+    let source = float_source(vec![3, 2]);
+    let target = Target::quantization_with_parameters(
+        QuantizationScheme::PerChannelAffine {
+            axis: 0,
+            symmetric: true,
+        },
+        // Three channels, two scales.
+        Parameters::PerSlot {
+            scales: vec![1.0, 1.0],
+            zero_points: Vec::new(),
+        },
+    )
+    .with_element_type(ElementType::Int8);
+    let refused = plan(&source, &target).expect_err("two scales for three channels");
+    assert!(matches!(
+        refused,
+        Error::QuantizationParameterCount {
+            expected: 3,
+            found: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn supplied_parameters_in_the_wrong_form_are_refused_at_plan_time() {
+    let source = float_source(vec![16]);
+    let target = Target::quantization_with_parameters(
+        QuantizationScheme::Mxfp {
+            axis: 0,
+            block_size: 16,
+        },
+        // MXFP carries shared-exponent bytes, not affine scales.
+        Parameters::PerSlot {
+            scales: vec![1.0],
+            zero_points: Vec::new(),
+        },
+    )
+    .with_element_type(ElementType::Float8E4M3);
+    let refused = plan(&source, &target).expect_err("affine scales for MXFP");
+    assert!(matches!(refused, Error::QuantizationParameterShape { .. }));
+}
+
+#[test]
+fn a_partial_trailing_block_quantizes_for_the_schemes_that_permit_one() {
+    // Five elements in blocks of four: one full block and one partial, which
+    // `quantization.md § Partial Block Policy` permits for per-block affine and NF4. The
+    // scale array holds one entry per block, the partial one included.
+    let values = [1.0f32, -1.0, 0.5, -0.5, 8.0];
+    let target = Target::quantization(QuantizationScheme::PerBlockAffine {
+        axis: 0,
+        block_size: 4,
+        symmetric: true,
+        scale_type: ElementType::Float32,
+    })
+    .with_element_type(ElementType::Int8);
+    let (back, report) = round_trip(&values, vec![5], &target);
+    assert_eq!(report.saturated_elements(), 0);
+    // The partial block has its own scale, derived from its own single value — so that
+    // value comes back as itself rather than crushed by the first block's scale, which
+    // would have quantized 8.0 against a range eight times too small.
+    //
+    // Within half a quantum of *its own* scale rather than exactly: a derived scale is
+    // rounded away from zero so that the endpoint cannot clip (ADR-044 § 9), which costs
+    // the endpoint one ulp of the scale in the other direction. Reproducing it exactly and
+    // never clipping are not both available in `float32`.
+    assert!(
+        (back[4] - 8.0).abs() <= half_a_quantum(8.0 / 127.0) * 1.01,
+        "the partial block's own value came back as {}",
+        back[4]
+    );
+    for (value, got) in values.iter().zip(back.iter()).take(4) {
+        assert!((value - got).abs() <= half_a_quantum(1.0 / 127.0) * 1.01);
+    }
+}
+
+#[test]
+fn mxfp_refuses_a_partial_trailing_block() {
+    // MXFP permits none: every block along the axis must be full (`mxfp.md § Validity
+    // Constraints`), and the refusal is the scheme's own rather than this crate's.
+    let source = float_source(vec![20]);
+    let target = Target::quantization(QuantizationScheme::Mxfp {
+        axis: 0,
+        block_size: 16,
+    })
+    .with_element_type(ElementType::Float8E4M3);
+    assert!(plan(&source, &target).is_err());
+}
+
+#[test]
+fn a_quantization_composes_with_a_layout_change_in_one_pass() {
+    let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let source = float_source(vec![2, 3]);
+    let data = f32_bytes(&values);
+    let target = Target::layout(LayoutDescriptor::ColMajor)
+        .with_element_type(ElementType::Int8)
+        .with_quantization(QuantizationScheme::PerTensorAffine { symmetric: true });
+    let ready = ready(&source, &target, &[&data]);
+    assert_eq!(ready.outputs()[0].layout, LayoutDescriptor::ColMajor);
+
+    let (buffers, _) = run_all(&ready, &[&data]);
+    // Column-major order, so the quanta ascend down each column: the largest value is
+    // element [1, 2], which is the last of the column-major traversal.
+    let quanta: Vec<i8> = buffers[0].iter().map(|&b| b as i8).collect();
+    assert_eq!(quanta.len(), 6);
+    assert_eq!(quanta[5], 127, "6.0 is the tensor's absolute maximum");
+    assert_eq!(quanta[0], (127.0f32 / 6.0).round_ties_even() as i8);
 }

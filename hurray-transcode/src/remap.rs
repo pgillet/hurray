@@ -74,6 +74,7 @@ use crate::cast::{Cast, Gate, Refused};
 use crate::dequant::Dequant;
 use crate::dest::DestinationBytes;
 use crate::packed;
+use crate::quant::{Encoding, Quant, ValueRange, Values};
 use crate::width::ElementWidth;
 use crate::{Error, Result, RunReport};
 
@@ -730,6 +731,9 @@ pub(crate) enum Work {
     /// Each stored quantum is read as the value its quantization scheme says it stands
     /// for (`quantization.md`).
     Dequantize(Dequant),
+    /// Each value is encoded as the quantum its target scheme's parameters scale
+    /// (ADR-044 § 15).
+    Quantize(Quant),
 }
 
 impl Work {
@@ -739,6 +743,7 @@ impl Work {
             Work::Move => src_width,
             Work::Cast(cast) => cast.dst_storage().width(),
             Work::Dequantize(dequant) => dequant.dst_storage().width(),
+            Work::Quantize(quant) => quant.dst_storage().width(),
         }
     }
 
@@ -749,6 +754,7 @@ impl Work {
             Work::Move => true,
             Work::Cast(cast) => cast.is_exact(),
             Work::Dequantize(dequant) => dequant.is_exact(),
+            Work::Quantize(quant) => quant.is_exact(),
         }
     }
 
@@ -769,6 +775,12 @@ impl Work {
         match self {
             Work::Move | Work::Cast(_) => false,
             Work::Dequantize(dequant) => dequant.value_depends_on_index(),
+            // A quantization's parameters are selected by the index for every scheme but
+            // per-tensor affine, exactly as a dequantization's are — and the consequence
+            // runs the other way: two source elements with the same value quantize to
+            // different quanta in different blocks, so collapsing an axis over them is not
+            // value-preserving either.
+            Work::Quantize(quant) => quant.value_depends_on_index(),
         }
     }
 }
@@ -779,8 +791,9 @@ impl Work {
 /// survey over a large tensor should not re-examine it per element.
 #[derive(Clone, Copy)]
 enum Probe<'a> {
-    /// A cast's gate tests the stored bits, one test per component.
-    Cast(crate::cast::Storage, u32),
+    /// A cast's or a quantization's gate tests the **source's** stored bits, one test per
+    /// component.
+    Stored(crate::cast::Storage, u32),
     /// A dequantization's gate tests the value its formula computed.
     Dequantize(&'a Dequant),
 }
@@ -790,7 +803,7 @@ impl Probe<'_> {
     /// never complex, no scheme admitting a complex storage type.
     const fn components(self) -> u32 {
         match self {
-            Probe::Cast(_, components) => components,
+            Probe::Stored(_, components) => components,
             Probe::Dequantize(_) => 1,
         }
     }
@@ -976,6 +989,23 @@ impl Remap {
         &self.work
     }
 
+    /// This remap with a different leaf, which is how a survey installs the parameters a
+    /// derived quantization could not have at plan time.
+    ///
+    /// Sound only because the two leaves agree on everything the addressing was *proved*
+    /// with: a quantization's element widths come from its encoding, which the survey does
+    /// not touch, so both geometries remain the ones `Remap::new` checked. A leaf that
+    /// changed either width would need a new plan, not a new leaf.
+    pub(crate) fn with_work(mut self, work: Work) -> Self {
+        debug_assert_eq!(
+            work.dst_width(self.src.width).scale(),
+            self.dst.width.scale(),
+            "a leaf swapped for one with a different destination width"
+        );
+        self.work = work;
+        self
+    }
+
     /// What a survey must establish about this remap's values, or `None` when there is
     /// nothing to establish.
     pub(crate) fn gate(&self) -> Option<Gate> {
@@ -990,6 +1020,7 @@ impl Remap {
             Work::Move => None,
             Work::Cast(cast) => cast.gate(),
             Work::Dequantize(dequant) => dequant.gate(),
+            Work::Quantize(quant) => Some(quant.gate()),
         }
     }
 
@@ -1149,6 +1180,9 @@ impl Remap {
             (Work::Dequantize(dequant), _) => {
                 self.dequant_items(src, dst, items, dequant, src_walk, dst_walk)
             }
+            (Work::Quantize(quant), _) => {
+                self.quant_items(data, dst, items, quant, src_walk, dst_walk)
+            }
             (Work::Move, ElementWidth::Bytes(_)) => {
                 self.copy_items(data, dst, items, src_walk, dst_walk)
             }
@@ -1282,6 +1316,79 @@ impl Remap {
         }
         let bits = elements.saturating_mul(self.dst.width.scale());
         RunReport::new(elements, bits.div_ceil(8))
+    }
+
+    /// The quantization loop: one element at a time, each read as a value, divided by the
+    /// parameters its slot carries, and written as a quantum.
+    ///
+    /// The sixth path (maintenance rule 3). It keeps every obligation the others have —
+    /// each address comes from [`Remap::address_with`], and nothing spans a run — and the
+    /// parameters add none of their own: they are carried **by value** in the plan rather
+    /// than read from a buffer, so there is no array to bound and no input to validate.
+    /// What it does add is a count: an element whose quantum left the storage range was
+    /// clamped to reach it, and ADR-044 § 9 makes that observable instead of preventable.
+    fn quant_items<D: DestinationBytes, S: Walk, T: Walk>(
+        &self,
+        src: &[u8],
+        dst: &mut D,
+        items: Range<usize>,
+        quant: &Quant,
+        src_walk: S,
+        dst_walk: T,
+    ) -> RunReport {
+        let Some((start, end)) = self.item_bounds(&items) else {
+            return RunReport::default();
+        };
+        let mut idx = vec![0u64; self.out_dims.len()];
+        self.decode(start, &mut idx);
+        let mut elements = 0u64;
+        let mut saturated = 0u64;
+        for _ in start..end {
+            let src_at = self.address_with(&src_walk, &self.src, &idx);
+            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            let quantized = quant.quantize(quant.read(src, src_at), &idx);
+            quant.write(dst, dst_at, quantized.bits);
+            saturated += u64::from(quantized.saturated);
+            self.advance(&mut idx, 1);
+            elements += 1;
+        }
+        // A packed destination — `int4`/`uint4` storage, NF4's `uint4`, or MXFP's
+        // `float4_e2m1` and `float6` pair — keeps the same obligation it has for a move:
+        // its unused tail bits MUST be zero. One work item covers a packed destination, so
+        // this runs once (`Remap::new`).
+        if self.dst.width.packed().is_some() && items.end >= self.item_count {
+            packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
+        }
+        let bits = elements.saturating_mul(self.dst.width.scale());
+        RunReport::quantized(elements, bits.div_ceil(8), saturated)
+    }
+
+    /// What the data holds, per parameter slot, for a quantization whose parameters this
+    /// crate derives rather than the caller supplying them.
+    ///
+    /// A survey by ADR-044 § 4's definition: it reads payload bytes and produces facts,
+    /// never a tensor. The facts are a minimum and a maximum per slot, both associative,
+    /// so the answer does not depend on how the work was partitioned — unlike the moments
+    /// a statistics survey accumulates (§ 7).
+    ///
+    /// Reads the **cover**, as [`Remap::verify_representable`] does: an index a broadcast
+    /// collapse discards is not written, so a parameter derived from it would describe an
+    /// element the output does not have.
+    pub(crate) fn survey_ranges(&self, src: &[&[u8]], encoding: &Encoding) -> Result<Values> {
+        let slots = encoding.slot_count();
+        // One entry per slot, which is a function of the shape rather than of the data —
+        // and a shape may declare more slots than this host can hold an array for.
+        let mut ranges = vec![ValueRange::EMPTY; encoding.slot_entries()?];
+        let data = src[0];
+        let mut idx = vec![0u64; self.out_dims.len()];
+        for flat in 0..self.total {
+            self.decode(flat, &mut idx);
+            let at = self.address_of(&self.src, &idx);
+            let slot = encoding.slot(&idx);
+            debug_assert!(slot < slots, "a slot outside the scheme's parameter count");
+            ranges[slot as usize].update(encoding.read_value(data, at));
+        }
+        encoding.derive(&ranges)
     }
 
     /// The half-open range of cover elements work items `items` covers, or `None` when
@@ -1433,8 +1540,11 @@ impl Remap {
         // which is what keeps the match below total without an unreachable arm.
         let probe = match &self.work {
             Work::Move => return Ok(()),
-            Work::Cast(cast) => Probe::Cast(cast.src_storage(), cast.components()),
+            Work::Cast(cast) => Probe::Stored(cast.src_storage(), cast.components()),
             Work::Dequantize(dequant) => Probe::Dequantize(dequant),
+            // The gate is about the source values a quantization refuses to encode, which
+            // are read exactly as a cast's are.
+            Work::Quantize(quant) => Probe::Stored(quant.src_storage(), 1),
         };
         let Some(gate) = self.gate() else {
             return Ok(());
@@ -1446,7 +1556,7 @@ impl Remap {
             let at = self.address_of(&self.src, &idx);
             for component in 0..probe.components() {
                 let bits = match probe {
-                    Probe::Cast(storage, _) => storage.read(data, at, component),
+                    Probe::Stored(storage, _) => storage.read(data, at, component),
                     Probe::Dequantize(dequant) => {
                         u64::from((dequant.value(data, src, at, &idx) as f32).to_bits())
                     }

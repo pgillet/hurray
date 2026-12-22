@@ -367,8 +367,10 @@ fn collapsing_an_axis_needs_a_survey_and_accepts_repeating_data() {
         [SurveyQuestion::BroadcastRepetition { axes: vec![0] }]
     );
     // The output descriptor is known before the survey: this is an admissibility
-    // question, not a sizing one.
-    assert_eq!(survey.outputs()[0].buffers[0].byte_size(), 4);
+    // question, not a sizing one. (A derived quantization is the one survey that also
+    // *produces* its output, and the only one whose descriptors can be absent here.)
+    let outputs = survey.outputs().expect("an admissibility question");
+    assert_eq!(outputs[0].buffers[0].byte_size(), 4);
 
     let r = survey.survey(&[&[&data]]).expect("the data repeats");
     assert_eq!(convert(&r, &data), vec![7, 8, 9, 10]);

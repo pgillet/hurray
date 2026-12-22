@@ -16,6 +16,7 @@ use hurray_core::layout::addressing::HilbertCoder;
 
 use crate::cast::{Cast, Gate};
 use crate::dequant::Dequant;
+use crate::quant::{Encoding, Parameters, QuantizationScheme};
 use crate::remap::{destination_geometry, source_geometry, Addressing, Remap, Work};
 use crate::width::ElementWidth;
 use crate::{Error, Result};
@@ -60,6 +61,29 @@ pub struct Target {
     element_type: Option<ElementType>,
     alignment: Option<u32>,
     byte_offset: Option<u64>,
+    quantization: Option<Request>,
+}
+
+/// A quantization target, and where its parameters come from.
+///
+/// Provenance is a *variant* rather than a field, because ADR-044 § 9 makes it decide what
+/// clipping means: a derived scale cannot clip, and a supplied one saturates and is
+/// counted. A flag would have left the two indistinguishable at the point the difference
+/// matters.
+#[derive(Debug, Clone, PartialEq)]
+enum Request {
+    /// The crate derives the parameters from a survey of the data (ADR-044 § 8).
+    Derived(QuantizationScheme),
+    /// The caller supplied them.
+    Supplied(QuantizationScheme, Parameters),
+}
+
+impl Request {
+    const fn scheme(&self) -> QuantizationScheme {
+        match self {
+            Request::Derived(scheme) | Request::Supplied(scheme, _) => *scheme,
+        }
+    }
 }
 
 impl Target {
@@ -104,9 +128,7 @@ impl Target {
     pub fn layout(layout: LayoutDescriptor) -> Self {
         Self {
             layout: Some(layout),
-            element_type: None,
-            alignment: None,
-            byte_offset: None,
+            ..Self::empty()
         }
     }
 
@@ -156,10 +178,8 @@ impl Target {
     /// ```
     pub fn alignment(alignment: u32) -> Self {
         Self {
-            layout: None,
-            element_type: None,
             alignment: Some(alignment),
-            byte_offset: None,
+            ..Self::empty()
         }
     }
 
@@ -216,10 +236,8 @@ impl Target {
     /// ```
     pub fn byte_offset(byte_offset: u64) -> Self {
         Self {
-            layout: None,
-            element_type: None,
-            alignment: None,
             byte_offset: Some(byte_offset),
+            ..Self::empty()
         }
     }
 
@@ -299,10 +317,90 @@ impl Target {
     /// ```
     pub fn element_type(element_type: ElementType) -> Self {
         Self {
-            layout: None,
             element_type: Some(element_type),
+            ..Self::empty()
+        }
+    }
+
+    /// A target that asks for nothing, which every constructor builds on.
+    const fn empty() -> Self {
+        Self {
+            layout: None,
+            element_type: None,
             alignment: None,
             byte_offset: None,
+            quantization: None,
+        }
+    }
+
+    /// A target that quantizes, with the parameters **derived** from the data.
+    ///
+    /// Always reaches a survey: the parameters are a function of the values, and a plan
+    /// reads descriptors only. That survey does more than approve the plan — it *produces*
+    /// it, deriving the scales and zero points the output will carry, which is why
+    /// [`SurveyPlan::outputs`] is `None` until it has run.
+    ///
+    /// Derived parameters cannot clip, and "cannot" is verified in the arithmetic that
+    /// will run rather than argued about in the reals: the scale is rounded away from
+    /// zero, both endpoints of the surveyed range are quantized through the run's own
+    /// `float32` division, and the scale is widened by an ulp until neither leaves the
+    /// storage range (ADR-044 § 9).
+    ///
+    /// The storage type comes from [`Target::element_type`], and quantizing without one is
+    /// refused — the source's own float type is a storage type no scheme permits.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::ElementType;
+    /// use hurray_transcode::{QuantizationScheme, Target};
+    ///
+    /// // A symmetric per-channel int8 tensor, scales derived from the data.
+    /// let target = Target::quantization(QuantizationScheme::PerChannelAffine {
+    ///     axis: 0,
+    ///     symmetric: true,
+    /// })
+    /// .with_element_type(ElementType::Int8);
+    /// assert_eq!(target.requested_element_type(), Some(ElementType::Int8));
+    /// ```
+    pub fn quantization(scheme: QuantizationScheme) -> Self {
+        Self {
+            quantization: Some(Request::Derived(scheme)),
+            ..Self::empty()
+        }
+    }
+
+    /// A target that quantizes against parameters the **caller** supplies.
+    ///
+    /// The path for a calibration the caller already holds — a percentile range computed
+    /// elsewhere, or the parameters of a tensor this one must match. A value outside the
+    /// range those parameters describe **saturates**, and the run reports how many did
+    /// ([`RunReport::saturated_elements`]): a caller that chose the range chose its
+    /// clipping, and what ADR-044 § 9 refuses is clipping nobody can observe.
+    ///
+    /// The parameters must be in the form the scheme carries and must hold exactly one
+    /// entry per slot; both are checked at plan time, before any byte moves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::ElementType;
+    /// use hurray_transcode::{Parameters, QuantizationScheme, Target};
+    ///
+    /// let target = Target::quantization_with_parameters(
+    ///     QuantizationScheme::PerTensorAffine { symmetric: false },
+    ///     Parameters::Tensor { scale: 0.05, zero_point: 128 },
+    /// )
+    /// .with_element_type(ElementType::Uint8);
+    /// assert_eq!(target.requested_element_type(), Some(ElementType::Uint8));
+    /// ```
+    pub fn quantization_with_parameters(
+        scheme: QuantizationScheme,
+        parameters: Parameters,
+    ) -> Self {
+        Self {
+            quantization: Some(Request::Supplied(scheme, parameters)),
+            ..Self::empty()
         }
     }
 
@@ -372,6 +470,69 @@ impl Target {
     pub fn with_element_type(mut self, element_type: ElementType) -> Self {
         self.element_type = Some(element_type);
         self
+    }
+
+    /// The same target quantizing with derived parameters. See [`Target::quantization`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::ElementType;
+    /// use hurray_transcode::{QuantizationScheme, Target};
+    ///
+    /// // One pass converts the element type and quantizes.
+    /// let target = Target::element_type(ElementType::Int8)
+    ///     .with_quantization(QuantizationScheme::PerTensorAffine { symmetric: true });
+    /// assert!(target.requested_quantization().is_some());
+    /// ```
+    pub fn with_quantization(mut self, scheme: QuantizationScheme) -> Self {
+        self.quantization = Some(Request::Derived(scheme));
+        self
+    }
+
+    /// The same target quantizing against supplied parameters. See
+    /// [`Target::quantization_with_parameters`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::{ElementType, LayoutDescriptor};
+    /// use hurray_transcode::{Parameters, QuantizationScheme, Target};
+    ///
+    /// let target = Target::layout(LayoutDescriptor::ColMajor)
+    ///     .with_element_type(ElementType::Int8)
+    ///     .with_quantization_parameters(
+    ///         QuantizationScheme::PerTensorAffine { symmetric: true },
+    ///         Parameters::Tensor { scale: 0.1, zero_point: 0 },
+    ///     );
+    /// assert!(target.requested_quantization().is_some());
+    /// ```
+    pub fn with_quantization_parameters(
+        mut self,
+        scheme: QuantizationScheme,
+        parameters: Parameters,
+    ) -> Self {
+        self.quantization = Some(Request::Supplied(scheme, parameters));
+        self
+    }
+
+    /// The quantization scheme this target asks for, or `None` where it asks for none.
+    ///
+    /// Says nothing about where the parameters come from, which is not a property of the
+    /// representation: two tensors with the same descriptor are the same tensor whether
+    /// their scales were derived or supplied.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_transcode::{QuantizationScheme, Target};
+    ///
+    /// let scheme = QuantizationScheme::Nf4 { axis: 1, block_size: 64 };
+    /// let target = Target::quantization(scheme);
+    /// assert_eq!(target.requested_quantization(), Some(scheme));
+    /// ```
+    pub fn requested_quantization(&self) -> Option<QuantizationScheme> {
+        self.quantization.as_ref().map(Request::scheme)
     }
 
     /// The requested layout, or `None` to keep the source's.
@@ -478,11 +639,26 @@ pub struct Destination {
 pub struct RunReport {
     elements: u64,
     bytes: u64,
+    saturated: u64,
 }
 
 impl RunReport {
     pub(crate) fn new(elements: u64, bytes: u64) -> Self {
-        Self { elements, bytes }
+        Self {
+            elements,
+            bytes,
+            saturated: 0,
+        }
+    }
+
+    /// A quantization's report, which is the one conversion that can clamp a value to
+    /// reach its target's range.
+    pub(crate) fn quantized(elements: u64, bytes: u64, saturated: u64) -> Self {
+        Self {
+            elements,
+            bytes,
+            saturated,
+        }
     }
 
     /// Elements written. Zero for an all-alias plan, which moves nothing.
@@ -515,6 +691,32 @@ impl RunReport {
         self.bytes
     }
 
+    /// Elements whose computed quantum fell **outside** the target's storage range and
+    /// was clamped to reach it.
+    ///
+    /// Only a quantization can report any, and only one whose parameters the **caller
+    /// supplied**: a scale this crate derived covers the surveyed range by construction,
+    /// which is verified in the arithmetic that runs rather than argued about
+    /// (ADR-044 § 9). A caller that chose a narrower range — percentile calibration clips
+    /// outliers deliberately — chose its clipping, and this is what makes it observable
+    /// instead of silent.
+    ///
+    /// **Mapping *to* an endpoint is not saturation.** A value that quantizes to exactly
+    /// `127` has been represented, not clipped; a counter that fired on an endpoint hit
+    /// would grow with how well the range fits the data, which is the opposite of the
+    /// signal this gives.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_transcode::RunReport;
+    ///
+    /// assert_eq!(RunReport::default().saturated_elements(), 0);
+    /// ```
+    pub fn saturated_elements(&self) -> u64 {
+        self.saturated
+    }
+
     /// Combines two reports, for a caller that drove the work items itself.
     ///
     /// # Examples
@@ -533,6 +735,7 @@ impl RunReport {
         Self {
             elements: self.elements.saturating_add(other.elements),
             bytes: self.bytes.saturating_add(other.bytes),
+            saturated: self.saturated.saturating_add(other.saturated),
         }
     }
 }
@@ -587,6 +790,21 @@ pub enum SurveyQuestion {
     /// [`Error::InvalidQuantizationParameter`], whose remedy is a repair and not a
     /// different target.
     QuantizationParameters,
+    /// What are this scheme's scale and zero point, over the data the conversion will
+    /// read?
+    ///
+    /// Asked for every quantization whose parameters this crate derives, and never for
+    /// one whose parameters the caller supplied. Unlike the other questions this one has
+    /// no refusal to deliver: it *produces* the half of the plan the descriptors could not
+    /// determine, which is why a derived quantization is `NeedsSurvey` even for an empty
+    /// tensor, where every other question is already answered (ADR-044 § 8).
+    ///
+    /// Derived rather than read from the source's statistics section, deliberately:
+    /// `metadata.md` makes every statistic advisory and forbids a reader from relying on
+    /// one for correctness, and a scale derived from an understated `value_abs_max` clips
+    /// — a loss the target does not declare, which is the very thing this crate exists not
+    /// to do.
+    DerivedQuantizationParameters,
     /// Does every value fit the target integer type's range? An integer type declares no
     /// out-of-range behaviour, so neither wrapping nor saturating is the target's own and
     /// the conversion is admissible only once the values are known to fit
@@ -607,22 +825,53 @@ pub enum SurveyQuestion {
 #[derive(Debug, Clone)]
 pub struct SurveyPlan {
     plan: ReadyPlan,
+    /// Present for a quantization whose parameters this crate derives: what the survey
+    /// needs in order to *complete* the plan rather than merely approve it
+    /// (ADR-044 § 8).
+    derive: Option<Encoding>,
     questions: Vec<SurveyQuestion>,
 }
 
 impl SurveyPlan {
+    /// The output tensor descriptors, or `None` where the survey has yet to determine
+    /// them.
+    ///
+    /// `None` for one case and one only: a **per-tensor affine** quantization whose
+    /// parameters this crate derives. That scheme carries its scale and zero point as
+    /// descriptor *fields* rather than in a buffer, so until the survey has run there is
+    /// no descriptor to publish — and publishing one with a made-up scale would be
+    /// publishing a wrong answer, which a caller has no way to tell from a right one.
+    /// Every other scheme's descriptor is determined by the shape and the request, with
+    /// only its parameter buffers' *contents* left to the survey.
+    ///
+    /// The destinations are published either way ([`SurveyPlan::destinations`]), because
+    /// a slot count is a function of the shape: a caller can size its allocation, or
+    /// refuse the conversion against a budget, before paying for the pass.
+    pub fn outputs(&self) -> Option<&[TensorDescriptor]> {
+        let undetermined = self
+            .derive
+            .as_ref()
+            .is_some_and(Encoding::descriptor_carries_parameters);
+        (!undetermined).then_some(self.plan.outputs.as_slice())
+    }
+
+    /// The buffers the caller must allocate, as the run will expect them — including a
+    /// quantization's parameter buffers, whose sizes a slot count determines before any
+    /// parameter exists.
+    ///
+    /// # Panics
+    ///
+    /// If `tensor` is not an output index of this plan.
+    pub fn destinations(&self, tensor: usize) -> &[Destination] {
+        self.plan.destinations(tensor)
+    }
+
     /// What the survey will establish — enough for a caller to decide whether to pay for
     /// a pass over the data before asking for one.
     ///
     /// Never empty: a plan with nothing to establish is [`Planned::Ready`].
     pub fn questions(&self) -> &[SurveyQuestion] {
         &self.questions
-    }
-
-    /// The output descriptors this conversion will produce. Known already: this survey
-    /// answers a question of admissibility, not of size.
-    pub fn outputs(&self) -> &[TensorDescriptor] {
-        self.plan.outputs()
     }
 
     /// Reads the data and either returns the ready plan or refuses the conversion.
@@ -634,14 +883,31 @@ impl SurveyPlan {
     /// surveyed and no others. See [`ReadyPlan`] for the obligation that creates.
     pub fn survey(&self, inputs: &[TensorBuffers<'_>]) -> Result<ReadyPlan> {
         let src = self.plan.validate_inputs(inputs)?;
-        if let Some(remap) = &self.plan.work {
+        let mut plan = self.plan.clone();
+        if let Some(remap) = &plan.work {
             if let Work::Dequantize(dequant) = remap.work() {
                 dequant.validate_values(src)?;
             }
             remap.verify_repetition(src)?;
+            // Before any derivation: a scale derived from data holding a NaN would not be
+            // a scale, and the refusal is about the values rather than about them.
             remap.verify_representable(src)?;
         }
-        Ok(self.plan.clone())
+        // The derivation, and with it the half of the output the descriptors could not
+        // determine: the parameter values, the parameter buffers' contents, and — for
+        // per-tensor affine, whose pair is a descriptor *field* — the output descriptor
+        // itself.
+        if let (Some(encoding), Some(remap)) = (&self.derive, &plan.work) {
+            let values = remap.survey_ranges(src, encoding)?;
+            plan.parameters = values.parameter_buffers();
+            let quant = encoding.with(values);
+            plan.outputs = vec![output_with_quantization(
+                &plan.outputs[0],
+                quant.descriptor(1, 2)?,
+            )?];
+            plan.work = Some(remap.clone().with_work(Work::Quantize(quant)));
+        }
+        Ok(plan)
     }
 }
 
@@ -686,6 +952,45 @@ pub struct ReadyPlan {
     /// (ADR-044 § 5). Not an error, and not corollary 1 either — the request was for a
     /// representation the caller already has.
     work: Option<Remap>,
+    /// The bytes of each quantization-parameter buffer, in output buffer-table order
+    /// after the data buffer.
+    ///
+    /// Carried rather than computed in the run, because the parameters are an **input** to
+    /// a quantization: a derived one has them from its survey and a supplied one from the
+    /// caller, and in both cases they are known before a single quantum is written. That
+    /// is also what keeps the parallel run sound — a scale is read, never accumulated, so
+    /// no work item depends on another's block.
+    ///
+    /// Empty for every conversion that is not a quantization.
+    parameters: Vec<Vec<u8>>,
+}
+
+/// `output` with its quantization section replaced by the one the survey derived.
+///
+/// Only a per-tensor affine output actually changes — its scale and zero point are
+/// descriptor fields — but rebuilding unconditionally keeps one path rather than a
+/// condition that has to agree with [`SurveyPlan::outputs`]'s.
+fn output_with_quantization(
+    output: &TensorDescriptor,
+    scheme: hurray_core::QuantizationDescriptor,
+) -> Result<TensorDescriptor> {
+    let mut rebuilt = TensorDescriptor::new(
+        output.version_major,
+        output.version_minor,
+        output.element_type,
+        output.shape.clone(),
+        output.byte_offset,
+        output.layout.clone(),
+        output.buffers.clone(),
+        Some(scheme.encode_to_vec()),
+        output.shard.clone(),
+        output.statistics.clone(),
+        output.extension_type.clone(),
+    )?;
+    if let Some(member) = output.composite_member {
+        rebuilt = rebuilt.with_composite_member(member);
+    }
+    Ok(rebuilt)
 }
 
 impl ReadyPlan {
@@ -748,11 +1053,45 @@ impl ReadyPlan {
         items: Range<usize>,
     ) -> Result<RunReport> {
         let src = self.validate_inputs(inputs)?;
-        let dst = self.validate_destinations(outputs)?;
-        let (Some(mut dst), Some(remap)) = (dst, self.work.as_ref()) else {
+        self.validate_destinations(outputs)?;
+        // Written by the item range that covers the first work item, which exactly one
+        // range does — the same idiom the packed tail clear uses for the last. Writing
+        // them on every call would have two threads of a hand-driven partition writing one
+        // byte, which is the invariant § 6 rests on.
+        if items.start == 0 {
+            self.write_parameters(outputs);
+        }
+        let (Some(mut dst), Some(remap)) = (self.data_destination(outputs), self.work.as_ref())
+        else {
             return Ok(RunReport::default());
         };
         Ok(remap.run_items(src, &mut dst, items))
+    }
+
+    /// Copies each quantization-parameter buffer into the destination the plan published
+    /// for it.
+    ///
+    /// A copy rather than a computation: the parameters were decided before the run — by
+    /// the survey that derived them or by the caller that supplied them — which is what
+    /// lets the quanta be written in any order and in parallel.
+    fn write_parameters(&self, outputs: &mut [TensorDestinations<'_, '_>]) {
+        for (destination, bytes) in outputs[0].iter_mut().skip(1).zip(self.parameters.iter()) {
+            // Bounded by `validate_destinations`, which has already refused any
+            // destination shorter than the size this plan published for it.
+            destination[..bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    /// The destination holding the output's data buffer, or `None` for an all-alias plan,
+    /// which produces no buffer at all.
+    fn data_destination<'d>(
+        &self,
+        outputs: &'d mut [TensorDestinations<'_, '_>],
+    ) -> Option<&'d mut [u8]> {
+        if self.destinations[0].is_empty() {
+            return None;
+        }
+        Some(&mut *outputs[0][0])
     }
 
     /// The input buffers the remap reads: the data buffer, and a quantization scheme's
@@ -796,12 +1135,11 @@ impl ReadyPlan {
         Ok(inputs[0])
     }
 
-    /// The destination the remap writes, or `None` when the plan produces no buffer at
-    /// all — the all-alias case.
-    fn validate_destinations<'d>(
-        &self,
-        outputs: &'d mut [TensorDestinations<'_, '_>],
-    ) -> Result<Option<&'d mut [u8]>> {
+    /// Checks every destination against the plan's published sizes and alignments.
+    ///
+    /// Every buffer, not only the data one: a quantization's parameter buffers are
+    /// destinations like any other, and the run writes into them without re-checking.
+    fn validate_destinations(&self, outputs: &mut [TensorDestinations<'_, '_>]) -> Result<()> {
         if outputs.len() != self.outputs.len() {
             return Err(Error::OutputTensorCount {
                 expected: self.outputs.len(),
@@ -839,10 +1177,7 @@ impl ReadyPlan {
                 }
             }
         }
-        if self.destinations[0].is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(&mut *outputs[0][0]))
+        Ok(())
     }
 }
 
@@ -932,6 +1267,17 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         }
     }
     let quantized = source.quantization.is_some();
+    if quantized && target.quantization.is_some() {
+        return Err(Error::UnsupportedConversion {
+            from: "a quantized tensor".to_string(),
+            to: "another quantization scheme".to_string(),
+            reason: "requantization rewrites the data buffer, and the loss it adds belongs \
+                     to the path rather than to either representation, so it is not one \
+                     conversion here: dequantize to a float type, then quantize that. The \
+                     scheme promotions that rewrite only the parameter buffers are the \
+                     quantized-to-quantized pass's business (ADR-044 § 14c)",
+        });
+    }
     if quantized && target.element_type.is_none() {
         return Err(Error::UnsupportedConversion {
             from: "a quantized tensor".to_string(),
@@ -968,16 +1314,52 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // as a width that could not be computed.
     let src_width = ElementWidth::from_type(source.element_type, source.extension_type.as_ref())?;
     let target_type = target.element_type.unwrap_or(source.element_type);
+    if target.quantization.is_some() && target.element_type.is_none() {
+        return Err(Error::UnsupportedConversion {
+            from: format!("element type {}", source.element_type),
+            to: "a quantized tensor".to_string(),
+            reason: "a quantized tensor's type_tag is its storage type, which a target \
+                     element type is what names; quantizing into the source's own float \
+                     type is not something any scheme permits (quantization.md § Scope)",
+        });
+    }
     // A quantized source's `type_tag` is its **storage** type, not its logical one, so a
     // float target on it is a dequantization and never a cast of the stored integer: the
     // scale is what the two differ by, and a cast would silently drop it.
-    let work = if let Some(scheme) = source.quantization.as_deref() {
-        Work::Dequantize(Dequant::plan(source, scheme, target_type, src_width)?)
+    // A quantization is resolved here too, and the three are exclusive by construction: a
+    // quantized source asks to be dequantized, a quantization target asks for the reverse,
+    // and a tensor that is neither casts or moves. The pair — a quantized source *and* a
+    // quantization target — is the quantized-to-quantized pass's business and is refused
+    // above.
+    let (work, encoding) = if let Some(request) = &target.quantization {
+        let encoding = Encoding::resolve(
+            source.element_type,
+            target_type,
+            shape,
+            request.scheme(),
+            src_width,
+            ElementWidth::from_type(target_type, None)?,
+        )?;
+        let values = match request {
+            // The parameters are a function of the data, so the plan carries none yet and
+            // the survey is what produces them (ADR-044 § 8).
+            Request::Derived(_) => encoding.uncalibrated(),
+            Request::Supplied(_, parameters) => encoding.supplied(parameters.clone())?,
+        };
+        let work = Work::Quantize(encoding.with(values));
+        let derived = matches!(request, Request::Derived(_));
+        (work, derived.then_some(encoding))
+    } else if let Some(scheme) = source.quantization.as_deref() {
+        (
+            Work::Dequantize(Dequant::plan(source, scheme, target_type, src_width)?),
+            None,
+        )
     } else {
-        match Cast::plan(source.element_type, target_type, src_width)? {
+        let work = match Cast::plan(source.element_type, target_type, src_width)? {
             Some(cast) => Work::Cast(cast),
             None => Work::Move,
-        }
+        };
+        (work, None)
     };
     let dst_width = work.dst_width(src_width);
 
@@ -1055,8 +1437,11 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
                 target_layout,
                 target_type,
                 source.statistics.clone(),
-                handle,
+                vec![handle],
                 source.byte_offset,
+                // An alias implies no quantization: a quantization rewrites every element,
+                // so `moves_bytes_unchanged` is false and this path is unreachable for one.
+                None,
             )?;
             return Ok(Planned::Ready(ReadyPlan {
                 inputs: vec![source.clone()],
@@ -1067,6 +1452,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
                 }]],
                 destinations: vec![vec![]],
                 work: None,
+                parameters: Vec::new(),
             }));
         }
     }
@@ -1113,27 +1499,73 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         src_geometry,
         dst_geometry,
     )?;
+    // A quantization's output carries its scheme's parameter buffers beside the data, at
+    // the indices `quantization.md § Buffer Table Placement Rules` fixes: the layout owns
+    // index 0 for every dense layout, so the scales take 1 and an explicit zero-point
+    // array takes 2. Distinct entries, each array at offset 0 in its own, which rule 3
+    // says writers SHOULD prefer.
+    let parameter_sizes = match (&target.quantization, remap.work()) {
+        (Some(_), Work::Quantize(quant)) => quant.parameter_sizes()?,
+        _ => Vec::new(),
+    };
+    let scheme = match (&target.quantization, remap.work()) {
+        (Some(_), Work::Quantize(quant)) => Some(quant.descriptor(1, 2)?),
+        _ => None,
+    };
+    let mut buffer_plans = vec![BufferPlan::Produce {
+        byte_size: dst_byte_size,
+        alignment,
+    }];
+    let mut destinations = vec![Destination {
+        buffer: 0,
+        byte_size: dst_byte_size,
+        alignment,
+    }];
+    let mut handles = vec![out_handle];
+    for (index, &byte_size) in parameter_sizes.iter().enumerate() {
+        // The format's floor, not the tensor's alignment: a parameter array is read
+        // element by element and `buffer-protocol.md § Minimum Alignment` is what every
+        // conforming buffer already provides. Rule 3 makes a reader decode an array
+        // whatever its internal position, so nothing stronger buys anything.
+        let alignment = hurray_core::MIN_BUFFER_ALIGNMENT;
+        buffer_plans.push(BufferPlan::Produce {
+            byte_size,
+            alignment,
+        });
+        destinations.push(Destination {
+            buffer: index + 1,
+            byte_size,
+            alignment,
+        });
+        handles.push(BufferHandle::new(
+            byte_size,
+            alignment,
+            // Rule 4: a parameter buffer's device tag MUST match the data buffer's, and
+            // every buffer this crate produces is host memory.
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )?);
+    }
     let output = output_descriptor(
         source,
         target_layout,
         target_type,
         statistics,
-        out_handle,
+        handles,
         dst_byte_offset,
+        scheme,
     )?;
+    let parameters = match remap.work() {
+        Work::Quantize(quant) => quant.parameter_buffers(),
+        _ => Vec::new(),
+    };
     let ready = ReadyPlan {
         inputs: vec![source.clone()],
         outputs: vec![output],
-        buffer_plans: vec![vec![BufferPlan::Produce {
-            byte_size: dst_byte_size,
-            alignment,
-        }]],
-        destinations: vec![vec![Destination {
-            buffer: 0,
-            byte_size: dst_byte_size,
-            alignment,
-        }]],
+        buffer_plans: vec![buffer_plans],
+        destinations: vec![destinations],
         work: Some(remap),
+        parameters,
     };
 
     // Everything the data must establish before this plan may run. More than one, and
@@ -1147,6 +1579,12 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         .unwrap_or_default();
     if !collapsed.is_empty() {
         questions.push(SurveyQuestion::BroadcastRepetition { axes: collapsed });
+    }
+    // A derived quantization always surveys, whatever else the data has to establish: the
+    // parameters are the plan's missing half rather than a fact to be checked, so there
+    // is no shape of tensor — an empty one included — for which this plan is ready.
+    if encoding.is_some() {
+        questions.push(SurveyQuestion::DerivedQuantizationParameters);
     }
     // Asked first, because it is the cheapest and because a scale that is not a scale
     // makes every other answer about the data meaningless.
@@ -1169,6 +1607,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     } else {
         Ok(Planned::NeedsSurvey(SurveyPlan {
             plan: ready,
+            derive: encoding,
             questions,
         }))
     }
@@ -1265,8 +1704,9 @@ fn output_descriptor(
     target_layout: &LayoutDescriptor,
     element_type: ElementType,
     statistics: Option<hurray_core::descriptor::Statistics>,
-    buffer: BufferHandle,
+    buffers: Vec<BufferHandle>,
     byte_offset: u64,
+    quantization: Option<hurray_core::QuantizationDescriptor>,
 ) -> Result<TensorDescriptor> {
     let mut output = TensorDescriptor::new(
         source.version_major,
@@ -1275,8 +1715,8 @@ fn output_descriptor(
         source.shape.clone(),
         byte_offset,
         target_layout.clone(),
-        vec![buffer],
-        None,
+        buffers,
+        quantization.map(|scheme| scheme.encode_to_vec()),
         source.shard.clone(),
         statistics,
         source.extension_type.clone(),
@@ -1305,8 +1745,9 @@ impl ReadyPlan {
         use rayon::prelude::*;
 
         let src = self.validate_inputs(inputs)?;
-        let dst = self.validate_destinations(outputs)?;
-        let (Some(dst), Some(remap)) = (dst, self.work.as_ref()) else {
+        self.validate_destinations(outputs)?;
+        self.write_parameters(outputs);
+        let (Some(dst), Some(remap)) = (self.data_destination(outputs), self.work.as_ref()) else {
             return Ok(RunReport::default());
         };
         let shared = crate::parallel::SharedDestination::new(dst);

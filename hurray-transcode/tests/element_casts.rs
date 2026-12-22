@@ -384,7 +384,10 @@ fn a_target_without_an_infinity_asks_the_data_first() {
         "the target has a NaN, so only an infinity is refused"
     );
     // The output descriptor is known already: this is admissibility, not sizing.
-    assert_eq!(survey.outputs()[0].element_type, ElementType::Float8E4M3);
+    assert_eq!(
+        survey.outputs().expect("the descriptors are determined")[0].element_type,
+        ElementType::Float8E4M3
+    );
 
     // Finite data, a NaN included: admissible, and the NaN becomes e4m3's canonical one.
     let finite = f32_bytes(&[1.5, f32::NAN, -448.0]);
@@ -787,7 +790,10 @@ fn an_integer_target_narrower_by_range_asks_the_data_first() {
             max: 127
         }]
     );
-    assert_eq!(survey.outputs()[0].element_type, ElementType::Int8);
+    assert_eq!(
+        survey.outputs().expect("the descriptors are determined")[0].element_type,
+        ElementType::Int8
+    );
 
     // Values that fit: converted exactly.
     let fits: Vec<u8> = [-128i32, 0, 127]
@@ -1067,7 +1073,10 @@ fn an_integer_narrowing_composes_with_a_layout_change() {
         }],
         "the layout contributes no question"
     );
-    assert_eq!(survey.outputs()[0].layout, LayoutDescriptor::ColMajor);
+    assert_eq!(
+        survey.outputs().expect("the descriptors are determined")[0].layout,
+        LayoutDescriptor::ColMajor
+    );
 
     let ready = survey.survey(&[&[&bytes]]).unwrap();
     // Column-major order, in int8: 1, 4, 2, 5, 3, 6.
@@ -1157,7 +1166,7 @@ fn an_integer_cast_keeps_the_statistics_a_narrowing_float_cast_would_drop() {
         panic!("int32 → int8 is gated")
     };
     assert_eq!(
-        survey.outputs()[0]
+        survey.outputs().expect("the descriptors are determined")[0]
             .statistics
             .as_ref()
             .map(|s| (s.value_min, s.value_max)),

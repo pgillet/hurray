@@ -255,7 +255,7 @@ impl Dequant {
         validate_buffer_placement(&scheme, &source.buffers, 0)?;
 
         let kind = quantum_of(&scheme, storage)?;
-        let params = Self::params(&scheme, shape, storage, &refuse)?;
+        let params = Self::params(&scheme, shape, storage)?;
         params.validate_sizes(source)?;
 
         Ok(Self {
@@ -272,7 +272,6 @@ impl Dequant {
         scheme: &QuantizationDescriptor,
         shape: &Shape,
         storage: ElementType,
-        refuse: &impl Fn(&'static str) -> Error,
     ) -> Result<Params> {
         match scheme {
             QuantizationDescriptor::PerTensorAffine(q) => {
@@ -296,7 +295,6 @@ impl Dequant {
             QuantizationDescriptor::PerBlockAffine(q) => {
                 let axis = Self::axis(q.axis(), shape)?;
                 q.validate_against_shape_axis(shape.dims()[axis])?;
-                Self::whole_blocks(shape.dims()[axis], q.block_size(), refuse)?;
                 Params::indexed(
                     shape,
                     axis,
@@ -309,7 +307,6 @@ impl Dequant {
             QuantizationDescriptor::Nf4(q) => {
                 let axis = Self::axis(q.axis(), shape)?;
                 q.validate_against_shape_axis(shape.dims()[axis])?;
-                Self::whole_blocks(shape.dims()[axis], q.block_size(), refuse)?;
                 Params::indexed(
                     shape,
                     axis,
@@ -341,47 +338,6 @@ impl Dequant {
     fn axis(axis: u32, shape: &Shape) -> Result<usize> {
         validate_axis(axis, shape.rank() as u32)?;
         Ok(axis as usize)
-    }
-
-    /// Refuses a per-block affine or NF4 tensor whose quantized axis does not divide into
-    /// whole blocks.
-    ///
-    /// # Why a conformant descriptor is refused here
-    ///
-    /// `quantization/per-block-affine.md § Padding` requires that the storage buffer
-    /// "still allocate space for a full block of `K` elements" for the final partial block
-    /// **of each outer position**, with the unused trailing elements zeroed and ignored by
-    /// a reader. That places storage between the valid elements of one outer position and
-    /// the first element of the next — but a tensor's element addresses come from its
-    /// **layout** alone, and no layout descriptor carries the padded stride that placement
-    /// would need. `memory-layout.md § Buffer Size` sizes a buffer from the layout's own
-    /// span, which has no room for it either.
-    ///
-    /// So the two readings disagree about where element `[1, 0]` of a `[4, 65]` tensor
-    /// with `block_size = 32` sits — 96 elements above `[0, 0]` if the padding is in
-    /// place, 65 if the layout determines the addresses — and the second reading leaves
-    /// "a full block" and its mandatory zeros with no location at all. Whichever this
-    /// crate picked would become an argument the specification then has to accommodate,
-    /// which is the shape of ADR-044's routed finding 1. It picks neither
-    /// ([#318](https://github.com/pgillet/hurray/issues/318)); the whole-block case, which
-    /// the two readings agree on exactly, is supported.
-    fn whole_blocks(
-        shape_axis: u64,
-        block_size: u32,
-        refuse: &impl Fn(&'static str) -> Error,
-    ) -> Result<()> {
-        if !shape_axis.is_multiple_of(u64::from(block_size)) {
-            return Err(refuse(
-                "this tensor has a partial trailing block, and the specification does not \
-                 determine where its mandatory padding sits: per-block-affine.md § Padding \
-                 places a full block's storage at every outer position, while the layout \
-                 descriptor — which is what addresses every element — carries no padded \
-                 stride and memory-layout.md § Buffer Size leaves no room for one. A \
-                 quantized axis that divides into whole blocks is unambiguous and is \
-                 supported",
-            ));
-        }
-        Ok(())
     }
 
     /// How the dequantized value is written.

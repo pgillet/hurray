@@ -238,3 +238,4 @@ pub use plan::{
     plan, BufferPlan, Destination, Planned, ReadyPlan, RunReport, SurveyPlan, SurveyQuestion,
     Target, TensorBuffers, TensorDestinations,
 };
+pub use quant::{Parameters, QuantizationScheme};
