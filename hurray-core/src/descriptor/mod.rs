@@ -1448,9 +1448,50 @@ mod tests {
                 .unwrap();
         let nf4_quant = BlockStructuredScheme::Nf4.quant_bytes(0, 16, 3);
         let mxfp_quant = BlockStructuredScheme::Mxfp.quant_bytes(0, 16, 3);
-        let patched = patch_bytes(&nf4_sibling, &nf4_quant, &mxfp_quant);
+        let mut patched = patch_bytes(&nf4_sibling, &nf4_quant, &mxfp_quant);
+
+        // The sibling's header still carries NF4's own storage type (uint4),
+        // which is not a valid MXFP storage type — patch that too, so the empty
+        // pool is the only invalid thing about the decoded descriptor, not
+        // storage type as well. `type_tag` sits right after the fixed header
+        // fields preceding it: 4-byte magic + 1-byte version_major + 1-byte
+        // version_minor + 4-byte descriptor_length + 4-byte flags (see
+        // `encode.rs`'s own field order).
+        const TYPE_TAG_OFFSET: usize = 4 + 1 + 1 + 4 + 4;
+        assert_eq!(
+            patched[TYPE_TAG_OFFSET],
+            ElementType::Uint4.tag(),
+            "offset formula must point at NF4's own storage type (uint4) in the patched encoding"
+        );
+        patched[TYPE_TAG_OFFSET] = ElementType::Int8.tag();
+
         let decoded = TensorDescriptor::decode(&patched);
         assert_invalid_quantization_containing(decoded, "positive quantized extent");
+    }
+
+    /// MXFP's positive-extent requirement reads `pool_extent` alone: `num_heads = 0`
+    /// here makes the page pool, the scale array, and every other buffer tied to
+    /// `num_heads` or `head_dim` zero-sized (zero stored slots, zero parameters),
+    /// while `pool_extent = num_pages * page_size = 16` stays a positive multiple
+    /// of `block_size`. Without this test, a future change that rejected MXFP
+    /// whenever the page pool's byte size is zero would pass every other test in
+    /// this file — the empty-pool test above zeroes `pool_extent` itself, and the
+    /// logical-token-count test below keeps `num_heads`/`head_dim` positive.
+    #[test]
+    fn new_accepts_block_paged_with_mxfp_quantization_despite_zero_stored_slots_and_round_trips() {
+        let desc = block_structured_block_paged_descriptor(
+            BlockStructuredScheme::Mxfp,
+            BlockStructuredFixture {
+                num_heads: 0,
+                head_dim: 2,
+                logical_tokens: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let encoded = desc.encode().unwrap();
+        let decoded = TensorDescriptor::decode(&encoded).unwrap();
+        assert_eq!(decoded, desc);
     }
 
     /// The paged-axis rules are defined in terms of `pool_extent`, never
