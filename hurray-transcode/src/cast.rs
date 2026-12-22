@@ -195,7 +195,7 @@ impl FloatRepr {
     }
 
     /// The largest finite magnitude's bit pattern, unsigned.
-    const fn max_finite(self) -> u64 {
+    pub(crate) const fn max_finite(self) -> u64 {
         (self.max_exp_field() << self.mant_bits) | self.max_mant()
     }
 
@@ -492,7 +492,7 @@ impl IntRepr {
     /// destination, since every bound comes from the buffers handed to
     /// [`crate::ReadyPlan::run`]. The float path has the same shape: a survey-gated cast
     /// run against an infinity the survey never saw would clamp it.
-    fn encode(self, value: i128) -> u64 {
+    pub(crate) fn encode(self, value: i128) -> u64 {
         debug_assert!(
             self.min() <= value && value <= self.max(),
             "an out-of-range value reached the encoder"
