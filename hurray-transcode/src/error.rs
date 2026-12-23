@@ -7,6 +7,32 @@
 
 use hurray_core::{DeviceTag, ElementType};
 
+/// What ended a derivation's bounded scale search.
+///
+/// The two are different failures and were one message: running out of *representable*
+/// scales is not the same as running out of *steps*, and the largest finite `float16` is
+/// perfectly representable when it is the candidate that failed (finding Q336-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exhausted {
+    /// The search took its full allowance of steps without establishing the invariant.
+    StepLimit(u32),
+    /// The scale type has no value above the last candidate, so there was nowhere to step.
+    NoLargerScale,
+}
+
+impl std::fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Exhausted::StepLimit(steps) => {
+                write!(f, "stopped after its {steps}-step allowance")
+            }
+            Exhausted::NoLargerScale => {
+                write!(f, "this scale type has no larger value to try")
+            }
+        }
+    }
+}
+
 /// The result type every fallible operation in this crate returns.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -430,6 +456,41 @@ pub enum Error {
         found: usize,
     },
 
+    /// A value is finite in the source's own element type and not in the `float32` the
+    /// quantize arithmetic runs in.
+    ///
+    /// ADR-044 § 15 narrows a wider source to `float32` before the division, because a
+    /// quantized tensor's logical value *is* a `float32`. A `float64` source may hold a
+    /// magnitude that narrowing turns into an infinity, and no scheme's storage represents
+    /// one — so the conversion is refused where the data holds it, exactly as a NaN is
+    /// (finding Q336-07).
+    #[error(
+        "the value {value} at index {index:?} is finite in the source's element type but \
+         not in the float32 this scheme quantizes in"
+    )]
+    QuantizationValueBeyondCarrier {
+        /// The source value, in its own precision.
+        value: f64,
+        /// Where it is, in logical index order.
+        index: Vec<u64>,
+    },
+
+    /// A supplied quantization parameter is not a value its scheme permits.
+    ///
+    /// Checked at plan time, against the **stored** representation of the parameter: a
+    /// `float16` per-block scale is validated as the `float16` the buffer will hold, not as
+    /// the `float32` the caller passed, because the first is what a reader sees
+    /// (findings Q336-03, Q336-04).
+    #[error("the supplied {role} at slot {slot} is not a value this scheme permits: {reason}")]
+    SuppliedParameterInvalid {
+        /// Which array: `"scale"` or `"zero point"`.
+        role: &'static str,
+        /// The entry's position in that array.
+        slot: u64,
+        /// What the scheme requires of it.
+        reason: &'static str,
+    },
+
     /// A derived plan failed the guarantee ADR-044 § 9 makes of it: that no element clips
     /// and no element's reconstruction is an infinity.
     ///
@@ -474,64 +535,31 @@ pub enum Error {
     /// is **not** a proof that none exists.
     ///
     /// The search advances one representable step at a time from the smallest scale that
-    /// covers the range, and stops after a few. That was sound while the only requirement
-    /// was that the quantum fit: a larger scale shrinks the quotient monotonically, so one
-    /// or two steps settled it. Requiring the *reconstruction* to be finite broke the
-    /// monotonicity — a larger scale multiplies the same quantum by more — so a range can
-    /// now be refused while a scale a few percent larger would satisfy both halves
-    /// (finding Q336-14).
+    /// covers the range. That was sound while the only requirement was that the quantum fit:
+    /// a larger scale shrinks the quotient monotonically, so one or two steps settled it.
+    /// Requiring the *reconstruction* to be finite broke the monotonicity — a larger scale
+    /// multiplies the same quantum by more — so a range can be refused while a scale a few
+    /// percent larger would satisfy both halves (finding Q336-14).
     ///
     /// Kept as a conservative refusal rather than widened into an unbounded search: refusing
     /// is safe, publishing an infinite logical value is not, and a derivation that hunts for
     /// a scale by reconstruction error is a calibration policy this crate does not own
     /// (ADR-044 § 3). A caller who wants that range encoded supplies the parameters.
     #[error(
-        "this crate's bounded derivation search did not find a scale for slot {slot:?} that \
-         both covers the range and reconstructs finitely, after {attempts} step(s) from \
-         {exact}; a larger scale may exist, and supplying one encodes this range"
+        "this crate's bounded derivation search found no scale for slot {slot:?} that both \
+         covers the range and reconstructs finitely: it began at {first}, ended at {last}, \
+         and {exhausted}. A larger scale may satisfy both, and supplying one encodes this \
+         range"
     )]
     QuantizationScaleSearchExhausted {
         /// The parameter slot, where the derivation knows it.
         slot: Option<u64>,
-        /// The exact ratio the search started from.
-        exact: f64,
-        /// Representable steps tried.
-        attempts: u32,
-    },
-
-    /// A value is finite in the source's own element type and not in the `float32` the
-    /// quantize arithmetic runs in.
-    ///
-    /// ADR-044 § 15 narrows a wider source to `float32` before the division, because a
-    /// quantized tensor's logical value *is* a `float32`. A `float64` source may hold a
-    /// magnitude that narrowing turns into an infinity, and no scheme's storage represents
-    /// one — so the conversion is refused where the data holds it, exactly as a NaN is
-    /// (finding Q336-07).
-    #[error(
-        "the value {value} at index {index:?} is finite in the source's element type but \
-         not in the float32 this scheme quantizes in"
-    )]
-    QuantizationValueBeyondCarrier {
-        /// The source value, in its own precision.
-        value: f64,
-        /// Where it is, in logical index order.
-        index: Vec<u64>,
-    },
-
-    /// A supplied quantization parameter is not a value its scheme permits.
-    ///
-    /// Checked at plan time, against the **stored** representation of the parameter: a
-    /// `float16` per-block scale is validated as the `float16` the buffer will hold, not as
-    /// the `float32` the caller passed, because the first is what a reader sees
-    /// (findings Q336-03, Q336-04).
-    #[error("the supplied {role} at slot {slot} is not a value this scheme permits: {reason}")]
-    SuppliedParameterInvalid {
-        /// Which array: `"scale"` or `"zero point"`.
-        role: &'static str,
-        /// The entry's position in that array.
-        slot: u64,
-        /// What the scheme requires of it.
-        reason: &'static str,
+        /// The first candidate tried: the smallest stored scale covering the range.
+        first: f64,
+        /// The last candidate tried, which is a different number from the first.
+        last: f64,
+        /// What ended the search.
+        exhausted: Exhausted,
     },
 
     /// Deriving a scale from the data cannot place the surveyed range inside the storage

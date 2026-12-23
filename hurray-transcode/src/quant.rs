@@ -49,7 +49,7 @@ use hurray_core::{
 
 use crate::cast::{value_form, FloatRepr, Gate, IntRepr, Storage, ValueForm};
 use crate::dest::DestinationBytes;
-use crate::error::{Error, Result};
+use crate::error::{Error, Exhausted, Result};
 use crate::scheme::{invalid_storage, quantum_of, scale_repr, Kind, Quantum};
 use crate::slots::{Grouping, SlotMap};
 use crate::width::ElementWidth;
@@ -225,6 +225,9 @@ impl Values {
                 scale, zero_point, ..
             } => {
                 let scale = match scale {
+                    // Indexing rather than `get`: every slot is below the count the arrays
+                    // were built from, which `SlotMap`'s own test establishes over the same
+                    // strides that produced it.
                     Scales::Float { values, .. } => values[slot],
                     Scales::SharedExponent(bytes) => hurray_core::Mxfp::scale_value(bytes[slot]),
                 };
@@ -237,32 +240,17 @@ impl Values {
     }
 
     /// The scale and zero point governing logical index `idx`.
+    ///
+    /// Resolves the slot and delegates: one parameter lookup, not two descriptions of the
+    /// same one.
     #[inline]
     fn at(&self, idx: &[u64]) -> (f32, i128) {
-        match self {
-            Values::Tensor { scale, zero_point } => (*scale, i128::from(*zero_point)),
-            // See the arm's own documentation: unreachable through the public API, and an
-            // identity mapping rather than a panic if a bug reaches it.
-            Values::Uncalibrated { .. } => (SUBSTITUTE_SCALE, 0),
-            Values::Indexed {
-                slots,
-                scale,
-                zero_point,
-            } => {
-                let slot = slots.slot(idx) as usize;
-                let scale = match scale {
-                    // Indexing rather than `get`: every slot is below the count the
-                    // arrays were built from, which `SlotMap`'s own test establishes over
-                    // the same strides that produced it.
-                    Scales::Float { values, .. } => values[slot],
-                    Scales::SharedExponent(bytes) => hurray_core::Mxfp::scale_value(bytes[slot]),
-                };
-                (
-                    scale,
-                    zero_point.as_ref().map_or(0, |z| i128::from(z[slot])),
-                )
-            }
-        }
+        let slot = match self {
+            Values::Indexed { slots, .. } => slots.slot(idx) as usize,
+            // Neither arm has slots; `at_slot` ignores the index for both.
+            Values::Tensor { .. } | Values::Uncalibrated { .. } => 0,
+        };
+        self.at_slot(slot)
     }
 }
 
@@ -321,43 +309,7 @@ impl Quant {
     /// The quantum that stands for the value `x`.
     #[inline]
     pub(crate) fn quantize(&self, x: f64, idx: &[u64]) -> Quantized {
-        self.quantize_with(x, self.values.at(idx))
-    }
-
-    /// [`Quant::quantize`] with the parameters already selected.
-    ///
-    /// Split out so that a derived plan can be *verified* against the arithmetic the run
-    /// will actually perform, slot by slot, rather than against a second description of it
-    /// (see [`Encoding::verify_derived`]).
-    #[inline]
-    fn quantize_with(&self, x: f64, (scale, zero_point): (f32, i128)) -> Quantized {
-        // The source value in the division's own precision. A `float64` source narrows
-        // here, once, under § Rounding — see this module's header for why the division is
-        // not evaluated in `float64` instead. The survey has already refused any value this
-        // narrowing would turn non-finite.
-        let x = x as f32;
-        match self.encoding.kind {
-            Kind::Affine(repr) => {
-                let quantum = round_to_integer(x / scale);
-                clamp_to(quantum.saturating_add(zero_point), repr)
-            }
-            Kind::Nf4 => nearest_grid_code(x, scale),
-            Kind::Mxfp(quantum) => {
-                let scaled = x / scale;
-                // A finite value divided by a valid but tiny shared exponent overflows
-                // `float32` — `4.0 / 2^-126` does — and no storage type here encodes an
-                // infinity. It saturates at the storage edge of its own sign, counted,
-                // rather than reaching an encoder whose precondition is a finite input
-                // (finding Q336-05).
-                if !scaled.is_finite() {
-                    return saturate_to_edge(scaled, quantum);
-                }
-                match quantum {
-                    Quantum::Int(repr) => clamp_to(round_to_integer(scaled), repr),
-                    Quantum::Float(repr) => encode_finite(scaled, repr),
-                }
-            }
-        }
+        quantize_with(self.encoding.kind, x, self.values.at(idx))
     }
 
     /// Writes one quantum into the destination.
@@ -401,6 +353,46 @@ impl Quant {
             Values::Tensor { .. } => false,
             Values::Indexed { .. } => true,
             Values::Uncalibrated { indexed } => indexed,
+        }
+    }
+}
+
+/// The quantum that stands for `x` under one slot's parameters.
+///
+/// A free function of exactly what the arithmetic needs — the scheme's kind, the value,
+/// and the parameter pair — so that the derived-plan verifier can call the run's own
+/// encoding without owning a [`Quant`], and therefore without a copy of every parameter
+/// array. Building one per slot to evaluate two scalar endpoints made verification
+/// quadratic in the slot count: a 4096×4096 NF4 weight matrix has 262,144 blocks and a
+/// 1 MiB scale array, which is 256 GiB of cumulative copying for two multiplications per
+/// block (finding Q336-15).
+#[inline]
+pub(crate) fn quantize_with(kind: Kind, x: f64, (scale, zero_point): (f32, i128)) -> Quantized {
+    // The source value in the division's own precision. A `float64` source narrows
+    // here, once, under § Rounding — see this module's header for why the division is
+    // not evaluated in `float64` instead. The survey has already refused any value this
+    // narrowing would turn non-finite.
+    let x = x as f32;
+    match kind {
+        Kind::Affine(repr) => {
+            let quantum = round_to_integer(x / scale);
+            clamp_to(quantum.saturating_add(zero_point), repr)
+        }
+        Kind::Nf4 => nearest_grid_code(x, scale),
+        Kind::Mxfp(quantum) => {
+            let scaled = x / scale;
+            // A finite value divided by a valid but tiny shared exponent overflows
+            // `float32` — `4.0 / 2^-126` does — and no storage type here encodes an
+            // infinity. It saturates at the storage edge of its own sign, counted,
+            // rather than reaching an encoder whose precondition is a finite input
+            // (finding Q336-05).
+            if !scaled.is_finite() {
+                return saturate_to_edge(scaled, quantum);
+            }
+            match quantum {
+                Quantum::Int(repr) => clamp_to(round_to_integer(scaled), repr),
+                Quantum::Float(repr) => encode_finite(scaled, repr),
+            }
         }
     }
 }
@@ -1445,20 +1437,33 @@ impl Encoding {
     /// (finding Q336-07, round 3).
     ///
     /// So the guarantee is checked **after** derivation, outside the per-scheme branches,
-    /// through the run's own [`Quant::quantize_with`] and the one shared reconstruction
-    /// formula ([`Kind::reconstruct`]). A scheme added later is covered by construction: it
-    /// cannot be forgotten here, because there is nowhere per-scheme to forget it. The
-    /// per-scheme endpoint checks inside the derivations stay — they are what *find* a good
-    /// scale — but they are no longer what the guarantee rests on.
+    /// through the run's own [`quantize_with`] and the one shared reconstruction formula
+    /// ([`Kind::reconstruct`]). A scheme added later cannot be forgotten *here*, because
+    /// there is nowhere per-scheme to forget it. The per-scheme endpoint checks inside the
+    /// derivations stay — they are what *find* a good scale — but they are no longer what
+    /// the guarantee rests on.
+    ///
+    /// # The precondition a new scheme must meet
+    ///
+    /// "Covered by construction" is about the *dispatch*, not about the sufficiency of
+    /// checking two values, and the distinction is worth stating because it is a design
+    /// precondition rather than a property of this function. Visiting only the surveyed
+    /// minimum and maximum is sound for the five schemes here because each one's encoding
+    /// and reconstruction are **monotone in the value, or bounded independently of it**: the
+    /// affine schemes derive a positive scale and MXFP a positive power of two, so both
+    /// encoders and both reconstructions preserve order; and NF4's reconstruction is bounded
+    /// by its finite scale, the grid's magnitudes never exceeding one. A scheme whose
+    /// encoding is neither monotone nor independently bounded would need this check over more
+    /// than the endpoints, and adding one is the moment to revisit the loop below rather than
+    /// to assume it still suffices.
     fn verify_derived(&self, values: &Values, ranges: &[ValueRange]) -> Result<()> {
         for (slot, range) in ranges.iter().enumerate() {
             if range.is_empty() {
                 continue;
             }
             let parameters = values.at_slot(slot);
-            let quant = self.with(values.clone());
             for endpoint in [range.min, range.max] {
-                let quantized = quant.quantize_with(endpoint, parameters);
+                let quantized = quantize_with(self.kind, endpoint, parameters);
                 if quantized.saturated {
                     return Err(Error::QuantizationDerivationUnverified {
                         slot: slot as u64,
@@ -1496,11 +1501,15 @@ fn at_slot(error: Error, slot: u64) -> Error {
             }
         }
         Error::QuantizationScaleSearchExhausted {
-            exact, attempts, ..
+            first,
+            last,
+            exhausted,
+            ..
         } => Error::QuantizationScaleSearchExhausted {
             slot: Some(slot),
-            exact,
-            attempts,
+            first,
+            last,
+            exhausted,
         },
         other => other,
     }
@@ -1524,21 +1533,35 @@ fn derive_affine(
     } else {
         asymmetric_candidate(range, repr, scale_repr)?
     };
-    // Terminates: a larger denominator cannot increase a quotient, so each widening moves
-    // both endpoints' quanta towards zero, and one or two ulps settle every case. The
-    // bound is a tripwire for that reasoning rather than a policy — reaching it would mean
-    // the argument is wrong, and a loop that cannot end is worse than a scale that is one
-    // ulp wider than it had to be.
+    // The candidate the search started from, kept so that a refusal can report it: the
+    // final candidate is a different number and saying "from" about it is a diagnostic that
+    // misdescribes its own search (finding Q336-14).
+    let first = scale;
+    // A bounded search, and the bound is a *policy* rather than a proof. It was once a
+    // tripwire for the argument that one or two ulps settle every case — a larger
+    // denominator cannot increase a quotient, so each widening moves both endpoints' quanta
+    // towards zero. Requiring a finite **reconstruction** ended that: a larger scale shrinks
+    // the quotient *and* multiplies the same quantum by more, so the two halves are no
+    // longer both monotone in the scale and a scale a few percent larger can satisfy both
+    // where four ulps did not. Refusing after a few steps is therefore a deliberate
+    // conservative choice — refusing is safe, publishing an infinity is not, and hunting for
+    // a scale by reconstruction error is a calibration policy ADR-044 § 3 keeps out of this
+    // crate — and the refusal says so rather than claiming no scale exists.
     for _ in 0..WIDENING_LIMIT {
         if endpoints_fit(range, scale, zero_point, repr) {
             return Ok((scale, zero_point));
         }
         // Stepped in the scale's **stored** format, so what is verified is what the
-        // descriptor will carry. A format with nothing above this scale cannot satisfy the
-        // contract at all, and that is a refusal rather than a silently clipping plan.
+        // descriptor will carry. Running out of representable scales is still a search that
+        // ended without its invariant, not a scale the format cannot hold — the largest
+        // finite `float16` *is* representable, and reporting it as unrepresentable describes
+        // the wrong failure (finding Q336-14).
         let Some(stepped) = next_scale_above(scale_repr, scale) else {
-            return Err(Error::QuantizationScaleUnrepresentable {
-                exact: f64::from(scale),
+            return Err(Error::QuantizationScaleSearchExhausted {
+                slot: None,
+                first: f64::from(first),
+                last: f64::from(scale),
+                exhausted: Exhausted::NoLargerScale,
             });
         };
         scale = stepped;
@@ -1546,22 +1569,17 @@ fn derive_affine(
             zero_point = place_zero_point(range, scale, repr);
         }
     }
-    // The loop is a bounded search, not a policy. Reaching its limit without establishing
-    // the invariant means the derivation failed, and returning the last candidate anyway
-    // publishes a plan that clips while promising not to — the limit has to be a refusal to
-    // be a tripwire at all (finding Q336-07).
-    //
-    // And it says *search exhausted*, not *unrepresentable*. Requiring a finite
-    // reconstruction cost this loop its monotonicity — a larger scale shrinks the quotient
-    // and multiplies the same quantum by more — so a scale a few percent above this one may
-    // satisfy both halves where four steps did not (finding Q336-14).
+    // Reaching the limit without establishing the invariant means the derivation failed.
+    // Returning the last candidate anyway publishes a plan that clips while promising not to
+    // (finding Q336-07).
     if endpoints_fit(range, scale, zero_point, repr) {
         Ok((scale, zero_point))
     } else {
         Err(Error::QuantizationScaleSearchExhausted {
             slot: None,
-            exact: f64::from(scale),
-            attempts: WIDENING_LIMIT,
+            first: f64::from(first),
+            last: f64::from(scale),
+            exhausted: Exhausted::StepLimit(WIDENING_LIMIT),
         })
     }
 }

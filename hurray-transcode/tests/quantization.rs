@@ -23,8 +23,8 @@ use hurray_core::{
     MIN_BUFFER_ALIGNMENT,
 };
 use hurray_transcode::{
-    plan, AlignedDestination, Error, Parameters, Planned, QuantizationScheme, ReadyPlan, RunReport,
-    SurveyQuestion, Target,
+    plan, AlignedDestination, Error, Exhausted, Parameters, Planned, QuantizationScheme, ReadyPlan,
+    RunReport, SurveyQuestion, Target,
 };
 
 // ── The specification's own NF4 table, transcribed from `nf4.md § Lookup Table` ──
@@ -3145,6 +3145,9 @@ fn no_derived_quantization_clips_or_denotes_an_infinity() {
     ];
     let mut converted = 0usize;
     for (scheme, storage, len) in cases {
+        // Per combination, not only globally: the global guard below does not stop *one*
+        // scheme's every case becoming a refusal, which would make its arm vacuous.
+        let mut converted_here = 0usize;
         for magnitude in magnitudes {
             for sign in [1.0f32, -1.0] {
                 let source = float_source(vec![len]);
@@ -3196,8 +3199,14 @@ fn no_derived_quantization_clips_or_denotes_an_infinity() {
                     );
                 }
                 converted += 1;
+                converted_here += 1;
             }
         }
+        assert!(
+            converted_here > 0,
+            "{scheme:?} into {storage}: every magnitude was refused, so this arm asserted \
+             nothing"
+        );
     }
     // A guard against the whole table quietly becoming refusals, which would make every
     // assertion above vacuous.
@@ -3279,4 +3288,126 @@ fn a_supplied_mxfp_exponent_may_denote_an_infinity() {
         decoded.iter().any(|v| !v.is_finite()),
         "a supplied exponent this large should reach an infinity: {decoded:?}"
     );
+}
+
+/// Q336-15: verification must be **linear** in the parameter-slot count.
+///
+/// The verifier built an owning quantizer per slot, which deep-cloned every parameter array
+/// each time: a 4096×4096 NF4 weight matrix has 262,144 blocks and a 1 MiB scale array, so
+/// two multiplications per block cost 256 GiB of cumulative copying. The quadratic behaviour
+/// is in the *source*, not in a wall clock, so this test exercises the many-slot path rather
+/// than timing it — a quadratic implementation makes it visibly slow, and an allocator
+/// assertion would be the stronger instrument if one is ever wired up.
+///
+/// The existing coverage could not have caught it: the invariant tests use 16 elements, and
+/// the partition test's 600k elements have two slots.
+#[test]
+fn a_many_slot_derived_quantization_verifies_linearly() {
+    // 65,536 elements in blocks of 8: 8,192 populated parameter slots.
+    let len = 65_536u64;
+    let source = float_source(vec![len]);
+    let values: Vec<f32> = (0..len as usize)
+        .map(|i| ((i % 251) as f32 - 125.0) / 64.0)
+        .collect();
+    let data = f32_bytes(&values);
+    let target = Target::quantization(QuantizationScheme::Nf4 {
+        axis: 0,
+        block_size: 8,
+    })
+    .with_element_type(ElementType::Uint4);
+    let nf4 = ready(&source, &target, &[&data]);
+    assert_eq!(
+        nf4.outputs()[0].buffers[1].byte_size(),
+        (len / 8) * 4,
+        "one float32 scale per block"
+    );
+    let (buffers, report) = run_all(&nf4, &[&data]);
+    assert_eq!(report.saturated_elements(), 0);
+    // Every block's scale is its own absolute maximum, and every one is usable.
+    let scales: Vec<f32> = buffers[1]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(scales.len() as u64, len / 8);
+    for (slot, scale) in scales.iter().enumerate() {
+        assert!(
+            scale.is_finite() && *scale >= 0.0,
+            "slot {slot}: scale {scale}"
+        );
+    }
+    // And the same at an asymmetric affine geometry, where both parameter arrays are cloned
+    // by the defective version.
+    let target = Target::quantization(QuantizationScheme::PerBlockAffine {
+        axis: 0,
+        block_size: 8,
+        symmetric: false,
+        scale_type: ElementType::Float32,
+    })
+    .with_element_type(ElementType::Int8);
+    let affine = ready(&source, &target, &[&data]);
+    let (_, report) = run_all(&affine, &[&data]);
+    assert_eq!(report.saturated_elements(), 0);
+}
+
+/// Q336-13's second counterexample, which the round-3 commit fixed without a test of its
+/// own: a `float64` value that narrows to **negative zero** is not a negative value in the
+/// arithmetic domain, so a symmetric unsigned derivation must accept it.
+#[test]
+fn a_negative_value_that_narrows_to_negative_zero_is_not_negative() {
+    let source = f64_source(vec![4]);
+    let data = f64_bytes(&[-1e-50, 0.0, 1.0, 0.5]);
+    let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+        .with_element_type(ElementType::Uint8);
+    // Accepted: the surveyed range is `[-0.0, 1.0]`, whose minimum is not below zero.
+    let ready = ready(&source, &target, &[&data]);
+    let (buffers, report) = run_all(&ready, &[&data]);
+    assert_eq!(report.saturated_elements(), 0);
+    // `-1e-50` encodes as quantum 0, which denotes 0.0 — the nearest value the scheme has.
+    assert_eq!(buffers[0][0], 0);
+    // And the same tensor in `float32`, where the value *is* a genuine negative, is refused:
+    // the two domains differ and the derivation now reasons in the one the run uses.
+    let f32_source_desc = float_source(vec![4]);
+    let f32_data = f32_bytes(&[-1.0, 0.0, 1.0, 0.5]);
+    let Planned::NeedsSurvey(survey) =
+        plan(&f32_source_desc, &target).expect("a plannable conversion")
+    else {
+        panic!("a derived quantization surveys")
+    };
+    assert!(matches!(
+        survey.survey(&[&[&f32_data]]),
+        Err(Error::QuantizationRangeUnrepresentable { .. })
+    ));
+}
+
+/// Q336-14's diagnostic: the refusal reports the candidate it *began* at and the one it
+/// *ended* at, which are different numbers, and says which kind of exhaustion ended it.
+#[test]
+fn a_search_exhaustion_refusal_describes_its_own_search() {
+    let source = float_source(vec![4]);
+    // `f32::MAX` symmetric into `int8`: the scale must reach `x / 127` to avoid clipping and
+    // stay below `f32::MAX / 127` to reconstruct finitely, and rounding away from zero puts
+    // the first candidate just outside the second bound.
+    let data = f32_bytes(&[f32::MAX, -f32::MAX, 0.0, 1.0]);
+    let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
+        .with_element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+    else {
+        panic!("a derived quantization surveys")
+    };
+    let refused = survey
+        .survey(&[&[&data]])
+        .expect_err("no scale satisfies both halves");
+    let Error::QuantizationScaleSearchExhausted {
+        first,
+        last,
+        exhausted,
+        ..
+    } = refused
+    else {
+        panic!("expected a search-exhaustion refusal, got {refused:?}")
+    };
+    // The two candidates are distinct, which is the whole point of reporting both: the
+    // message used to call the final one the starting point.
+    assert!(first < last, "first {first} should be below last {last}");
+    assert_eq!(exhausted, Exhausted::StepLimit(4));
 }
