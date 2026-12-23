@@ -57,6 +57,34 @@ impl Quantum {
     }
 }
 
+impl Kind {
+    /// The `float32` a stored quantum denotes, under this scheme's own dequantization
+    /// formula.
+    ///
+    /// **The** implementation of that arithmetic, and it is shared deliberately.
+    /// [`crate::dequant`] uses it to convert a quantized tensor, and [`crate::quant`] uses
+    /// it to check that a *derived* encoding reconstructs finitely — and a second copy is
+    /// how the two would come to disagree about the tensor one of them just produced. The
+    /// three rules each formula needs are here once:
+    ///
+    /// - The affine difference is exact in `i128`, where `quantization.md` specifies
+    ///   `int32`: the two agree for every storage type whose range cannot overflow it, and
+    ///   for `int32`/`uint32` storage — where the specified arithmetic can overflow and says
+    ///   nothing about what then happens — this is the mathematical answer rather than a
+    ///   wrap ([#319](https://github.com/pgillet/hurray/issues/319)). The cast to `float32`
+    ///   rounds to nearest with ties to even, as the formula requires.
+    /// - NF4's quantum is the low 4 bits, its storage type being `uint4`.
+    /// - MXFP's storage denotes an integer or a float by its own type.
+    #[inline]
+    pub(crate) fn reconstruct(self, scale: f32, zero_point: i128, bits: u64) -> f32 {
+        match self {
+            Kind::Affine(repr) => (repr.decode(bits) - zero_point) as f32 * scale,
+            Kind::Nf4 => scale * hurray_core::NF4_LUT[(bits & 0xF) as usize],
+            Kind::Mxfp(q) => scale * q.value(bits),
+        }
+    }
+}
+
 /// How a scheme reads one stored quantum, from the scheme and the storage type together.
 ///
 /// Fallible rather than total, and the error is the same one

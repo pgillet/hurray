@@ -1202,6 +1202,55 @@ because a round-trip test cannot find it — two symmetric errors cancel.
 >   mixed-sign range with one fixed zero point and unsigned quanta. The diagnostic now says
 >   both.
 
+> **Amendment (2026-12-23, round 3).** Eleven of twelve findings resolved; the twelfth was
+> the *same defect shape for the third time*, and the review named the pattern better than
+> the previous two amendments did:
+>
+> 1. the invariant is formulated generally; 2. the correction is implemented in one
+> arithmetic path; 3. another path retains the previous behaviour; 4. a regression test
+> verifies the immediate symptom but not the full invariant.
+>
+> Round 2 added "a derived plan does not denote an infinity" and enforced it in
+> `derive_affine`'s endpoint check. MXFP's derivation checked only that the *quantum* fit, so
+> a derived plan published `f32::MAX` as a tensor denoting `+inf`, reporting no saturation —
+> and the property test added in the same commit already contained the input that showed it
+> (`3.0e38` into `float4_e2m1`), passing because it asserted on the saturation counter and
+> never decoded anything.
+>
+> **So the guarantee is no longer enforced per scheme.** `Encoding::verify_derived` runs
+> *after* derivation, outside the per-scheme branches, over every slot's surveyed endpoints:
+> it quantizes through the run's own leaf and reconstructs through
+> `Kind::reconstruct` — the one shared implementation of each scheme's dequantization
+> formula, which [`crate::dequant`] now uses too. A scheme added later is covered by
+> construction, because there is nowhere per-scheme to forget it. The endpoint checks inside
+> the derivations stay: they are what *finds* a good scale, but they are no longer what the
+> guarantee rests on.
+>
+> **Two structural lessons, and they outrank the defect.** First: when an invariant is stated
+> for a family, enforce it at the point where the family converges, not in each member — a
+> rule applied member by member will be applied to the member that prompted it. Second: a
+> test asserting a *counter* does not establish a property of the *output*. Zero saturation
+> and finite reconstruction are different claims, and only decoding the published tensor
+> through its own descriptor distinguishes them.
+>
+> Two conservative-refusal corrections came with it:
+>
+> - **The parameter survey accumulated the wrong domain.** The previous amendment's own rule
+>   — "a survey must establish its facts about the values the arithmetic will use" — was
+>   applied to the non-finite gate and not to the range accumulator, which kept collecting
+>   the source's `float64`. A `float64` just above `float32`'s largest finite magnitude
+>   narrows to exactly `f32::MAX` and has a perfectly good NF4 encoding; deriving from the
+>   un-narrowed value asked for a scale no `float32` can hold and refused it. The accumulator
+>   now takes the narrowed value, widened back losslessly.
+> - **Search exhaustion is not unrepresentability.** Requiring a finite reconstruction cost
+>   the widening loop its monotonicity: a larger scale shrinks the quotient *and* multiplies
+>   the same quantum by more, so "one or two ulps settle every case" is no longer true and a
+>   scale a few percent larger can satisfy both halves where four steps did not. The loop
+>   stays bounded — refusing is safe, publishing an infinity is not, and hunting for a scale
+>   by reconstruction error is a calibration policy § 3 keeps out of this crate — but it now
+>   reports `QuantizationScaleSearchExhausted`, which says a larger scale may exist, rather
+>   than claiming none does.
+
 - **Dequantization reproduces the spec's arithmetic exactly, not something better.** The
   subtraction is exact, the difference is converted to `float32`, the multiply is `float32`,
   and a `float64` target widens that `float32` result rather than recomputing the multiply in

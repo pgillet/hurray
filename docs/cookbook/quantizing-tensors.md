@@ -210,6 +210,12 @@ rather than argued**:
   which makes the low end exact by construction rather than leaving a rounding gap.
 - Both endpoints are then quantized **through the run's own arithmetic**, and the scale is
   widened by an ulp until neither leaves the storage range.
+- And the whole thing is verified once more after derivation, for every scheme in one place:
+  each slot's endpoints are quantized through the run's leaf and reconstructed through the
+  specification's own dequantization formula, and the plan is refused unless nothing clips
+  and every reconstruction is finite. That check sits *outside* the per-scheme derivations
+  deliberately — enforcing a family-wide invariant inside each member is how MXFP came to be
+  the member it was not enforced for.
 
 Two degenerate ranges have named answers, because a survey meets both. A **constant**
 tensor — every value equal, an all-zero tensor included — makes the exact scale zero, which
@@ -298,7 +304,9 @@ What it refuses:
   per-block scale reaches long before `float32` does. Clamping it would be a scale that
   clips, which is the one thing a derived parameter promises not to do. A range no scale can
   *reconstruct* finitely is refused for the same reason — a derived plan does not turn a
-  finite source into an infinite logical value, though a supplied scale may.
+  finite source into an infinite logical value, though a supplied scale may. Where the
+  bounded search simply ran out of steps, the refusal says so rather than claiming no scale
+  exists.
 - **A value finite in the source's type and not in `float32`.** The division is `float32`, so
   a `float64` source holding `1e40` has no quantum at all: the survey refuses it exactly as
   it refuses a NaN.
