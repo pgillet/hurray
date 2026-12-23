@@ -34,7 +34,6 @@
 use hurray_core::descriptor::TensorDescriptor;
 use hurray_core::{
     validate_axis, validate_buffer_placement, ElementType, Mxfp, QuantizationDescriptor, Shape,
-    NF4_LUT,
 };
 
 use crate::cast::{value_form, FloatRepr, Gate, Storage, ValueForm};
@@ -531,20 +530,10 @@ impl Dequant {
     pub(crate) fn value(&self, data: &[u8], buffers: &[&[u8]], at: usize, idx: &[u64]) -> f64 {
         let (scale, zero_point) = self.params.at(buffers, idx);
         let bits = self.storage.read(data, at, 0);
-        let value = match self.kind {
-            // The difference is exact in `i128`, where `quantization.md` specifies
-            // `int32`: the two agree for every storage type whose range cannot overflow
-            // it, and for `int32`/`uint32` storage — where the specified arithmetic can
-            // overflow and says nothing about what then happens — this is the
-            // mathematical answer rather than a wrap
-            // ([#319](https://github.com/pgillet/hurray/issues/319)). The cast to
-            // `float32` rounds to nearest with ties to even, as the formula requires.
-            Kind::Affine(repr) => (repr.decode(bits) - zero_point) as f32 * scale,
-            // The low 4 bits are the whole quantum: NF4's storage type is `uint4`.
-            Kind::Nf4 => scale * NF4_LUT[(bits & 0xF) as usize],
-            Kind::Mxfp(q) => scale * q.value(bits),
-        };
-        f64::from(value)
+        // The formula lives in `Kind::reconstruct`, which the quantize direction's derived
+        // plan checks itself against — one arithmetic, so the two cannot disagree about the
+        // tensor one of them produced.
+        f64::from(self.kind.reconstruct(scale, zero_point, bits))
     }
 
     /// Writes one dequantized value into the destination.

@@ -2982,37 +2982,62 @@ fn a_value_beyond_the_float32_carrier_is_refused_by_every_scheme() {
 /// The boundary the carrier rule must *not* refuse: a `float64` value above `f32::MAX` that
 /// still rounds to a finite `float32`. Testing the narrowing is what distinguishes it from a
 /// comparison against `f32::MAX`, which would refuse these.
+///
+/// The first version of this test accepted a refusal as a pass, which made its name a claim
+/// it did not establish. It now requires the conversion to **succeed** and the output to
+/// decode finitely — which is also what caught that the parameter survey was accumulating
+/// the `float64` values rather than the narrowed ones the arithmetic uses (finding Q336-13).
 #[test]
 fn a_float64_value_that_narrows_finitely_still_converts() {
-    // Halfway between `f32::MAX` and the first magnitude `float32` cannot reach rounds *down*
-    // to `f32::MAX` under ties-to-even, so these are all finite after narrowing.
+    // Strictly below the midpoint between `f32::MAX` and `2^128`, so each rounds *down* to
+    // `f32::MAX` rather than to the infinity ties-to-even would give at the midpoint itself.
     let largest = f64::from(f32::MAX);
     for value in [largest, largest * (1.0 + 1e-9), 3.4028235e38] {
         assert!((value as f32).is_finite(), "{value} should narrow finitely");
-        let source = f64_source(vec![4]);
-        let data = f64_bytes(&[value, -value, 0.0, value / 2.0]);
-        let target = Target::quantization(QuantizationScheme::PerTensorAffine { symmetric: true })
-            .with_element_type(ElementType::Int8);
-        let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
-        else {
-            panic!("a quantization surveys")
-        };
-        // The carrier does not refuse it. The *derivation* may still refuse this range,
-        // because no scale both reaches `f32::MAX` and reconstructs finitely — that is a
-        // different refusal, and the point here is that it is not the carrier's.
-        match survey.survey(&[&[&data]]) {
-            Ok(_) => {}
-            Err(Error::QuantizationScaleUnrepresentable { .. }) => {}
-            Err(other) => panic!("{value}: unexpected refusal {other:?}"),
+        // NF4 is round 3's own counterexample: a scale of `f32::MAX` with code 15
+        // reconstructs to `f32::MAX`, so this must *succeed*. (MXFP at this magnitude is a
+        // different story — its quantum times its shared exponent overflows whatever the
+        // exponent, and refusing is then correct; `derived_mxfp_never_publishes_an_infinite
+        // _reconstruction` covers that.)
+        for (scheme, storage, len) in [(
+            QuantizationScheme::Nf4 {
+                axis: 0,
+                block_size: 8,
+            },
+            ElementType::Uint4,
+            8u64,
+        )] {
+            let source = f64_source(vec![len]);
+            let values: Vec<f64> = (0..len as usize)
+                .map(|i| if i % 2 == 0 { value } else { -value / 4.0 })
+                .collect();
+            let data = f64_bytes(&values);
+            let target = Target::quantization(scheme).with_element_type(storage);
+            let ready = ready(&source, &target, &[&data]);
+            let (buffers, report) = run_all(&ready, &[&data]);
+            assert_eq!(report.saturated_elements(), 0, "{scheme:?} at {value}");
+            // And every decoded value is finite, which is the half a saturation count does
+            // not establish.
+            for decoded in dequantize_output(&ready, &buffers, len as usize) {
+                assert!(
+                    decoded.is_finite(),
+                    "{scheme:?} at {value} decoded {decoded}"
+                );
+            }
         }
     }
 }
 
-/// Q336-07: a derived plan never saturates. The MXFP derivation used to return an exponent
-/// whose invariant had failed, which clipped every element of its block and reported it —
-/// in the path § 9 says cannot clip at all.
+/// ADR-044 § 9's guarantee, over every scheme and as the **observable output**: a derived
+/// plan neither clips nor publishes a tensor denoting an infinity.
+///
+/// Both halves matter and the first version checked only the first. `saturated_elements()`
+/// is a fact about the encoding operation; "the decoded value is finite" is a fact about the
+/// tensor. A derived MXFP plan satisfied the counter and denoted `+inf` — and this very test
+/// already contained the input that showed it, `3.0e38` into `float4_e2m1`, passing because
+/// it never decoded anything (finding Q336-07, round 3).
 #[test]
-fn no_derived_quantization_reports_saturation() {
+fn no_derived_quantization_clips_or_denotes_an_infinity() {
     let cases: Vec<(QuantizationScheme, ElementType, u64)> = vec![
         (
             QuantizationScheme::PerTensorAffine { symmetric: false },
@@ -3020,9 +3045,34 @@ fn no_derived_quantization_reports_saturation() {
             16,
         ),
         (
+            QuantizationScheme::PerTensorAffine { symmetric: true },
+            ElementType::Int8,
+            16,
+        ),
+        (
             QuantizationScheme::PerChannelAffine {
                 axis: 0,
                 symmetric: true,
+            },
+            ElementType::Int8,
+            16,
+        ),
+        (
+            QuantizationScheme::PerBlockAffine {
+                axis: 0,
+                block_size: 4,
+                symmetric: false,
+                scale_type: ElementType::Float32,
+            },
+            ElementType::Int8,
+            16,
+        ),
+        (
+            QuantizationScheme::PerBlockAffine {
+                axis: 0,
+                block_size: 4,
+                symmetric: true,
+                scale_type: ElementType::Float16,
             },
             ElementType::Int8,
             16,
@@ -3048,53 +3098,185 @@ fn no_derived_quantization_reports_saturation() {
                 axis: 0,
                 block_size: 16,
             },
+            ElementType::Float8E4M3,
+            16,
+        ),
+        (
+            QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            },
+            ElementType::Float8E5M2,
+            16,
+        ),
+        (
+            QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            },
             ElementType::Int8,
             16,
         ),
+        (
+            QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            },
+            ElementType::Int4,
+            16,
+        ),
     ];
-    // Magnitudes across many binades, including the ones that tempt an exponent off by one.
+    // Magnitudes across many binades, the ones that tempt an exponent off by one, and the
+    // top of `float32`'s range where a reconstruction overflows.
     let magnitudes = [
-        7.5f32,
+        f32::MAX,
+        3.0e38,
+        1.7e38,
+        65504.0,
+        448.0,
+        7.5,
         6.0,
         1.0,
         0.5,
         1e-8,
         1e8,
-        3.0e38,
         1.175_494_4e-38,
-        65504.0,
-        448.0,
+        f32::MIN_POSITIVE,
     ];
+    let mut converted = 0usize;
     for (scheme, storage, len) in cases {
         for magnitude in magnitudes {
-            let source = float_source(vec![len]);
-            let values: Vec<f32> = (0..len as usize)
-                .map(|i| {
-                    if i % 3 == 0 {
-                        magnitude
-                    } else {
-                        -magnitude / 2.0
+            for sign in [1.0f32, -1.0] {
+                let source = float_source(vec![len]);
+                let values: Vec<f32> = (0..len as usize)
+                    .map(|i| {
+                        if i % 3 == 0 {
+                            sign * magnitude
+                        } else {
+                            -sign * magnitude / 2.0
+                        }
+                    })
+                    .collect();
+                let data = f32_bytes(&values);
+                let target = Target::quantization(scheme).with_element_type(storage);
+                let Planned::NeedsSurvey(survey) =
+                    plan(&source, &target).expect("a plannable conversion")
+                else {
+                    panic!("a derived quantization surveys")
+                };
+                // A refusal is an acceptable outcome — the guarantee is about what gets
+                // *published* — but it must be one of the derivation's own, not an
+                // unrelated regression.
+                let ready = match survey.survey(&[&[&data]]) {
+                    Ok(ready) => ready,
+                    Err(
+                        Error::QuantizationScaleUnrepresentable { .. }
+                        | Error::QuantizationScaleSearchExhausted { .. }
+                        | Error::QuantizationDerivationUnverified { .. }
+                        | Error::QuantizationRangeUnrepresentable { .. },
+                    ) => continue,
+                    Err(other) => {
+                        panic!("{scheme:?} into {storage} at {sign} × {magnitude}: {other:?}")
                     }
-                })
-                .collect();
-            let data = f32_bytes(&values);
-            let target = Target::quantization(scheme).with_element_type(storage);
-            let planned = plan(&source, &target).expect("a plannable conversion");
-            let Planned::NeedsSurvey(survey) = planned else {
-                panic!("a derived quantization surveys")
-            };
-            // A refusal is acceptable; a published plan that clips is not.
-            let Ok(ready) = survey.survey(&[&[&data]]) else {
-                continue;
-            };
-            let (_, report) = run_all(&ready, &[&data]);
-            assert_eq!(
-                report.saturated_elements(),
-                0,
-                "{scheme:?} into {storage} at {magnitude}: a derived plan clipped \
-                 {} element(s)",
-                report.saturated_elements()
-            );
+                };
+                let (buffers, report) = run_all(&ready, &[&data]);
+                assert_eq!(
+                    report.saturated_elements(),
+                    0,
+                    "{scheme:?} into {storage} at {sign} × {magnitude}: a derived plan clipped"
+                );
+                for (i, decoded) in dequantize_output(&ready, &buffers, len as usize)
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert!(
+                        decoded.is_finite(),
+                        "{scheme:?} into {storage} at {sign} × {magnitude}: element {i} \
+                         decoded {decoded}"
+                    );
+                }
+                converted += 1;
+            }
         }
     }
+    // A guard against the whole table quietly becoming refusals, which would make every
+    // assertion above vacuous.
+    assert!(
+        converted > 100,
+        "only {converted} conversions were exercised"
+    );
+}
+
+/// The counterexamples round 3 named, each by storage type: `f32::MAX` and `3.0e38` into a
+/// derived MXFP plan published a tensor denoting an infinity while reporting no saturation.
+#[test]
+fn derived_mxfp_never_publishes_an_infinite_reconstruction() {
+    let storages = [
+        ElementType::Int8,
+        ElementType::Int4,
+        ElementType::Float8E4M3,
+        ElementType::Float8E5M2,
+        ElementType::Float4E2M1,
+        ElementType::Float6E2M3,
+        ElementType::Float6E3M2,
+    ];
+    for storage in storages {
+        for magnitude in [f32::MAX, 3.0e38, -f32::MAX, -3.0e38] {
+            let source = float_source(vec![16]);
+            let data = f32_bytes(&[magnitude; 16]);
+            let target = Target::quantization(QuantizationScheme::Mxfp {
+                axis: 0,
+                block_size: 16,
+            })
+            .with_element_type(storage);
+            let Planned::NeedsSurvey(survey) =
+                plan(&source, &target).expect("a plannable conversion")
+            else {
+                panic!("a derived quantization surveys")
+            };
+            match survey.survey(&[&[&data]]) {
+                // Refusing is the acceptable outcome, and it must name the guarantee.
+                Err(Error::QuantizationDerivationUnverified { .. })
+                | Err(Error::QuantizationScaleUnrepresentable { .. })
+                | Err(Error::QuantizationScaleSearchExhausted { .. }) => {}
+                Err(other) => panic!("{storage} at {magnitude:e}: {other:?}"),
+                Ok(ready) => {
+                    // Or it converts, and then every decoded value is finite.
+                    let (buffers, report) = run_all(&ready, &[&data]);
+                    assert_eq!(report.saturated_elements(), 0, "{storage} at {magnitude:e}");
+                    for decoded in dequantize_output(&ready, &buffers, 16) {
+                        assert!(
+                            decoded.is_finite(),
+                            "{storage} at {magnitude:e} decoded {decoded}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The documented distinction: a **supplied** scale may denote an infinity, because those are
+/// the caller's parameters denoting what they denote. Only the derived path promises more.
+#[test]
+fn a_supplied_mxfp_exponent_may_denote_an_infinity() {
+    let source = float_source(vec![16]);
+    // With a shared exponent of 2^127, `3e38` normalises to ~1.76 and rounds to a quantum of
+    // 2 — which denotes 2^128, a magnitude `float32` cannot hold.
+    let data = f32_bytes(&[3.0e38f32; 16]);
+    let target = Target::quantization_with_parameters(
+        QuantizationScheme::Mxfp {
+            axis: 0,
+            block_size: 16,
+        },
+        Parameters::SharedExponents(vec![254]),
+    )
+    .with_element_type(ElementType::Int8);
+    let ready = ready(&source, &target, &[&data]);
+    let (buffers, _) = run_all(&ready, &[&data]);
+    let decoded = dequantize_output(&ready, &buffers, 16);
+    assert!(
+        decoded.iter().any(|v| !v.is_finite()),
+        "a supplied exponent this large should reach an infinity: {decoded:?}"
+    );
 }

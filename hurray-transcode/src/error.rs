@@ -430,14 +430,37 @@ pub enum Error {
         found: usize,
     },
 
-    /// No scale the scheme can store meets the derived-parameter contract for this data.
+    /// A derived plan failed the guarantee ADR-044 § 9 makes of it: that no element clips
+    /// and no element's reconstruction is an infinity.
     ///
-    /// Two ways to reach it, and both are refusals rather than clamps because a clamped
-    /// scale is a scale that clips — the one thing a derived parameter promises not to do.
-    /// The surveyed range may need a magnitude the scale type cannot hold, which a
-    /// `float16` or `bfloat16` per-block scale reaches long before `float32` does; or a
-    /// wider source may hold a value that is finite in its own type and not in the
-    /// `float32` the quantize arithmetic runs in.
+    /// Raised by the check that runs **after** derivation, over the run's own arithmetic and
+    /// the specification's own dequantization formula — so it covers every scheme rather
+    /// than the ones whose derivation remembered to look. A refusal here is this crate
+    /// declining to publish a tensor it cannot stand behind, not a statement that the data
+    /// is unquantizable: supplying parameters encodes the same range, with the clipping made
+    /// observable instead.
+    #[error(
+        "the parameters derived for slot {slot} do not satisfy this crate's derived-plan \
+         guarantee: {reason}"
+    )]
+    QuantizationDerivationUnverified {
+        /// The parameter slot whose range failed — a channel or a block index, and `0` for
+        /// a per-tensor scheme.
+        slot: u64,
+        /// Which half of the guarantee failed.
+        reason: &'static str,
+    },
+
+    /// The scale this data's range requires is one the scheme cannot store.
+    ///
+    /// A refusal rather than a clamp, because a clamped scale is a scale that clips — the
+    /// one thing a derived parameter promises not to do. A `float16` or `bfloat16` per-block
+    /// scale reaches this long before `float32` does.
+    ///
+    /// This names a real representational limit. Where the derivation instead ran out of
+    /// *search*, [`Error::QuantizationScaleSearchExhausted`] says so: the two were one
+    /// variant, whose message claimed no conforming scale existed in cases where one did
+    /// (finding Q336-14).
     #[error(
         "no scale this scheme can store is at or above {exact}, which this data's range \
          requires"
@@ -445,6 +468,35 @@ pub enum Error {
     QuantizationScaleUnrepresentable {
         /// The exact ratio a conforming scale would have to reach.
         exact: f64,
+    },
+
+    /// The derivation's bounded search did not find a scale satisfying its contract, which
+    /// is **not** a proof that none exists.
+    ///
+    /// The search advances one representable step at a time from the smallest scale that
+    /// covers the range, and stops after a few. That was sound while the only requirement
+    /// was that the quantum fit: a larger scale shrinks the quotient monotonically, so one
+    /// or two steps settled it. Requiring the *reconstruction* to be finite broke the
+    /// monotonicity — a larger scale multiplies the same quantum by more — so a range can
+    /// now be refused while a scale a few percent larger would satisfy both halves
+    /// (finding Q336-14).
+    ///
+    /// Kept as a conservative refusal rather than widened into an unbounded search: refusing
+    /// is safe, publishing an infinite logical value is not, and a derivation that hunts for
+    /// a scale by reconstruction error is a calibration policy this crate does not own
+    /// (ADR-044 § 3). A caller who wants that range encoded supplies the parameters.
+    #[error(
+        "this crate's bounded derivation search did not find a scale for slot {slot:?} that \
+         both covers the range and reconstructs finitely, after {attempts} step(s) from \
+         {exact}; a larger scale may exist, and supplying one encodes this range"
+    )]
+    QuantizationScaleSearchExhausted {
+        /// The parameter slot, where the derivation knows it.
+        slot: Option<u64>,
+        /// The exact ratio the search started from.
+        exact: f64,
+        /// Representable steps tried.
+        attempts: u32,
     },
 
     /// A value is finite in the source's own element type and not in the `float32` the

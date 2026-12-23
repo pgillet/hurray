@@ -215,6 +215,27 @@ impl Values {
         }
     }
 
+    /// The scale and zero point at one parameter slot.
+    #[inline]
+    fn at_slot(&self, slot: usize) -> (f32, i128) {
+        match self {
+            Values::Tensor { scale, zero_point } => (*scale, i128::from(*zero_point)),
+            Values::Uncalibrated { .. } => (SUBSTITUTE_SCALE, 0),
+            Values::Indexed {
+                scale, zero_point, ..
+            } => {
+                let scale = match scale {
+                    Scales::Float { values, .. } => values[slot],
+                    Scales::SharedExponent(bytes) => hurray_core::Mxfp::scale_value(bytes[slot]),
+                };
+                (
+                    scale,
+                    zero_point.as_ref().map_or(0, |z| i128::from(z[slot])),
+                )
+            }
+        }
+    }
+
     /// The scale and zero point governing logical index `idx`.
     #[inline]
     fn at(&self, idx: &[u64]) -> (f32, i128) {
@@ -300,10 +321,20 @@ impl Quant {
     /// The quantum that stands for the value `x`.
     #[inline]
     pub(crate) fn quantize(&self, x: f64, idx: &[u64]) -> Quantized {
-        let (scale, zero_point) = self.values.at(idx);
+        self.quantize_with(x, self.values.at(idx))
+    }
+
+    /// [`Quant::quantize`] with the parameters already selected.
+    ///
+    /// Split out so that a derived plan can be *verified* against the arithmetic the run
+    /// will actually perform, slot by slot, rather than against a second description of it
+    /// (see [`Encoding::verify_derived`]).
+    #[inline]
+    fn quantize_with(&self, x: f64, (scale, zero_point): (f32, i128)) -> Quantized {
         // The source value in the division's own precision. A `float64` source narrows
         // here, once, under § Rounding — see this module's header for why the division is
-        // not evaluated in `float64` instead.
+        // not evaluated in `float64` instead. The survey has already refused any value this
+        // narrowing would turn non-finite.
         let x = x as f32;
         match self.encoding.kind {
             Kind::Affine(repr) => {
@@ -862,10 +893,22 @@ impl Encoding {
         }
     }
 
-    /// The value the source element at `at` denotes.
+    /// The value the source element at `at` denotes, in the source's own precision.
     #[inline]
     pub(crate) fn read_value(&self, data: &[u8], at: usize) -> f64 {
         self.src_repr.decode(self.src.read(data, at, 0))
+    }
+
+    /// The same value **in the carrier the arithmetic runs in**, widened back for
+    /// accumulation.
+    ///
+    /// What a parameter survey must accumulate: the derivation's job is to pick a scale for
+    /// the values the run will divide, and those are the narrowed ones (finding Q336-13).
+    /// Widening the `float32` back to `float64` is lossless, so the accumulator keeps one
+    /// type for every source.
+    #[inline]
+    pub(crate) fn carrier_value(&self, data: &[u8], at: usize) -> f64 {
+        f64::from(self.read_value(data, at) as f32)
     }
 
     /// What a survey must establish before any scheme may quantize: that the data holds
@@ -1386,7 +1429,57 @@ impl Encoding {
         // what turns it into a refusal instead of a published non-conforming tensor
         // (finding Q336-07).
         self.validate(&values)?;
+        self.verify_derived(&values, ranges)?;
         Ok(values)
+    }
+
+    /// Establishes ADR-044 § 9's guarantee over the parameters just derived: **no element
+    /// clips, and no element's reconstruction is an infinity.**
+    ///
+    /// # Why this is one check and not five
+    ///
+    /// Three review rounds found the same shape of defect: an invariant stated generally,
+    /// enforced in the arithmetic path that prompted it, and absent from the others. The
+    /// affine derivation verified its endpoints; MXFP's did not, so a derived plan published
+    /// `f32::MAX` as a tensor denoting an **infinity**, reporting no saturation
+    /// (finding Q336-07, round 3).
+    ///
+    /// So the guarantee is checked **after** derivation, outside the per-scheme branches,
+    /// through the run's own [`Quant::quantize_with`] and the one shared reconstruction
+    /// formula ([`Kind::reconstruct`]). A scheme added later is covered by construction: it
+    /// cannot be forgotten here, because there is nowhere per-scheme to forget it. The
+    /// per-scheme endpoint checks inside the derivations stay — they are what *find* a good
+    /// scale — but they are no longer what the guarantee rests on.
+    fn verify_derived(&self, values: &Values, ranges: &[ValueRange]) -> Result<()> {
+        for (slot, range) in ranges.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let parameters = values.at_slot(slot);
+            let quant = self.with(values.clone());
+            for endpoint in [range.min, range.max] {
+                let quantized = quant.quantize_with(endpoint, parameters);
+                if quantized.saturated {
+                    return Err(Error::QuantizationDerivationUnverified {
+                        slot: slot as u64,
+                        reason: "the surveyed range's endpoint saturates, which a derived \
+                                 scale must never let happen",
+                    });
+                }
+                // The value the published tensor would denote, through the same formula a
+                // conforming reader will use.
+                let (scale, zero_point) = parameters;
+                let reconstructed = self.kind.reconstruct(scale, zero_point, quantized.bits);
+                if !reconstructed.is_finite() {
+                    return Err(Error::QuantizationDerivationUnverified {
+                        slot: slot as u64,
+                        reason: "the endpoint's quantum reconstructs as an infinity, so this \
+                                 derived plan would publish a tensor denoting one",
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1402,6 +1495,13 @@ fn at_slot(error: Error, slot: u64) -> Error {
                 slot: Some(slot),
             }
         }
+        Error::QuantizationScaleSearchExhausted {
+            exact, attempts, ..
+        } => Error::QuantizationScaleSearchExhausted {
+            slot: Some(slot),
+            exact,
+            attempts,
+        },
         other => other,
     }
 }
@@ -1448,13 +1548,20 @@ fn derive_affine(
     }
     // The loop is a bounded search, not a policy. Reaching its limit without establishing
     // the invariant means the derivation failed, and returning the last candidate anyway
-    // publishes a plan that clips while promising not to — the limit has to be a refusal
-    // to be a tripwire at all (finding Q336-07).
+    // publishes a plan that clips while promising not to — the limit has to be a refusal to
+    // be a tripwire at all (finding Q336-07).
+    //
+    // And it says *search exhausted*, not *unrepresentable*. Requiring a finite
+    // reconstruction cost this loop its monotonicity — a larger scale shrinks the quotient
+    // and multiplies the same quantum by more — so a scale a few percent above this one may
+    // satisfy both halves where four steps did not (finding Q336-14).
     if endpoints_fit(range, scale, zero_point, repr) {
         Ok((scale, zero_point))
     } else {
-        Err(Error::QuantizationScaleUnrepresentable {
+        Err(Error::QuantizationScaleSearchExhausted {
+            slot: None,
             exact: f64::from(scale),
+            attempts: WIDENING_LIMIT,
         })
     }
 }

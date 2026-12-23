@@ -1386,7 +1386,14 @@ impl Remap {
             let at = self.address_of(&self.src, &idx);
             let slot = encoding.slot(&idx);
             debug_assert!(slot < slots, "a slot outside the scheme's parameter count");
-            ranges[slot as usize].update(encoding.read_value(data, at));
+            // The **narrowed** value, which is the one the arithmetic will divide: ADR-044
+            // § 15 narrows a wider source to `float32` before the division, and deriving a
+            // scale from the `float64` the buffer holds reasons in a different domain from
+            // the run. That refused a conforming NF4 encoding of a `float64` just above
+            // `float32`'s largest finite magnitude — a value the carrier gate accepts,
+            // because it narrows finitely (finding Q336-13). The gate has already refused
+            // anything this narrowing would turn non-finite, so nothing is lost here.
+            ranges[slot as usize].update(encoding.carrier_value(data, at));
         }
         encoding.derive(&ranges)
     }

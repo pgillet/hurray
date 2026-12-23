@@ -46,7 +46,19 @@ workspace share one version and are released together.
   `quantization.md § Buffer Table Placement Rules` fixes and as the distinct entries rule 3
   prefers. The run fills all of them.
 
-  Two rounds of independent adversarial review were corrected before this landed. The second
+  Three rounds of independent adversarial review were corrected before this landed. The third
+  round found the same defect *shape* as the first two: an invariant stated for a family,
+  enforced in the path that prompted it, absent from the others — round 2's "a derived plan
+  does not denote an infinity" was enforced for affine and not for MXFP, which published
+  `f32::MAX` as a tensor denoting `+inf` with no saturation reported. The guarantee is now
+  checked **once, after derivation, outside the per-scheme branches**, through the run's own
+  arithmetic and a single shared implementation of each scheme's dequantization formula; a
+  scheme added later is covered by construction. The round also aligned the parameter survey
+  with the narrowed arithmetic carrier — the previous round's own rule, applied to the gate
+  and not to the range accumulator — and distinguished a bounded search's exhaustion from a
+  scale the type genuinely cannot store.
+
+  Two rounds of independent adversarial review preceded that. The second
   round's blocking defect was the same shape as the first round's: **a survey must establish
   its facts about the values the arithmetic will use, not the values the buffer holds.** The
   non-finite gate decoded the source's own element type, so a `float64` value of `1e40` was
