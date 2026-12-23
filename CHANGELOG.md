@@ -46,7 +46,15 @@ workspace share one version and are released together.
   `quantization.md § Buffer Table Placement Rules` fixes and as the distinct entries rule 3
   prefers. The run fills all of them.
 
-  Three rounds of independent adversarial review were corrected before this landed. The third
+  Four rounds of independent adversarial review were corrected before this landed. The fourth
+  found a defect the third round's own correction introduced: the shared derived-plan verifier
+  built an owning quantizer **per parameter slot**, deep-cloning every parameter array each
+  time and making verification quadratic in the slot count — 256 GiB of cumulative copying for
+  a 4096×4096 NF4 weight matrix, which is the workload per-block quantization exists for. The
+  scalar encoding is now a free function of what the arithmetic actually needs, so the run and
+  the verifier share it without either owning a parameter array.
+
+  Three rounds preceded that. The third
   round found the same defect *shape* as the first two: an invariant stated for a family,
   enforced in the path that prompted it, absent from the others — round 2's "a derived plan
   does not denote an infinity" was enforced for affine and not for MXFP, which published

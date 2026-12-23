@@ -272,7 +272,7 @@ mod slots;
 mod width;
 
 pub use aligned::AlignedDestination;
-pub use error::{Error, Result};
+pub use error::{Error, Exhausted, Result};
 pub use plan::{
     plan, BufferPlan, Destination, Planned, ReadyPlan, RunReport, SurveyPlan, SurveyQuestion,
     Target, TensorBuffers, TensorDestinations,

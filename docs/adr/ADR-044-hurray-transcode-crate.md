@@ -1251,6 +1251,41 @@ because a round-trip test cannot find it — two symmetric errors cancel.
 >   reports `QuantizationScaleSearchExhausted`, which says a larger scale may exist, rather
 >   than claiming none does.
 
+> **Amendment (2026-12-23, round 4).** The numerical findings are resolved; this round's
+> blocking defect was one the *previous* correction introduced, and it is worth recording
+> because it is the cost of the structural fix done carelessly.
+>
+> **The shared verifier owned what it only needed to read.** `verify_derived` built an owning
+> quantizer per slot — `self.with(values.clone())` inside the loop — which deep-clones every
+> parameter array each iteration, making verification **quadratic in the slot count**. A
+> 4096×4096 NF4 weight matrix has 262,144 blocks and a 1 MiB scale array: two multiplications
+> per block at a cost of 256 GiB of cumulative copying, for the workload per-block
+> quantization exists to serve. `CLAUDE.md` makes performance a first-class concern, and this
+> is the shape it most often takes — not a slow algorithm, but an ownership decision made
+> where a borrow would do.
+>
+> The correction keeps the architecture and fixes the ownership: the scalar encoding is now a
+> free function of exactly what the arithmetic needs — the scheme's [`Kind`], the value, and
+> the parameter pair — so the run and the verifier share it without either owning a parameter
+> array. `Values::at` also delegates to `Values::at_slot` rather than describing the same
+> lookup twice, which the centralisation effort should have done in the first place.
+>
+> **"Covered by construction" is about the dispatch, not about sufficiency.** The round-3
+> amendment claimed a new scheme would be covered by the shared check; the review rightly
+> qualified that. Visiting only the surveyed endpoints is sound here because every current
+> scheme's encoding and reconstruction are monotone in the value (positive affine scales,
+> positive power-of-two MXFP scales) or bounded independently of it (NF4's grid magnitudes
+> never exceed one). A scheme that is neither would need the check over more than two values.
+> That precondition is now documented on `verify_derived` itself, where someone adding a
+> scheme will meet it.
+>
+> Finally, two diagnostics that described the wrong failure. The search-exhaustion error
+> reported its *final* candidate as the one it "began at", and running out of representable
+> scales was reported as the scale being unrepresentable — which is false exactly when the
+> largest finite `float16` is the candidate that failed. The error now carries `first`,
+> `last` and an `Exhausted` reason distinguishing a step limit from having nowhere left to
+> step.
+
 - **Dequantization reproduces the spec's arithmetic exactly, not something better.** The
   subtraction is exact, the difference is converted to `float32`, the multiply is `float32`,
   and a `float64` target widens that `float32` result rather than recomputing the multiply in
