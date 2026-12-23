@@ -21,14 +21,22 @@ pub enum Exhausted {
 }
 
 impl std::fmt::Display for Exhausted {
+    /// Says what ended the search **and what would encode the range instead**, because the
+    /// two reasons have different remedies and one sentence cannot serve both: telling a
+    /// caller that "a larger scale may satisfy both" is useless advice when the scale type
+    /// has no larger value, which is precisely the `NoLargerScale` case.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Exhausted::StepLimit(steps) => {
-                write!(f, "stopped after its {steps}-step allowance")
-            }
-            Exhausted::NoLargerScale => {
-                write!(f, "this scale type has no larger value to try")
-            }
+            Exhausted::StepLimit(steps) => write!(
+                f,
+                "stopped after its {steps}-step allowance; a larger scale may satisfy both, \
+                 and supplying one encodes this range"
+            ),
+            Exhausted::NoLargerScale => write!(
+                f,
+                "this scale type has no larger value to try, so a wider scale type or a \
+                 storage type with more range is what encodes this range"
+            ),
         }
     }
 }
@@ -548,15 +556,17 @@ pub enum Error {
     #[error(
         "this crate's bounded derivation search found no scale for slot {slot:?} that both \
          covers the range and reconstructs finitely: it began at {first}, ended at {last}, \
-         and {exhausted}. A larger scale may satisfy both, and supplying one encodes this \
-         range"
+         and {exhausted}"
     )]
     QuantizationScaleSearchExhausted {
         /// The parameter slot, where the derivation knows it.
         slot: Option<u64>,
         /// The first candidate tried: the smallest stored scale covering the range.
         first: f64,
-        /// The last candidate tried, which is a different number from the first.
+        /// The last candidate tried. **May equal `first`**: where the first candidate is
+        /// already the largest value its scale type has, the search ends with
+        /// [`Exhausted::NoLargerScale`] without having moved — the largest finite `float16`
+        /// is exactly that case.
         last: f64,
         /// What ended the search.
         exhausted: Exhausted,
