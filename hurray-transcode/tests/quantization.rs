@@ -3411,3 +3411,51 @@ fn a_search_exhaustion_refusal_describes_its_own_search() {
     assert!(first < last, "first {first} should be below last {last}");
     assert_eq!(exhausted, Exhausted::StepLimit(4));
 }
+
+/// Q336-14's other exhaustion reason: the search can end having never moved, because its
+/// *first* candidate is already the largest value the scale type has.
+///
+/// `[-98256.0, 16605264.0]` over an asymmetric `int8` block needs a scale of exactly 65504 —
+/// the largest finite `float16` — and that candidate's own endpoints round to a quantum of
+/// 128, one past the storage range. There is nowhere to step, so `first == last` and the
+/// remedy is a wider scale type rather than a larger scale, which is what the message must
+/// say: advising a larger `float16` would be advising something that does not exist.
+#[test]
+fn a_search_with_nowhere_to_step_says_so() {
+    let source = float_source(vec![2]);
+    let data = f32_bytes(&[-98256.0, 16605264.0]);
+    let target = Target::quantization(QuantizationScheme::PerBlockAffine {
+        axis: 0,
+        block_size: 2,
+        symmetric: false,
+        scale_type: ElementType::Float16,
+    })
+    .with_element_type(ElementType::Int8);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("a plannable conversion")
+    else {
+        panic!("a derived quantization surveys")
+    };
+    let refused = survey
+        .survey(&[&[&data]])
+        .expect_err("the largest float16 scale still fails");
+    let Error::QuantizationScaleSearchExhausted {
+        slot,
+        first,
+        last,
+        exhausted,
+    } = refused
+    else {
+        panic!("expected a search-exhaustion refusal, got {refused:?}")
+    };
+    assert_eq!(exhausted, Exhausted::NoLargerScale);
+    assert_eq!(slot, Some(0));
+    // The largest finite `float16`, reported as both ends: the search never stepped.
+    assert_eq!(first, 65504.0);
+    assert_eq!(last, 65504.0);
+    // And the remedy names a wider scale type, not a larger scale of this one.
+    let message = refused.to_string();
+    assert!(
+        message.contains("no larger value to try") && message.contains("wider scale type"),
+        "the remedy must suit this reason: {message}"
+    );
+}
