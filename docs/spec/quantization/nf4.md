@@ -106,7 +106,10 @@ mapping:
   rule — code 1 is the lower of the pair (1, 2) and the odd one. A tie arises only
   where the midpoint between two adjacent entries is itself a `float32`: between codes
   0 and 1 it is not, so every quotient there is strictly nearer one entry and this
-  rule never fires.
+  rule never fires. Six of the fifteen adjacent pairs admit one — `(2, 3)`, `(6, 7)`,
+  `(7, 8)`, `(9, 10)`, `(11, 12)` and `(13, 14)` — and four of those have the **upper**
+  code as the even one, which is why "the lower of the two" is a different rule and not a
+  paraphrase of this one.
 - **A quotient outside `[-1.0, 1.0]` stores the endpoint it passed** — code `0`
   below `-1.0`, code `15` above `+1.0`. Those are the nearest entries, and reaching
   one from outside the grid is this scheme's **clipping**: it arises only when `s`

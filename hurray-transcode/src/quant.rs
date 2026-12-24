@@ -2097,6 +2097,42 @@ mod tests {
         assert_eq!(nearest_grid_code(narrowed_first, 1.0).bits, 1);
     }
 
+    /// Which adjacent pairs admit an exact tie, named rather than derived.
+    ///
+    /// The oracle beside this one computes its expectation the way the encoder does, so it
+    /// cannot catch a shared error in the distance arithmetic (PR #338's review, finding
+    /// H338-04). This one lists the six pairs whose `f32` midpoint is equidistant from
+    /// both entries — checked against `nf4.md § Quantization Formula`, which states the
+    /// same six — and asserts the tie rule fires for exactly those and nowhere else. Four
+    /// of them have the **upper** code as the even one, which is what makes ties-to-even
+    /// and "the lower of the two" different rules rather than two names for one.
+    #[test]
+    fn exactly_six_adjacent_pairs_admit_a_tie() {
+        const TIES: [(usize, usize); 6] = [(2, 3), (6, 7), (7, 8), (9, 10), (11, 12), (13, 14)];
+        for code in 0..NF4_LUT.len() - 1 {
+            let midpoint = f64::from(NF4_LUT[code]) / 2.0 + f64::from(NF4_LUT[code + 1]) / 2.0;
+            let midpoint = midpoint as f32;
+            let equidistant =
+                (NF4_LUT[code] - midpoint).abs() == (NF4_LUT[code + 1] - midpoint).abs();
+            assert_eq!(
+                equidistant,
+                TIES.contains(&(code, code + 1)),
+                "pair ({code}, {})",
+                code + 1
+            );
+            if equidistant {
+                let chosen = nearest_grid_code(midpoint, 1.0).bits;
+                assert_eq!(chosen % 2, 0, "a tie keeps the even code");
+                let even = if code.is_multiple_of(2) {
+                    code
+                } else {
+                    code + 1
+                };
+                assert_eq!(chosen, even as u64, "pair ({code}, {})", code + 1);
+            }
+        }
+    }
+
     /// An exact midpoint between two adjacent grid entries keeps the lower code, which is
     /// the even one: the entries ascend, so adjacent codes differ in parity.
     #[test]
