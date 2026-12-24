@@ -601,12 +601,18 @@ number.
 >
 > For a quantized sparse output the same care applies to the storage side, and it is
 > stronger than "use `zero_point`": the quantum that denotes zero is the **applicable**
-> `zero_point` for an affine scheme **with a positive scale**, code `7` for NF4 with a
-> positive scale, and `0` for MXFP — and for a negative affine scale, or an NF4 scale of
-> `-0.0`, *no* quantum denotes `+0.0` at all, both being parameter sets the specification
-> permits. An exact conversion asked to materialise an unstored coordinate into such a
-> representation **refuses**; it does not store the quantum that denotes `-0.0`
-> (`memory-layout.md` § Stored Entries and `nnz`).
+> `zero_point` for an affine scheme with a positive scale, and `0` for MXFP — while under a
+> **negative affine scale**, which the specification permits, *no* quantum denotes `+0.0`
+> at all, so an exact conversion asked to materialise an unstored coordinate into that
+> representation **refuses** rather than storing the quantum that denotes `-0.0`.
+>
+> NF4 is not that case: its reconstruction multiplies the scale by a grid entry, and the
+> grid's seven negative entries mean a reconstructed zero takes the product's sign. Under a
+> `+0.0` scale codes `0`–`6` denote `-0.0` and `7`–`15` denote `+0.0`; under `-0.0` they
+> swap. Both zeros are always representable, so the conversion proceeds — but it MUST pick
+> the code whose product is the required zero rather than assuming code `7`, which is the
+> forward quantizer's answer to a different question (`memory-layout.md` § Stored Entries
+> and `nnz`).
 >
 > **Two statistics rules in (b) and (c) need the empty case.** `metadata.md § computed_mask`
 > now states that a statistic with no value MUST have its bit clear, and names

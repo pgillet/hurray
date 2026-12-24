@@ -524,10 +524,10 @@ workspace share one version and are released together.
   The predicate is over **logical** values, which for a quantized tensor are the
   dequantized ones — a storage quantum of `0` under an asymmetric affine scheme denotes
   `scale * (0 - zero_point)`, not zero, so the two questions are not the same question. Two
-  further rules follow and are stated: an **unstored** coordinate denotes the zero of the
-  element type, `+0.0` where the type distinguishes the signs, and a reader materialising
-  one into quantized storage writes the quantum its scheme maps to zero (`zero_point`, not
-  `0`). And eliding a stored zero preserves the logical value for `+0.0` but **not** for
+  further rules follow and are stated: an **unstored** coordinate denotes `+0.0` (and
+  `(+0.0, +0.0)` for a complex type), and a reader materialising one into quantized storage
+  writes a quantum whose dequantization produces exactly that — see the next paragraph for
+  why that is not simply `zero_point`. And eliding a stored zero preserves the logical value for `+0.0` but **not** for
   `-0.0`, the two being distinct logical values with only the first having an unstored
   form, so "is zero" is not the elision predicate. ADR-044 § 7(c) carries an amendment: its
   claim that dropping a stored zero is value-preserving was true of the case it had in
@@ -540,14 +540,21 @@ workspace share one version and are released together.
   the way that pass assumed: canonical output drops a stored `+0.0` and **keeps** a stored
   `-0.0`, so its two counts coincide only where it retained no negative zero.
 
-  Materialising the other direction has a limit worth stating, found by the second round of
-  the independent review. An unstored coordinate denotes `+0.0` whatever the parameters, but
-  a *quantum* denoting `+0.0` need not exist: under a negative affine scale — valid, since
-  only zero, NaN and infinity are forbidden — the applicable `zero_point` denotes `-0.0`
-  and no other quantum denotes any zero at all, and an NF4 `scale` of `-0.0` does the same
-  to code `7`. A conversion contracted to preserve the logical value MUST refuse such a
-  materialisation rather than store the nearest zero. A new test enumerates all 256 `uint8`
-  quanta under `scale = -1.0, zero_point = 3` and finds exactly one zero, negative.
+  Materialising the other direction has a limit worth stating, found by the second and
+  third rounds of the independent review. An unstored coordinate denotes `+0.0` whatever the
+  parameters, but a *quantum* denoting `+0.0` need not exist: under a negative affine scale
+  — valid, since only zero, NaN and infinity are forbidden — the applicable `zero_point`
+  denotes `-0.0` and no other quantum denotes any zero at all, so a conversion contracted to
+  preserve the logical value MUST refuse rather than store the nearest zero. A new test
+  enumerates all 256 `uint8` quanta under `scale = -1.0, zero_point = 3` and finds exactly
+  one zero, negative.
+
+  NF4 is **not** that case, though it reads like it: its reconstruction multiplies the scale
+  by a grid entry, and the grid's seven negative entries mean a reconstructed zero takes the
+  **product's** sign. Under a `+0.0` scale codes `0`–`6` denote `-0.0` and `7`–`15` denote
+  `+0.0`; under `-0.0` the halves swap. Both zeros are representable either way, so the
+  materialisation always exists — it simply must not assume code `7`. A test asserts the
+  `to_bits()` of all sixteen codes under both zero scales.
 
 - **Spec: the quantize direction has a formula** ([#335](https://github.com/pgillet/hurray/issues/335)).
   `element-types.md § Conversion Arithmetic` routed "quantize … every scheme in

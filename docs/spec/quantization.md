@@ -237,12 +237,12 @@ Before any scheme's own mapping is applied to a source value `x`, a writer MUST:
    types can encode, and what a dequantization of them may produce, are separate
    questions this rule does not answer.
 2. **Narrow `x` to `float32`** where it is wider, rounding under `element-types.md`
-   § Rounding — and refuse a source whose narrowed form is not finite. A `float64` whose
-   rounded magnitude reaches `2^128` produces one; a finite value between `float32`'s
-   largest finite magnitude and that threshold rounds to the largest finite magnitude
-   instead and is not refused (§ Overflow decides overflow after rounding). A quantized
-   tensor's logical value is a `float32`, so a source with no finite `float32` form has
-   no quantum either.
+   § Rounding — and refuse a source whose narrowed form is not finite. A magnitude above
+   `float32`'s largest finite value does **not** by itself overflow: § Overflow decides
+   that after rounding, so a `float64` between that value and the midpoint to the next
+   exponent rounds to the largest finite value and is not refused. A quantized tensor's
+   logical value is a `float32`, so a source with no finite `float32` form has no quantum
+   either.
 
 The narrowing happens **before** the division by a scale, never after it. Dividing a
 wider source and rounding the quotient afterwards is a different computation, and the

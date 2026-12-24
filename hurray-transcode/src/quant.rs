@@ -2055,6 +2055,40 @@ mod tests {
         assert_eq!(NF4_LUT[NF4_ZERO_CODE as usize], 0.0);
     }
 
+    /// A zero NF4 scale reconstructs **both** zeros, the sign following the product.
+    ///
+    /// Round 2 of PR #338's review had me assert that a `-0.0` scale leaves `+0.0`
+    /// unrepresentable, by analogy with a negative affine scale. Round 3 disproved it: the
+    /// grid holds seven negative entries, so `-0.0 * -1.0` is `+0.0` and code 0 denotes it.
+    /// Asserted on bit patterns, because every value here compares equal to `0.0`.
+    #[test]
+    fn a_zero_nf4_scale_reconstructs_both_zeros() {
+        for (scale, negative_half) in [(0.0f32, 0..7), (-0.0f32, 7..16)] {
+            for code in 0..16u64 {
+                let got = Kind::Nf4.reconstruct(scale, 0, code).to_bits();
+                let expected = if negative_half.contains(&code) {
+                    (-0.0f32).to_bits()
+                } else {
+                    0.0f32.to_bits()
+                };
+                assert_eq!(
+                    got,
+                    expected,
+                    "scale {}{}, code {code}",
+                    if scale.is_sign_negative() { "-" } else { "+" },
+                    "0.0"
+                );
+            }
+        }
+        // The claim that matters for an exact sparse materialisation: under either zero
+        // scale some code denotes `+0.0`, so no refusal is warranted.
+        assert_eq!(
+            Kind::Nf4.reconstruct(-0.0, 0, 0).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(Kind::Nf4.reconstruct(0.0, 0, 7).to_bits(), 0.0f32.to_bits());
+    }
+
     /// `mxfp.md § Quantization Formula`: a zero quotient keeps its sign where the storage
     /// type represents a signed zero, which every MXFP float storage type does —
     /// `float4_e2m1` encodes `-0.0` as `0x8` (`element-types.md § Sub-Byte Floating-Point
