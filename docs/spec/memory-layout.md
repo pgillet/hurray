@@ -121,10 +121,18 @@ negative affine `scale` is valid (§ Validity Constraints forbids only zero, NaN
 infinity), and under one the applicable `zero_point` denotes `-0.0`: the exact difference
 `q - zero_point` is `0`, which converts to `+0.0`, and a negative scale times `+0.0` is
 `-0.0` — while no other quantum denotes any zero at all, the product being zero only where
-that difference is. An NF4 `scale` of `-0.0`, which "finite, non-negative" also permits,
-does the same to code `7`. A conversion whose contract is logical equality MUST then
-**refuse**, or choose parameters or a representation it can prove preserve the whole
-tensor; it MUST NOT substitute the nearest zero and call the result exact.
+that difference is. A conversion whose contract is logical equality MUST then **refuse**,
+or choose parameters or a representation it can prove preserve the whole tensor; it MUST
+NOT substitute the nearest zero and call the result exact.
+
+NF4 is **not** such a case, and the two are worth distinguishing because they look alike.
+Its reconstruction multiplies the scale by a grid entry and the grid holds seven negative
+entries, so a reconstructed zero takes the sign of the **product**: under a `scale` of
+`+0.0`, codes `0`–`6` denote `-0.0` and codes `7`–`15` denote `+0.0`; under a `scale` of
+`-0.0`, which "finite, non-negative" permits, the two halves swap. Both zeros are
+representable under either scale, so the materialisation is always possible — what it may
+not do is assume code `7`. The quantum is whichever code's grid entry makes the product the
+required zero, which is the general rule above and not a special case.
 
 **Which stored entries may be elided.** A conversion whose contract is logical equality MAY
 elide a stored entry **if and only if** its logical value is the one an unstored coordinate

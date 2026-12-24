@@ -351,7 +351,7 @@ little-endian.
 | 0 | `computed_mask` | `uint32` | Validity bitmask (see above). |
 | 4 | `_reserved` | `uint32` | MUST be `0x00000000`. |
 | 8 | `nnz` | `uint64` | Number of non-zero **logical** values. For a sparse layout this is not necessarily the layout descriptor's stored-entry `nnz`, which it MUST NOT exceed (§ Statistics of a Sparse Tensor). Valid when `NNZ_VALID` is set. |
-| 16 | `sparsity_ratio` | `float64` | Fraction of zero logical values: `(total_elements - nnz) / total_elements`. Range `[0.0, 1.0]`; undefined when `total_elements` is `0` (§ Statistics of a Sparse Tensor). Valid when `SPARSITY_VALID` is set. |
+| 16 | `sparsity_ratio` | `float64` | Fraction of zero logical values: `(total_elements - nnz) / total_elements`. Range `[0.0, 1.0]`; undefined when `total_elements` is `0`, where `SPARSITY_VALID` MUST NOT be set (§ computed_mask). Valid when `SPARSITY_VALID` is set. |
 | 24 | `value_min` | `float64` | Minimum element value, dequantized to `float64`. Valid when `VALUE_RANGE_VALID` is set. |
 | 32 | `value_max` | `float64` | Maximum element value, dequantized to `float64`. Valid when `VALUE_RANGE_VALID` is set. |
 | 40 | `value_abs_max` | `float64` | Maximum absolute element value (`max(abs(value_min), abs(value_max))`). Key input for symmetric quantization range calibration. Valid when `VALUE_RANGE_VALID` is set. |
