@@ -63,7 +63,7 @@ its last column, which is the point of recording it.
 | integer → integer otherwise (`int32` → `int8`, `int8` → `uint16`, `uint8` → `int8`, `int64` → `uint64`, …) | `survey-gated` | 0.3.0 | § Overflow — an integer type declares no out-of-range behaviour, so neither wrapping nor saturating is the target's own; the survey establishes that the values fit and otherwise refuses with `Error::IntegerOutOfRange`, naming the value. `uint8` → `int8` is the case the width hides: equal width, narrower range. |
 | `bool` → any integer type over the `{0, 1}` domain | `supported` | 0.3.0 | § 14a, § Boolean Type — false is 0 and true is 1, and `{0, 1}` is inside every integer range, so no width is a special case. |
 | integer → float (`int32` → `float32`, …) | `supported` | 0.3.0 | § Conversion Arithmetic's integer → float row, closing ADR-044's open question: the loss is the target's own rounding, exact below `2^(p+1)`, and a magnitude past the target's range overflows under § Overflow. Needs no survey even for a target without a NaN or an infinity, an integer source being unable to carry either. Not routed through `float64`: `int64`/`uint64` magnitudes need 64 significand bits, so the exact integer is rounded onto the target's grid once. |
-| `bool` → float | `refused` | — | Absent from § Conversion Arithmetic rather than decided against: every floating-point **data** type the format defines represents 0 and 1 exactly, so a row saying false → `+0.0` and true → `+1.0` would make the conversion exact for every target this crate casts into — `float8_e8m0` representing no zero is a scale type, refused at either end on its own grounds. [#313](https://github.com/pgillet/hurray/issues/313) proposes one; until it lands the crate implements the specification as it stands. |
+| `bool` → float | `deferred` | — | **Governed as of the spec pass that closed [#313](https://github.com/pgillet/hurray/issues/313)**: § Conversion Arithmetic now states false → `+0.0` and true → `+1.0`, exact in every floating-point **data** type and unconditionally admissible, so no survey arises — `float8_e8m0` representing no zero is a scale type, refused at either end on its own grounds. Offering it is [#337](https://github.com/pgillet/hurray/issues/337): the pair reaches the existing integer → float machinery, so what is left is the admissibility decision and its surface, not arithmetic. |
 | float → integer | `refused` | — | Without a scale this is quantization with a scale of 1; the scale, the rounding and the zero point belong to `quantization.md` (§ Conversion Arithmetic). |
 | reinterpreting a signed integer's bits as unsigned at the same width | `refused` | — | A bit-identical reinterpretation with a different logical value: `-1` and `255` are not the same number (§ 14a). A *value-preserving* same-width conversion is the integer → integer row above, and is survey-gated rather than refused. |
 | integer → `bool` | `refused` | — | **Conversion policy, not representation.** `false` is the value 0 and `true` is the value 1 (`data-model.md` § Logical Value and Logical Equality), so an integer tensor whose every element is 0 or 1 *is* logically equal to the corresponding `bool` tensor — a legitimate exact variant this crate declines to produce. `element-types.md § Conversion Arithmetic` governs the conversion conditionally (exact on `{0, 1}`, refused otherwise) and leaves offering it to an implementation. What makes it not worth offering is the width of the target domain: `bool` holds two values, so one element outside `{0, 1}` leaves the tensor with no `bool` form at all, and as a survey-gated conversion it would charge a full pass over the data to discover what the caller almost always already knows. The same objection does not reach `int32` → `int8`, whose domain is wide enough that a survey usually succeeds. `bool` in the other direction carries no condition and is supported above. |
@@ -152,13 +152,15 @@ loss the target does not declare, which is the one thing this crate exists not t
 caller that supplies its own range gets saturation rather than an error, and the run reports
 how many elements saturated (§ 9).
 
-The **forward formulas are the crate's, not the format's**. `element-types.md § Conversion
-Arithmetic` routes quantization to "those sections' formulas" and no scheme section has one
-([#335](https://github.com/pgillet/hurray/issues/335)); ADR-044 § 15's amendment pins what
-this crate does until it has an answer to follow. The format defines the decode direction, so
-a writer that chooses different scales is still conforming — but given the same parameters,
-two conforming writers should produce the same quanta, and that is what the pinned rules make
-true.
+The **forward formulas are the format's** as of the spec pass that closed
+[#335](https://github.com/pgillet/hurray/issues/335): `quantization.md § Quantization
+Arithmetic` states the affine mapping and `quantization/nf4.md` and
+`quantization/mxfp.md` each carry a § Quantization Formula. They state the rules ADR-044
+§ 15 had pinned meanwhile, so this crate's arithmetic is unchanged by their landing. What
+stays open is deliberate and the specification says so: **deriving** the parameters is a
+writer's own (`quantization.md § Parameter Derivation`), so a writer choosing different
+scales is still conforming — given the same parameters, two conforming writers now MUST
+produce the same quanta.
 
 A dequantization reads its scheme's parameter buffers alongside the data, and whether those
 hold values the scheme permits is **survey-gated**: every scheme but per-tensor affine keeps

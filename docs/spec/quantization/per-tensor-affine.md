@@ -52,6 +52,10 @@ higher precision.
 § Zero-Point Convention for the normalization a writer MUST apply when
 converting from a toolchain that stores a biased zero point.
 
+The inverse mapping — which quantum a writer stores for a real value, given `scale` and `zero_point` — is
+`quantization.md` § Quantization Arithmetic. Deriving `scale` and `zero_point` from data is out of
+scope (§ Parameter Derivation there).
+
 ## Validity Constraints
 
 - `scale` MUST NOT be zero, NaN, or infinity. A reader MUST reject a descriptor

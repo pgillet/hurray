@@ -33,7 +33,8 @@
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct CscLayout {
-    /// Number of stored (non-zero) elements. MAY be 0 for an empty sparse matrix.
+    /// Number of **stored** entries, a zero-valued entry included
+    /// (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse matrix.
     pub nnz: u64,
 }
 

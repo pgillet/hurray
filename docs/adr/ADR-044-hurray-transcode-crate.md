@@ -1040,6 +1040,15 @@ because a round-trip test cannot find it — two symmetric errors cancel.
   containing a NaN or an infinity**, exactly as it refuses a cast to `float4_e2m1`, rather
   than letting a clamp invent a finite value for it. The first pass had this rule for
   sub-byte float targets only, which was the same gap in a narrower place.
+> **Amendment (2026-12-24, #335 resolved).** The specification now states the forward
+> direction, and this amendment is retained as the record of where those rules came from.
+> `quantization.md § Quantization Arithmetic` states the affine mapping, `nf4.md` and
+> `mxfp.md` each carry a § Quantization Formula, and `quantization.md § Parameter
+> Derivation` records the asymmetry the amendment below opens with — the choice of
+> parameters stays the writer's. The four rules were adopted unchanged, so no arithmetic in
+> this crate moved; what was pinned here meanwhile is now pinned where a second
+> implementation will look for it.
+
 > **Amendment (2026-12-22, #335).** The bullet above is the only part of the quantize
 > direction the specification reaches. Implementing it found that
 > `element-types.md § Conversion Arithmetic` routes "quantize … every scheme in

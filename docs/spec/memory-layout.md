@@ -65,8 +65,8 @@ The **Type** column classifies each layout's addressing model:
 
 - **Dense** — every logical element exists and maps to a physical position by an affine
   stride formula.
-- **Sparse** — only stored (non-zero) elements are materialised; unstored coordinates
-  are implicitly zero.
+- **Sparse** — only stored entries are materialised; unstored coordinates are
+  implicitly zero. See § Stored Entries and `nnz` below for what "stored" counts.
 - **Indirect** — every logical element exists (no implicit zeros), but the mapping from
   a logical index to a physical position is non-affine and resolved through an index
   structure (e.g. a block table) rather than an affine stride formula.
@@ -83,6 +83,32 @@ The **Type** column classifies each layout's addressing model:
 Writers choose the layout. Hurray imposes no requirement on which layout a writer
 selects; any layout from the table above (or from the extension range, by prior
 agreement) is valid.
+
+### Stored Entries and `nnz`
+
+Every sparse layout (tags `0x06`, `0x07`, `0x08`, `0x09`, and future sparse tags) carries
+an `nnz` field in its layout descriptor. That field counts the entries the layout
+**stores**: it sizes the layout's buffers, and its index structures address exactly that
+many entries. It is not a count of the tensor's structurally non-zero values.
+
+The two counts differ whenever a writer stores an entry whose value is zero, which every
+sparse layout in this specification permits: none requires the stored set to exclude
+zeros, and a reader cannot be required to exclude them, because detecting one means
+reading the values. An **unstored** coordinate is always implicitly zero; a **stored**
+one holds the value the `values` buffer gives it, zero included.
+
+A reader MUST size and address a sparse layout's buffers from the layout descriptor's
+`nnz`. The statistics section carries a field of the same name holding the other count —
+see `metadata.md` § Statistics Section — which is advisory and MUST NOT be used for
+either purpose.
+
+> **Note (non-normative):** Two numbers are needed because both are true, and naming the
+> stored count `nnz` follows the sparse ecosystem rather than departing from it: SciPy's
+> `.nnz` is the stored-entry count, with `count_nonzero()` separate for the structural
+> one. Permitting a stored zero is what makes append-only assembly possible — accumulating
+> finite-element contributions, or a pruning pass that zeroes weights without rebuilding
+> the index structure — and forbidding it would oblige a writer to filter and a reader to
+> verify, at the cost of a pass over the values in both cases.
 
 ---
 

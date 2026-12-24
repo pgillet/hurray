@@ -19,6 +19,11 @@ learning (e.g., sparse attention, graph neural networks, sparse weight matrices)
 
 A conforming implementation MUST reject a CSR descriptor whose `rank` is not 2.
 
+Throughout this section, "non-zero" names a **stored entry**. A writer MAY store an
+entry whose value is zero, and such an entry is counted by `nnz` and addressed like any
+other; `memory-layout.md` § Stored Entries and `nnz` states the rule for every sparse
+layout. An **unstored** coordinate is implicitly zero.
+
 ## Buffer Table
 
 A CSR tensor descriptor MUST have `buffer_count = 3` in the buffer table.
@@ -35,7 +40,7 @@ where `nrows = shape[0]`.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `nnz` | `uint64` | Number of stored (non-zero) elements. MAY be 0 for an empty sparse matrix. |
+| `nnz` | `uint64` | Number of **stored** entries, which MAY include an entry whose value is zero (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse matrix. |
 | `_reserved` | `uint8[8]` | MUST be `0x00`. |
 
 ## Validity Constraints
@@ -59,8 +64,11 @@ violate them, unless operating in permissive mode.
 
 ## Buffer Size
 
-- `values` buffer: `nnz * element_byte_width` bytes (or `ceil(nnz / packing_factor)`
-  for sub-byte types).
+- `values` buffer: the size `element-types.md` § Buffer Size Calculation gives for
+  `nnz` contiguous elements of the tensor's element type. The buffer is contiguous
+  in storage, so that section's expression applies to it directly — including the
+  6-bit group rule, under which a `float6` `values` buffer with `nnz = 5` is 6
+  bytes and not 4.
 - `col_indices` buffer: `nnz * 8` bytes (`uint64` elements).
 - `row_ptr` buffer: `(nrows + 1) * 8` bytes (`uint64` elements), where
   `nrows = shape[0]`.
@@ -96,9 +104,15 @@ for j = row_ptr[r] to row_ptr[r+1] - 1:
 
 ## Interaction with Statistics Section
 
-When the `HAS_STATISTICS` flag is set, the `nnz` field in the statistics section
-MUST match the `nnz` field in the CSR descriptor, which is authoritative. The `sparsity_ratio` SHOULD be
-`1.0 - (nnz / (shape[0] * shape[1]))`.
+When the `HAS_STATISTICS` flag is set, the statistics section's `nnz` counts the
+tensor's structurally non-zero values, while this descriptor's `nnz` counts stored
+entries (`memory-layout.md` § Stored Entries and `nnz`). The statistics value MUST be
+less than or equal to this descriptor's `nnz`, and MUST equal it when no stored entry
+holds a zero. This descriptor's `nnz` remains authoritative for buffer sizing and
+addressing; the statistics value is advisory, as every statistic is. The
+`sparsity_ratio` SHOULD be computed as `1.0 - (nnz / (shape[0] * shape[1]))` from the
+**statistics** `nnz` — it
+reports the fraction of elements that are zero, which an explicitly stored zero is.
 
 ## Example
 

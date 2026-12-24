@@ -933,6 +933,18 @@ fn morton_rejects_empty_bits() {
     ));
 }
 
+/// `morton.md § Buffer Size`: the `2^sum(morton_bits)` extent is scoped to a non-empty
+/// tensor, and an empty one requires a zero-byte buffer. Morton is the one layout whose
+/// extent names no dimension size, so this is the only case the formula does not decide
+/// on its own.
+#[test]
+fn morton_empty_shape_requires_no_storage() {
+    let d = LayoutDescriptor::Morton(MortonLayout::new(vec![1, 1]).unwrap());
+    assert_eq!(d.buffer_element_count(&shape(&[0, 2])).unwrap(), Some(0));
+    // The ordinary formula is undisturbed: 2^(1 + 1) over a shape that has elements.
+    assert_eq!(d.buffer_element_count(&shape(&[2, 2])).unwrap(), Some(4));
+}
+
 /// Spec §layouts/morton.md: every morton_bits[k] MUST be > 0.
 #[test]
 fn morton_rejects_zero_bit_count() {

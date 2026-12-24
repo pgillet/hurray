@@ -154,6 +154,14 @@ toolchain that stores a biased zero point — the case that arises when a
 group-quantized GPTQ or AWQ tensor without activation-order permutation is
 mapped onto this scheme.
 
+The inverse mapping — which quantum a writer stores for a real value, given `s` and `z` — is
+`quantization.md` § Quantization Arithmetic. Deriving `s` and `z` from data is out of
+scope (§ Parameter Derivation there).
+
+Because `scale_type_tag` admits `float16` and `bfloat16` here, a writer MUST quantize
+against `s` as that type stores it, and never against a wider value it was rounded
+from: the two differ, and every conforming reader uses the stored one.
+
 ## Validity Constraints
 
 - `axis` MUST satisfy `axis < rank`.

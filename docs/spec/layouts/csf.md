@@ -29,6 +29,11 @@ by CSR/CSC.
 
 A conforming implementation MUST reject a CSF descriptor whose `rank` is less than 3.
 
+Throughout this section, "non-zero" names a **stored entry**. A writer MAY store an
+entry whose value is zero, and such an entry is counted by `nnz` and addressed like any
+other; `memory-layout.md` § Stored Entries and `nnz` states the rule for every sparse
+layout. An **unstored** coordinate is implicitly zero.
+
 ## Mode Ordering
 
 A CSF descriptor carries a `mode_order: uint32[rank]` field, a permutation of the
@@ -75,7 +80,7 @@ and equals `[0, n_0]`.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `nnz` | `uint64` | Number of stored (non-zero) elements. MAY be 0 for an empty sparse tensor. |
+| `nnz` | `uint64` | Number of **stored** entries, which MAY include an entry whose value is zero (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse tensor. |
 | `mode_order` | `uint32[rank]` | Permutation of `0..rank-1`; `mode_order[L]` is the logical dimension stored at level `L`. See § Mode Ordering. |
 | `_reserved` | `uint8[8]` | MUST be `0x00`. |
 
@@ -109,8 +114,11 @@ violate them, unless operating in permissive mode.
 
 ## Buffer Size
 
-- `values` buffer: `nnz * element_byte_width` bytes (or `ceil(nnz / packing_factor)`
-  for sub-byte types).
+- `values` buffer: the size `element-types.md` § Buffer Size Calculation gives for
+  `nnz` contiguous elements of the tensor's element type. The buffer is contiguous
+  in storage, so that section's expression applies to it directly — including the
+  6-bit group rule, under which a `float6` `values` buffer with `nnz = 5` is 6
+  bytes and not 4.
 - `pos_L` buffer: `(n_{L-1} + 1) * 8` bytes (`uint64` elements); `pos_0` is always
   `2 * 8 = 16` bytes.
 - `crd_L` buffer: `n_L * 8` bytes (`uint64` elements); the leaf `crd_{rank-1}` is
@@ -194,10 +202,15 @@ per-level `pos`/`crd` structure) is deferred to a future revision.
 
 ## Interaction with Statistics Section
 
-When the `HAS_STATISTICS` flag is set, the `nnz` field in the statistics section
-MUST match the `nnz` field in the CSF descriptor, which is authoritative. The `sparsity_ratio` SHOULD be
-`1.0 - (nnz / total_elements)`, where `total_elements` is the product of all `shape`
-entries.
+When the `HAS_STATISTICS` flag is set, the statistics section's `nnz` counts the
+tensor's structurally non-zero values, while this descriptor's `nnz` counts stored
+entries (`memory-layout.md` § Stored Entries and `nnz`). The statistics value MUST be
+less than or equal to this descriptor's `nnz`, and MUST equal it when no stored entry
+holds a zero. This descriptor's `nnz` remains authoritative for buffer sizing and
+addressing; the statistics value is advisory, as every statistic is. The
+`sparsity_ratio` SHOULD be computed as `1.0 - (nnz / total_elements)` from the
+**statistics** `nnz`, where `total_elements` is the product of all `shape` entries — it
+reports the fraction of elements that are zero, which an explicitly stored zero is.
 
 ## Example
 

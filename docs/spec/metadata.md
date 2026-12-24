@@ -173,7 +173,7 @@ configured recursion limit.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `nnz` | `uint64` | Number of stored (non-zero) elements. MAY be 0 for an empty sparse tensor. |
+| `nnz` | `uint64` | Number of **stored** entries, which MAY include an entry whose value is zero (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse tensor. |
 | `is_sorted` | `uint8` | `0x01` if the non-zeros are sorted in lexicographic index order (dimension 0 major); `0x00` otherwise. |
 | `_reserved` | `uint8[7]` | MUST be `0x00`. |
 
@@ -184,7 +184,7 @@ constraints.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `nnz` | `uint64` | Number of stored (non-zero) elements. MAY be 0 for an empty sparse matrix. |
+| `nnz` | `uint64` | Number of **stored** entries, which MAY include an entry whose value is zero (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse matrix. |
 | `_reserved` | `uint8[8]` | MUST be `0x00`. |
 
 See `layouts/csr.md` for buffer table composition, storage invariants, and
@@ -194,7 +194,7 @@ rank-2 restriction.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `nnz` | `uint64` | Number of stored (non-zero) elements. MAY be 0 for an empty sparse matrix. |
+| `nnz` | `uint64` | Number of **stored** entries, which MAY include an entry whose value is zero (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse matrix. |
 | `_reserved` | `uint8[8]` | MUST be `0x00`. |
 
 See `layouts/csc.md` for buffer table composition, storage invariants, and
@@ -305,8 +305,11 @@ any statistic for correctness; statistics MAY be used only as optimization hints
 > tensor buffer before emitting the descriptor (e.g., a pipeline stage forwarding data
 > on the fly) MUST omit the statistics section (`HAS_STATISTICS` not set) rather than
 > emitting invalid statistics. A writer that knows only a subset of statistics (e.g.,
-> `nnz` is known from a sparse format but `value_mean` was not computed) MUST mark
-> the unknown fields as not valid in `computed_mask`.
+> `nnz` was counted while the non-zeros were assembled but `value_mean` was not
+> computed) MUST mark the unknown fields as not valid in `computed_mask`. Note that a
+> sparse layout descriptor does **not** supply this `nnz`: its own `nnz` counts stored
+> entries, and a writer that has not established that no stored entry is zero does not
+> know this one (`memory-layout.md` § Stored Entries and `nnz`).
 
 ### computed_mask
 
@@ -338,7 +341,7 @@ little-endian.
 |--------|-------|------|-------------|
 | 0 | `computed_mask` | `uint32` | Validity bitmask (see above). |
 | 4 | `_reserved` | `uint32` | MUST be `0x00000000`. |
-| 8 | `nnz` | `uint64` | Number of non-zero elements. Valid when `NNZ_VALID` is set. |
+| 8 | `nnz` | `uint64` | Number of structurally non-zero elements. For a sparse layout this is **not** the layout descriptor's stored-entry `nnz`, which it MUST NOT exceed (`memory-layout.md` § Stored Entries and `nnz`). Valid when `NNZ_VALID` is set. |
 | 16 | `sparsity_ratio` | `float64` | Fraction of zero elements: `(total_elements - nnz) / total_elements`. Range `[0.0, 1.0]`. Valid when `SPARSITY_VALID` is set. |
 | 24 | `value_min` | `float64` | Minimum element value, dequantized to `float64`. Valid when `VALUE_RANGE_VALID` is set. |
 | 32 | `value_max` | `float64` | Maximum element value, dequantized to `float64`. Valid when `VALUE_RANGE_VALID` is set. |

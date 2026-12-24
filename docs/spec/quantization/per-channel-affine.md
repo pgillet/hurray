@@ -91,6 +91,10 @@ arithmetic. A reader MUST NOT fold those two roundings into one.
 § Zero-Point Convention for the normalization a writer MUST apply when
 converting from a toolchain that stores a biased zero point.
 
+The inverse mapping — which quantum a writer stores for a real value, given `scale[c]` and `zero_point[c]` — is
+`quantization.md` § Quantization Arithmetic. Deriving `scale[c]` and `zero_point[c]` from data is out of
+scope (§ Parameter Derivation there).
+
 ## Validity Constraints
 
 - `axis` MUST satisfy `axis < rank`.

@@ -33,10 +33,12 @@ The byte address is computed from the element offset using the rules in
 
 ## Buffer Size
 
-For a contiguous row-major tensor, the minimum buffer size is
-`num_elements * element_byte_width` for whole-byte types, or
-`ceil(num_elements / packing_factor)` for sub-byte types, where `num_elements` is
-the product of all dimension sizes.
+For a contiguous row-major tensor, the minimum buffer size is the size
+`element-types.md` § Buffer Size Calculation gives for `num_elements` contiguous
+elements of the tensor's element type, where `num_elements` is the product of all
+dimension sizes. That section is the only statement of the rule: a sub-byte type
+packs in **groups**, and for the 6-bit types a group is 3 bytes rather than 1, so
+no single elements-per-byte divisor expresses it.
 
 ## Additional Descriptor Fields
 

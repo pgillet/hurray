@@ -629,7 +629,7 @@ format, where sparse is a `layout_tag` inside the ordinary tensor descriptor.
 - `.values` — a `hurray.Tensor` view over the values buffer.
 - `.indices` (COO) or `.col_indices` / `.row_ptr` (CSR) or `.row_indices` / `.col_ptr`
   (CSC) — `hurray.Tensor` views over the index buffers.
-- `.nnz` — the stored non-zero count, for layouts that track one.
+- `.nnz` — the stored entry count, for layouts that track one (`memory-layout.md` § Stored Entries and `nnz`).
 - `.to_scipy()` — MUST convert a CSR or CSC tensor to the corresponding
   `scipy.sparse` matrix type without copying where scipy's memory layout is
   compatible.

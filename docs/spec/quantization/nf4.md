@@ -82,6 +82,43 @@ x_real = s * nf4[q]
 
 The multiplication is performed in `float32` arithmetic.
 
+## Quantization Formula
+
+Let `b` be the block index for a source value `x` and `s = scale[b]` that block's
+`absmax`. The code stored for `x` is the one whose table entry is nearest `x / s`:
+
+```text
+q = the code c in [0, 16) that minimises |nf4[c] - (x / s)|
+```
+
+The quotient and the comparison are evaluated in `float32`. Four rules complete the
+mapping:
+
+- **An exact tie stores the even code.** The grid is not uniform, so a midpoint is
+  reachable between every adjacent pair of entries and the tie rule has to be
+  stated rather than inherited; ties to even is the rule `element-types.md`
+  § Rounding applies to every other narrowing this specification governs, here
+  applied to the stored code. "The lower of the two" is not the same rule — code 1
+  is the lower of the pair (1, 2) and the odd one.
+- **A quotient outside `[-1.0, 1.0]` stores the endpoint it passed** — code `0`
+  below `-1.0`, code `15` above `+1.0`. Those are the nearest entries, and reaching
+  one from outside the grid is this scheme's **clipping**: it arises only when `s`
+  is below the block's true absolute maximum.
+- **A zero scale stores code `7`.** Zero is a valid `scale` value for this scheme,
+  unlike for the affine schemes, and it encodes an all-zero block: every code
+  dequantizes to zero through it, so `x / s` is not formed at all. A non-zero `x`
+  in such a block is clipped to zero, not refused.
+- **A non-finite `x` is refused**, per `element-types.md` § Non-Finite Values. The
+  grid holds sixteen finite entries and the scale is finite, so no code denotes a
+  NaN or an infinity.
+  A source whose narrowing to `float32` is non-finite is refused on the same ground
+  (`quantization.md` § Quantization Arithmetic, step 3).
+
+How a writer derives `scale[b]` is out of scope, as `quantization.md` § Parameter
+Derivation states for the affine schemes. A writer that intends no clipping sets it
+to at least the block's exact absolute maximum, so that no quotient leaves
+`[-1.0, 1.0]`.
+
 ## Validity Constraints
 
 - `axis` MUST satisfy `axis < rank`.
