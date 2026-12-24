@@ -16,10 +16,12 @@
 //! | NF4 | the code whose grid entry is nearest `x / s`, ties to the even code |
 //! | MXFP | `x / 2^(e - 127)`, encoded in the storage type |
 //!
-//! `element-types.md § Rounding` governs the division by the scale and § Non-Finite Values
-//! refuses a NaN or an infinity outright: no scheme's storage represents either, an affine
-//! storage type being an integer, NF4's grid a table of finite values and MXFP's shared
-//! exponent a scale over finite storage.
+//! `element-types.md § Rounding` governs the division by the scale, and
+//! `quantization.md § Source Normalization` refuses a NaN or an infinity outright: no
+//! scheme's forward mapping defines an image for one, and clamping it to a finite value is
+//! the substitution § Non-Finite Values forbids. That is a rule about the forward
+//! conversion; what a storage type's own patterns may hold, and what decoding them yields,
+//! are separate questions ([#339](https://github.com/pgillet/hurray/issues/339)).
 //!
 //! Two parts of that table are decisions the format now records, having been this crate's
 //! until [#335](https://github.com/pgillet/hurray/issues/335) closed. The zero point is
@@ -2134,8 +2136,9 @@ mod tests {
         }
     }
 
-    /// An exact midpoint between two adjacent grid entries keeps the lower code, which is
-    /// the even one: the entries ascend, so adjacent codes differ in parity.
+    /// An exact midpoint between two adjacent grid entries keeps the **even** code, which
+    /// is the upper one for four of the six pairs that admit a tie — adjacent codes differ
+    /// in parity, so "the even code" and "the lower code" part company on half of them.
     #[test]
     fn a_grid_midpoint_ties_to_the_even_code() {
         for code in 0..NF4_LUT.len() - 1 {

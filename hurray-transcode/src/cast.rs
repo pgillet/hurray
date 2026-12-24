@@ -797,10 +797,11 @@ impl Cast {
                  integer or a bool at all",
             ));
         }
-        // The type *pair* decides admissibility, and the two refusals below are the two
-        // § Conversion Arithmetic names as not governed — a derived representation must
-        // not admit either, which is why `bool` being a 1-bit unsigned domain internally
-        // does not make `bool` → float fall out of the integer → float rule.
+        // The type *pair* decides admissibility. Below are the pairs § Conversion
+        // Arithmetic does not govern — a float into an integer or a `bool` — plus the
+        // integer into `bool` this crate declines as policy. `bool` → float is governed
+        // and answered above, which is why `bool` being a 1-bit unsigned domain internally
+        // must not make it fall out of the integer → float rule by accident.
         let kind = match (src_form, dst_form) {
             (ValueForm::Float { repr: src, .. }, ValueForm::Float { repr: dst, .. }) => {
                 CastKind::Float { src, dst }

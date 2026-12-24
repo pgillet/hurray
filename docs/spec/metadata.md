@@ -308,8 +308,8 @@ any statistic for correctness; statistics MAY be used only as optimization hints
 > `nnz` was counted while the non-zeros were assembled but `value_mean` was not
 > computed) MUST mark the unknown fields as not valid in `computed_mask`. Note that a
 > sparse layout descriptor does **not** supply this `nnz`: its own `nnz` counts stored
-> entries, and a writer that has not established that no stored entry is zero does not
-> know this one (`memory-layout.md` § Stored Entries and `nnz`).
+> entries, so a writer either counts the logical non-zeros itself or establishes that no
+> stored entry is logically zero (`memory-layout.md` § Stored Entries and `nnz`).
 
 ### computed_mask
 
@@ -331,6 +331,15 @@ regardless of their encoded value.
 A conforming reader MUST reject a descriptor whose `computed_mask` has any
 reserved bit set (any bit greater than or equal to 6, given the six defined
 statistics fields above).
+
+Each bit is independent of every other. A writer MAY set `SPARSITY_VALID` while leaving
+`NNZ_VALID` clear, and a reader MUST NOT derive one statistic from a field whose own bit is
+clear.
+
+A statistic that has **no value** MUST have its bit clear. `sparsity_ratio` is the case
+this specification defines: where `total_elements` is `0` — an empty tensor, of any
+layout — `(0 - 0) / 0` is not a number in `[0.0, 1.0]`, so `SPARSITY_VALID` MUST NOT be
+set.
 
 ### Field Encoding
 
@@ -370,10 +379,11 @@ little-endian.
 
 `nnz` counts the tensor's **logical** values that are not zero, as every value statistic
 here is computed over logical values — the first note under § Field Encoding states the
-same for a quantized tensor's `value_min`, which is "dequantized (real-valued)" rather
-than a storage value. For a floating-point element type both zeros count as zero: `+0.0`
-and `-0.0` are distinct logical values (`data-model.md` § Logical Value and Logical
-Equality), and neither is non-zero.
+same for a quantized tensor's `value_min`, which is "dequantized (real-valued)" rather than
+a storage value. For a floating-point element type both zeros count as zero: `+0.0` and
+`-0.0` are distinct logical values (`data-model.md` § Logical Value and Logical Equality)
+and neither is non-zero. A complex value counts as non-zero when **either** component is
+non-zero, so `(-0.0, +0.0)` does not.
 
 A sparse layout descriptor carries a field of the same name counting **stored entries**
 (`memory-layout.md` § Stored Entries and `nnz`). The two are related, and are not the same
@@ -381,16 +391,13 @@ number:
 
 - The statistics `nnz` MUST NOT exceed the layout descriptor's, and MUST equal it when
   every stored entry is logically non-zero.
-- Both requirements hold **only when `NNZ_VALID` is set**. With that bit clear the field
-  is unknown whatever it encodes (§ computed_mask) and no relation is asserted.
+- Both requirements hold **only when `NNZ_VALID` is set** (§ computed_mask).
 - The relation is a **writer's** obligation, discharged when the statistics are computed.
   A reader MUST NOT be required to scan a payload to check it: statistics are advisory,
   and the layout descriptor's `nnz` is what sizes and addresses the buffers.
-- `sparsity_ratio`'s validity bit is independent of `NNZ_VALID`. A writer MAY set
-  `SPARSITY_VALID` alone, and the ratio is then computed from the logical non-zero count
-  rather than from the encoded `nnz` field, which a reader may not read at all.
-- Where `total_elements` is `0` — an empty tensor — the ratio is undefined and
-  `SPARSITY_VALID` MUST NOT be set. `(0 - 0) / 0` has no value in `[0.0, 1.0]`.
+- A writer MAY count the logical non-zeros itself whatever its stored set contains. What it
+  MUST NOT do is copy the layout's `nnz` into the statistics field without having
+  established that no stored entry is logically zero.
 
 ---
 
