@@ -556,6 +556,15 @@ workspace share one version and are released together.
   materialisation always exists — it simply must not assume code `7`. A test asserts the
   `to_bits()` of all sixteen codes under both zero scales.
 
+  The forward direction follows the same arithmetic as of the fourth review round: a zero
+  scale stores code `7` where the source and the scale carry the same sign of zero and code
+  `6` — the negative entry of least magnitude — where they differ, so a signed zero these
+  parameters represent exactly is no longer flattened. Storing `7` unconditionally turned
+  `-0.0` into `+0.0` under a `+0.0` scale, which is not exotic: a block of mixed signed
+  zeros derives exactly that scale. A non-zero value is still clipped to zero and now takes
+  its own sign there. Four sign combinations are asserted on the stored code and on the bit
+  pattern it reconstructs.
+
 - **Spec: the quantize direction has a formula** ([#335](https://github.com/pgillet/hurray/issues/335)).
   `element-types.md § Conversion Arithmetic` routed "quantize … every scheme in
   `quantization.md`" to those sections' formulas, and no scheme section had one — all five
