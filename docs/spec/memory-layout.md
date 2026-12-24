@@ -99,14 +99,17 @@ descriptor's `nnz`. The statistics section carries a field of the same name hold
 other count; `metadata.md` § Statistics of a Sparse Tensor states how the two relate, and
 that it is advisory and MUST NOT be used for either purpose.
 
-**What an unstored coordinate denotes.** An unstored coordinate's logical value is the
-zero of the tensor's element type, and `+0.0` where that type distinguishes the signs of
-zero (`data-model.md` § Logical Value and Logical Equality). That is a statement about the
-**logical** value and not about a storage quantum: where the tensor is quantized, a reader
-materialising an unstored coordinate into storage MUST write the quantum its scheme maps
-to zero — for an affine scheme that quantum is `zero_point`, not `0`, and the two coincide
-only when the `SYMMETRIC` flag is set. Writing `0` for an asymmetric scheme denotes
-`scale * (0 - zero_point)`, which is not zero.
+**What an unstored coordinate denotes.** An unstored coordinate's logical value is
+**zero**: the integer `0` where the tensor's logical values are integers, and `+0.0` where
+they are floating-point — which includes every quantized tensor, whose logical values are
+the `float32` its dequantization produces whatever storage type `type_tag` names
+(`data-model.md` § Logical Value and Logical Equality). It is therefore not a statement
+about a storage quantum. Where the tensor is quantized, a reader materialising an unstored
+coordinate into storage MUST write the quantum its scheme maps to zero — the **applicable**
+`zero_point` for an affine scheme — the one its `axis` and `block_size` select for that
+coordinate — code `7` for NF4, and `0` for MXFP. Only a symmetric affine scheme makes that
+quantum `0`; writing `0` under an asymmetric one denotes `scale * (0 - zero_point)`, which
+is not zero.
 
 **Which stored entries may be elided.** Dropping a stored entry whose logical value is
 `+0.0` preserves the tensor's logical value: the coordinate becomes unstored and denotes

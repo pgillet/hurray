@@ -2067,8 +2067,9 @@ mod tests {
         let kind = Kind::Mxfp(Quantum::Float(repr));
         assert_eq!(quantize_with(kind, -0.0, (1.0, 0)).bits, 0x8);
         assert_eq!(quantize_with(kind, 0.0, (1.0, 0)).bits, 0x0);
-        // A negative value that rounds to zero reaches the negative zero too: half of
-        // this type's smallest subnormal, which is 0.5, rounds to zero under ties-to-even.
+        // A negative value that rounds to zero reaches the negative zero too. This type's
+        // smallest magnitude is the subnormal 0.5, so -0.2 is below the 0.25 midpoint and
+        // rounds to zero — with its sign, which is the whole point.
         assert_eq!(quantize_with(kind, -0.2, (1.0, 0)).bits, 0x8);
     }
 
