@@ -100,26 +100,42 @@ other count; `metadata.md` § Statistics of a Sparse Tensor states how the two r
 that it is advisory and MUST NOT be used for either purpose.
 
 **What an unstored coordinate denotes.** An unstored coordinate's logical value is
-**zero**: the integer `0` where the tensor's logical values are integers, and `+0.0` where
-they are floating-point — which includes every quantized tensor, whose logical values are
-the `float32` its dequantization produces whatever storage type `type_tag` names
-(`data-model.md` § Logical Value and Logical Equality). It is therefore not a statement
-about a storage quantum. Where the tensor is quantized, a reader materialising an unstored
-coordinate into storage MUST write the quantum its scheme maps to zero — the **applicable**
-`zero_point` for an affine scheme — the one its `axis` and `block_size` select for that
-coordinate — code `7` for NF4, and `0` for MXFP. Only a symmetric affine scheme makes that
-quantum `0`; writing `0` under an asymmetric one denotes `scale * (0 - zero_point)`, which
-is not zero.
+**zero**, independently of the tensor's parameters: the integer `0` where the tensor's
+logical values are integers, `+0.0` where they are floating-point — which includes every
+quantized tensor, whose logical values are the `float32` its dequantization produces
+whatever storage type `type_tag` names — and the pair `(+0.0, +0.0)` for a complex element
+type (`data-model.md` § Logical Value and Logical Equality).
 
-**Which stored entries may be elided.** Dropping a stored entry whose logical value is
-`+0.0` preserves the tensor's logical value: the coordinate becomes unstored and denotes
-the same `+0.0`. Dropping one whose logical value is `-0.0` does **not**, because `+0.0`
-and `-0.0` are distinct logical values and an unstored coordinate denotes the first; the
-result is a tensor that is not logically equal to the source, however a numerical
-comparison against zero behaves. A writer MAY produce it as it MAY round, but a conversion
-whose contract is logical equality MUST NOT. "Is zero" and "is elidable" are therefore not
-the same predicate, and neither is either of them the predicate the statistics `nnz`
-counts.
+**Materialising one into storage is a separate question, and is not always possible.** A
+reader writing an unstored coordinate into a quantized tensor's storage MUST write a
+quantum whose dequantization produces that same logical value, the sign of its zero
+included. That quantum is the **applicable** `zero_point` for an affine scheme with a
+positive scale — the one its `axis` and `block_size` select for that coordinate — code `7`
+for NF4 with a positive scale, and `0` for MXFP. It is the storage zero `0` exactly when
+the applicable `zero_point` is `0`, which the `SYMMETRIC` flag guarantees and an asymmetric
+scheme may also happen to carry; writing `0` with any other zero point denotes
+`scale * (0 - zero_point)`, which is not zero.
+
+Some parameter sets admit **no** such quantum, and the specification permits them. A
+negative affine `scale` is valid (§ Validity Constraints forbids only zero, NaN and
+infinity), and under one the applicable `zero_point` denotes `-0.0`: the exact difference
+`q - zero_point` is `0`, which converts to `+0.0`, and a negative scale times `+0.0` is
+`-0.0` — while no other quantum denotes any zero at all, the product being zero only where
+that difference is. An NF4 `scale` of `-0.0`, which "finite, non-negative" also permits,
+does the same to code `7`. A conversion whose contract is logical equality MUST then
+**refuse**, or choose parameters or a representation it can prove preserve the whole
+tensor; it MUST NOT substitute the nearest zero and call the result exact.
+
+**Which stored entries may be elided.** A conversion whose contract is logical equality MAY
+elide a stored entry **if and only if** its logical value is the one an unstored coordinate
+denotes. For a floating-point tensor that is `+0.0` and not `-0.0`: the two are distinct
+logical values and an unstored coordinate denotes the first, so dropping a stored `-0.0`
+yields a tensor that is not logically equal to the source, however a numerical comparison
+against zero behaves. For a complex tensor it is `(+0.0, +0.0)`, so an entry holding
+`(-0.0, +0.0)` is no more elidable than a `-0.0` is. A writer MAY produce such a tensor as
+it MAY round, but a conversion contracted to preserve the logical value MUST NOT. "Is
+zero", "is elidable" and "counts towards the statistics `nnz`" are three predicates, and
+no two of them coincide in general.
 
 > **Note (non-normative):** Two counts are needed because both are true, and naming the
 > stored count `nnz` follows the sparse ecosystem rather than departing from it: SciPy's

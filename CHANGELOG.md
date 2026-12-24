@@ -536,8 +536,18 @@ workspace share one version and are released together.
   `count_nonzero()` separate — and permitting a stored zero is what keeps append-only
   assembly and in-place pruning possible. No wire format and no implementation behaviour
   changes; `hurray-core`'s and `hurray-python`'s doc comments for the field follow the new
-  wording. Settles the blocker `hurray-transcode`'s sparse pass was waiting on: its
-  canonical output stores no zeros, so for it the two counts coincide.
+  wording. Settles the blocker `hurray-transcode`'s sparse pass was waiting on, and not in
+  the way that pass assumed: canonical output drops a stored `+0.0` and **keeps** a stored
+  `-0.0`, so its two counts coincide only where it retained no negative zero.
+
+  Materialising the other direction has a limit worth stating, found by the second round of
+  the independent review. An unstored coordinate denotes `+0.0` whatever the parameters, but
+  a *quantum* denoting `+0.0` need not exist: under a negative affine scale — valid, since
+  only zero, NaN and infinity are forbidden — the applicable `zero_point` denotes `-0.0`
+  and no other quantum denotes any zero at all, and an NF4 `scale` of `-0.0` does the same
+  to code `7`. A conversion contracted to preserve the logical value MUST refuse such a
+  materialisation rather than store the nearest zero. A new test enumerates all 256 `uint8`
+  quanta under `scale = -1.0, zero_point = 3` and finds exactly one zero, negative.
 
 - **Spec: the quantize direction has a formula** ([#335](https://github.com/pgillet/hurray/issues/335)).
   `element-types.md § Conversion Arithmetic` routed "quantize … every scheme in

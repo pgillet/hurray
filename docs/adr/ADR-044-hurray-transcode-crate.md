@@ -599,9 +599,25 @@ number.
 > canonical output's two counts coincide only when it retained no negative zero, and a
 > canonical COO tensor with one has `nnz` one greater than its statistics `nnz`, correctly.
 >
-> For a quantized sparse output the same care applies to the storage side: the quantum
-> denoting zero is `zero_point`, not `0`, for an asymmetric affine scheme
+> For a quantized sparse output the same care applies to the storage side, and it is
+> stronger than "use `zero_point`": the quantum that denotes zero is the **applicable**
+> `zero_point` for an affine scheme **with a positive scale**, code `7` for NF4 with a
+> positive scale, and `0` for MXFP — and for a negative affine scale, or an NF4 scale of
+> `-0.0`, *no* quantum denotes `+0.0` at all, both being parameter sets the specification
+> permits. An exact conversion asked to materialise an unstored coordinate into such a
+> representation **refuses**; it does not store the quantum that denotes `-0.0`
 > (`memory-layout.md` § Stored Entries and `nnz`).
+>
+> **Two statistics rules in (b) and (c) need the empty case.** `metadata.md § computed_mask`
+> now states that a statistic with no value MUST have its bit clear, and names
+> `sparsity_ratio` over an empty tensor as that case: `(0 - 0) / 0` is not a number in
+> `[0.0, 1.0]`. So (c)'s "`NNZ_VALID` and `SPARSITY_VALID` are set from facts in hand" holds
+> for `NNZ_VALID` unconditionally — a conversion counts its own entries — and for
+> `SPARSITY_VALID` only where `total_elements` is non-zero. The same condition reaches (b):
+> the `nnz = 0` entailment carries `sparsity_ratio = 1.0` to a part **only** if that part is
+> non-empty, and a merge recomputing the ratio from the summed `nnz` must leave the bit
+> clear when the merged shape is empty. An empty output therefore carries a valid `nnz` of
+> `0` and no ratio, which is the one combination the three texts agree on.
 
 **Recomputation is a survey the caller asks for, on the output.** It is never a side effect
 of a run, because a layout permutation need not interpret a single element and making it

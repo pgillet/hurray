@@ -749,6 +749,34 @@ fn a_collapse_asks_for_logical_equality_of_the_dequantized_values() {
     );
 }
 
+/// Under a negative affine scale **no** quantum denotes `+0.0`, which is what makes
+/// `memory-layout.md § Stored Entries and nnz`'s refusal rule necessary rather than
+/// cautious: an unstored sparse coordinate denotes `+0.0`, and such a representation has no
+/// storage image for it. Every one of the 256 `uint8` quanta is checked, because "the zero
+/// point is the zero quantum" is exactly the kind of claim that holds for the parameters one
+/// has in mind (PR #338's round-2 review, finding H338-01).
+#[test]
+fn a_negative_scale_leaves_positive_zero_unrepresentable() {
+    let scheme = QuantizationDescriptor::PerTensorAffine(PerTensorAffine::new(-1.0, 3).unwrap());
+    let source = quantized(ElementType::Uint8, vec![256], &scheme, &[]);
+    let quanta: Vec<u8> = (0..=255).collect();
+    let (out, _) = convert(
+        &source,
+        &Target::element_type(ElementType::Float32),
+        &[&quanta],
+    );
+    let zeros: Vec<usize> = (0..256).filter(|&i| f32_at(&out, i) == 0.0).collect();
+    assert_eq!(
+        zeros,
+        vec![3],
+        "only the quantum equal to the zero point is zero"
+    );
+    assert!(
+        f32_at(&out, 3).is_sign_negative(),
+        "and a negative scale makes that zero negative: -1.0 * (+0.0)"
+    );
+}
+
 #[test]
 fn a_negative_scale_produces_a_negative_zero_and_every_nan_collapses_as_one_value() {
     // **A negative zero is a value a dequantization reaches**, which is what makes the

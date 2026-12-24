@@ -230,13 +230,19 @@ this specification; § Affine Schemes below governs the three affine ones, and
 
 Before any scheme's own mapping is applied to a source value `x`, a writer MUST:
 
-1. **Refuse a non-finite source.** No scheme's storage represents a NaN or an
-   infinity, and no clamp substitutes a finite value for one; see `element-types.md`
-   § Non-Finite Values.
+1. **Refuse a non-finite source.** A writer MUST NOT substitute a finite value for a
+   NaN or an infinity by clamping it, and no scheme's forward mapping defines any other
+   image for one; `element-types.md` § Non-Finite Values states the general prohibition.
+   This governs the forward conversion only. Which values a scheme's permitted storage
+   types can encode, and what a dequantization of them may produce, are separate
+   questions this rule does not answer.
 2. **Narrow `x` to `float32`** where it is wider, rounding under `element-types.md`
-   § Rounding — and refuse a source whose narrowed form is not finite, which a finite
-   `float64` above `float32`'s range produces. A quantized tensor's logical value is
-   a `float32`, so a source with no finite `float32` form has no quantum either.
+   § Rounding — and refuse a source whose narrowed form is not finite. A `float64` whose
+   rounded magnitude reaches `2^128` produces one; a finite value between `float32`'s
+   largest finite magnitude and that threshold rounds to the largest finite magnitude
+   instead and is not refused (§ Overflow decides overflow after rounding). A quantized
+   tensor's logical value is a `float32`, so a source with no finite `float32` form has
+   no quantum either.
 
 The narrowing happens **before** the division by a scale, never after it. Dividing a
 wider source and rounding the quotient afterwards is a different computation, and the
