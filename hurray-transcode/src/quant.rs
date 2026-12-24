@@ -492,14 +492,25 @@ fn saturate_to_edge(value: f32, quantum: Quantum) -> Quantized {
 /// — and the search runs on the interior, where the distances mean something.
 #[inline]
 fn nearest_grid_code(x: f32, scale: f32) -> Quantized {
-    // A zero scale is NF4's valid encoding of an all-zero block (`nf4.md`), and the only
-    // value it can represent is zero: the grid times zero is zero whatever the code. So the
+    // A zero scale is NF4's valid encoding of an all-zero block (`nf4.md`), and every value
+    // it can represent is a zero: the grid times zero is a zero whatever the code. So the
     // quotient is not formed at all — it would be a NaN for `x = 0` and an infinity
-    // otherwise — and the grid's own zero is the answer. A **non-zero** value encoded into
-    // such a block has been clipped to zero, which is saturation however small it was.
+    // otherwise — and the only question left is *which* zero, which the sign bits settle:
+    // a product's zero sign is the exclusive or of its operands', so the grid's own `+0.0`
+    // (code 7) carries the scale's sign and the negative entry nearest zero (code 6)
+    // carries the opposite one. Taking the half that matches `x` keeps a signed zero that
+    // these parameters can represent exactly — code 7 unconditionally dropped it, which is
+    // a loss belonging to the conversion rather than to the representation (ADR-044 § 1,
+    // and PR #338's round-4 review). A **non-zero** value is still clipped to zero, which
+    // is saturation however small it was, and takes its own sign there too.
     if scale == 0.0 {
+        let signs_agree = x.is_sign_negative() == scale.is_sign_negative();
         return Quantized {
-            bits: NF4_ZERO_CODE,
+            bits: if signs_agree {
+                NF4_ZERO_CODE
+            } else {
+                NF4_NEAREST_NEGATIVE_CODE
+            },
             saturated: x != 0.0,
         };
     }
@@ -545,6 +556,14 @@ fn nearest_grid_code(x: f32, scale: f32) -> Quantized {
 
 /// The grid entry that is `0.0`, which is NF4's representation of an all-zero block.
 const NF4_ZERO_CODE: u64 = 7;
+
+/// The negative grid entry of least magnitude, which is the zero-signed counterpart of
+/// [`NF4_ZERO_CODE`] under a zero scale: their products carry opposite zero signs.
+///
+/// "Least magnitude" rather than an arbitrary negative code, because the rest of this
+/// encoder picks the nearest entry, and every negative code is equally exact here.
+/// `the_negative_entry_nearest_zero_is_code_six` pins the index against the grid.
+const NF4_NEAREST_NEGATIVE_CODE: u64 = 6;
 
 /// The largest finite magnitude `repr` represents, decoded through the same `FloatRepr`
 /// that will re-encode it so the two cannot disagree about it.
@@ -2213,5 +2232,51 @@ mod tests {
     fn a_zero_scale_encodes_the_grid_s_zero() {
         assert_eq!(nearest_grid_code(0.0, 0.0).bits, NF4_ZERO_CODE);
         assert_eq!(nearest_grid_code(5.0, 0.0).bits, NF4_ZERO_CODE);
+    }
+
+    /// The constant the zero-scale branch pairs with code 7, checked against the grid
+    /// rather than trusted: it must be the negative entry closest to zero.
+    #[test]
+    fn the_negative_entry_nearest_zero_is_code_six() {
+        let nearest = (0..NF4_LUT.len())
+            .filter(|&c| NF4_LUT[c] < 0.0)
+            .min_by(|&a, &b| NF4_LUT[a].abs().total_cmp(&NF4_LUT[b].abs()))
+            .expect("the grid has negative entries");
+        assert_eq!(nearest as u64, NF4_NEAREST_NEGATIVE_CODE);
+    }
+
+    /// A zero scale preserves the source's zero sign, which these parameters can represent
+    /// exactly: the stored code is whichever half of the grid makes the product match.
+    ///
+    /// All four sign combinations, asserted on the stored code *and* on the bit pattern it
+    /// reconstructs — the values all compare equal to `0.0`, so only the bits distinguish
+    /// them. Settles PR #338's round-4 decision (issue #341, question 2).
+    #[test]
+    fn a_zero_scale_keeps_the_source_s_zero_sign() {
+        for (scale, source, code, reconstructed) in [
+            (0.0f32, 0.0f32, NF4_ZERO_CODE, 0.0f32),
+            (0.0, -0.0, NF4_NEAREST_NEGATIVE_CODE, -0.0),
+            (-0.0, 0.0, NF4_NEAREST_NEGATIVE_CODE, 0.0),
+            (-0.0, -0.0, NF4_ZERO_CODE, -0.0),
+        ] {
+            let got = nearest_grid_code(source, scale);
+            assert_eq!(got.bits, code, "scale {scale:?}, source {source:?}");
+            assert!(!got.saturated, "a zero is represented, not clipped");
+            assert_eq!(
+                Kind::Nf4.reconstruct(scale, 0, got.bits).to_bits(),
+                reconstructed.to_bits(),
+                "scale {scale:?}, source {source:?}"
+            );
+        }
+
+        // A non-zero source is still clipped to zero, and keeps its own sign there.
+        for (source, code) in [(5.0f32, NF4_ZERO_CODE), (-5.0, NF4_NEAREST_NEGATIVE_CODE)] {
+            let got = nearest_grid_code(source, 0.0);
+            assert_eq!(got.bits, code, "source {source:?}");
+            assert!(
+                got.saturated,
+                "a non-zero value clipped to zero is saturation"
+            );
+        }
     }
 }

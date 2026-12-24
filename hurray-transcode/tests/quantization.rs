@@ -2419,10 +2419,18 @@ fn a_zero_nf4_scale_reports_the_clipping_it_performs() {
     .with_element_type(ElementType::Uint4);
     let ready = ready(&source, &target, &[&data]);
     let (buffers, report) = run_all(&ready, &[&data]);
-    // Every element takes the grid's zero, and the two non-zero ones are clipped.
-    for byte in &buffers[0] {
-        assert_eq!(*byte, 0x77, "the grid's zero in both nibbles");
+    // Every element takes a zero, and which code carries it follows the element's sign
+    // (`nf4.md § Quantization Formula`): code 7 reconstructs this scale's `+0.0` and code 6
+    // the `-0.0`. Nibbles pack low-first, so element 0 (`5.0`, clipped positive) and
+    // element 1 (`-0.001`, clipped negative) share the first byte as `0x67`.
+    assert_eq!(
+        buffers[0][0], 0x67,
+        "a positive and a negative clipped zero"
+    );
+    for byte in &buffers[0][1..] {
+        assert_eq!(*byte, 0x77, "the remaining elements are `+0.0`");
     }
+    // Both non-zero elements were clipped; the six zeros were represented exactly.
     assert_eq!(report.saturated_elements(), 2);
 }
 
