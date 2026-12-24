@@ -727,11 +727,13 @@ fn the_refused_pairs_say_why() {
             if reason.contains("as a matter of policy") && !reason.contains("many values to one")),
         "{err}"
     );
-    // And out of `bool` into a float is a conversion the specification does not govern.
+    // And out of `bool` into a float is governed by the specification — the refusal is
+    // this crate's own coverage, which is what the message has to say (issue #337).
     let boolean = tensor(ElementType::Bool, vec![8]);
     let err = plan(&boolean, &Target::element_type(ElementType::Float32)).unwrap_err();
     assert!(
-        matches!(&err, Error::UnsupportedConversion { reason, .. } if reason.contains("no row")),
+        matches!(&err, Error::UnsupportedConversion { reason, .. }
+            if reason.contains("does not offer the conversion yet") && !reason.contains("no row")),
         "{err}"
     );
 

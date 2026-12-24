@@ -106,19 +106,22 @@ exponent `s` is itself exactly representable in `float32` for every valid
 
 ## Quantization Formula
 
+`quantization.md` § Source Normalization applies first: a non-finite source is
+refused, and a wider source is narrowed to `float32` **before** the division.
+
 Let `e` be the block's `float8_e8m0` byte and `s = 2^(e - 127)` its shared exponent
-scale. The storage element for a source value `x` is `x / s`, encoded in the storage
-type:
+scale. The storage element for a normalized source value `x` is `x / s`, encoded in
+the storage type:
 
 - for a **float** storage type, by the narrowing conversion of `element-types.md`
   § Conversion Arithmetic — round to nearest with ties to even — subject to the
   saturation rule below;
 - for an **integer** storage type (`int8`, `int4`), by rounding the quotient to an
   integer, to nearest with ties to even, and clamping it to the storage type's
-  range. This is `quantization.md` § Quantization Arithmetic with `z = 0` — the
-  forward direction of the equivalence § Dequantization Formula states.
+  range. This is `quantization.md` § Quantization Arithmetic § Affine Schemes with
+  `z = 0` — the forward direction of the equivalence § Dequantization Formula states.
 
-The division is evaluated in `float32`. Two rules complete the mapping:
+The division is evaluated in `float32`. Three rules complete the mapping:
 
 - **An overflow saturates to the largest finite magnitude of the quotient's sign,
   and MUST NOT produce an infinity.** This departs from `element-types.md`
@@ -130,21 +133,30 @@ The division is evaluated in `float32`. Two rules complete the mapping:
   infinity, substituting a non-finite value for a finite source, which
   `element-types.md` § Non-Finite Values forbids in the other direction for the same
   reason. The quotient itself can overflow `float32`, a shared exponent reaching
-  `2^-127`, and saturates the same way.
-- **A non-finite `x` is refused** (`element-types.md` § Non-Finite Values). This
-  constrains the conversion, not the descriptor: what a storage type's own bit
-  patterns may encode is § Valid Storage Types' question.
-  A source whose narrowing to `float32` is non-finite is refused on the same ground
-  (`quantization.md` § Quantization Arithmetic, step 3).
+  `2^-126`, and saturates the same way.
+- **A zero quotient keeps its sign** where the storage type represents a signed zero,
+  which every float storage type this scheme permits does — `float4_e2m1` encodes
+  `-0.0` as `0x8` and the `float6` pair encode zero sign-preservingly
+  (`element-types.md` § Sub-Byte Floating-Point Types). A negative source value whose
+  quotient rounds to zero therefore stores a negative zero, as
+  `element-types.md` § Subnormals and Signed Zero requires of every floating-point
+  destination. An integer storage type has no signed zero and the sign is dropped.
+- **Overflow and saturation are properties of the conversion, not of the
+  descriptor.** What a storage type's own bit patterns may encode, and what a
+  dequantization of them may produce, are § Valid Storage Types' and
+  § Dequantization Formula's questions.
 
 How a writer derives `e` is out of scope, as `quantization.md` § Parameter
 Derivation states for the affine schemes.
 
 > **Note (non-normative):** OCP MX v1.0 derives it from the block's absolute
 > maximum, as `s = 2^(floor(log2(absmax)) - emax_elem)` where `emax_elem` is the
-> largest exponent of the storage type. That derivation is the one MX-compatible
-> hardware expects, and it is also the one that makes the saturation rule above
-> unreachable for a block whose own values produced it.
+> largest exponent of the storage type, and that derivation is the one MX-compatible
+> hardware expects. It does **not** by itself keep the saturation rule above out of
+> reach: a block of sixteen `7.5` values into `float4_e2m1` storage gives
+> `floor(log2(7.5)) = 2` and `emax_elem = 2`, so `s = 1` and every element saturates
+> at that type's largest finite magnitude, `6.0`. A writer that wants no saturation
+> has to check the derived exponent against the quanta it produces and widen it.
 
 ## Validity Constraints
 

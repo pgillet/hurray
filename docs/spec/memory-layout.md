@@ -89,20 +89,36 @@ agreement) is valid.
 Every sparse layout (tags `0x06`, `0x07`, `0x08`, `0x09`, and future sparse tags) carries
 an `nnz` field in its layout descriptor. That field counts the entries the layout
 **stores**: it sizes the layout's buffers, and its index structures address exactly that
-many entries. It is not a count of the tensor's structurally non-zero values.
+many entries. It is not a count of the tensor's non-zero logical values.
 
-The two counts differ whenever a writer stores an entry whose value is zero, which every
-sparse layout in this specification permits: none requires the stored set to exclude
-zeros, and a reader cannot be required to exclude them, because detecting one means
-reading the values. An **unstored** coordinate is always implicitly zero; a **stored**
-one holds the value the `values` buffer gives it, zero included.
+The two counts differ whenever a writer stores an entry whose logical value is zero, which
+every sparse layout in this specification permits: none requires the stored set to exclude
+zeros, and a reader cannot be required to exclude them, because detecting one means reading
+the values. A reader MUST size and address a sparse layout's buffers from the layout
+descriptor's `nnz`. The statistics section carries a field of the same name holding the
+other count; `metadata.md` § Statistics of a Sparse Tensor states how the two relate, and
+that it is advisory and MUST NOT be used for either purpose.
 
-A reader MUST size and address a sparse layout's buffers from the layout descriptor's
-`nnz`. The statistics section carries a field of the same name holding the other count —
-see `metadata.md` § Statistics Section — which is advisory and MUST NOT be used for
-either purpose.
+**What an unstored coordinate denotes.** An unstored coordinate's logical value is the
+zero of the tensor's element type, and `+0.0` where that type distinguishes the signs of
+zero (`data-model.md` § Logical Value and Logical Equality). That is a statement about the
+**logical** value and not about a storage quantum: where the tensor is quantized, a reader
+materialising an unstored coordinate into storage MUST write the quantum its scheme maps
+to zero — for an affine scheme that quantum is `zero_point`, not `0`, and the two coincide
+only when the `SYMMETRIC` flag is set. Writing `0` for an asymmetric scheme denotes
+`scale * (0 - zero_point)`, which is not zero.
 
-> **Note (non-normative):** Two numbers are needed because both are true, and naming the
+**Which stored entries may be elided.** Dropping a stored entry whose logical value is
+`+0.0` preserves the tensor's logical value: the coordinate becomes unstored and denotes
+the same `+0.0`. Dropping one whose logical value is `-0.0` does **not**, because `+0.0`
+and `-0.0` are distinct logical values and an unstored coordinate denotes the first; the
+result is a tensor that is not logically equal to the source, however a numerical
+comparison against zero behaves. A writer MAY produce it as it MAY round, but a conversion
+whose contract is logical equality MUST NOT. "Is zero" and "is elidable" are therefore not
+the same predicate, and neither is either of them the predicate the statistics `nnz`
+counts.
+
+> **Note (non-normative):** Two counts are needed because both are true, and naming the
 > stored count `nnz` follows the sparse ecosystem rather than departing from it: SciPy's
 > `.nnz` is the stored-entry count, with `count_nonzero()` separate for the structural
 > one. Permitting a stored zero is what makes append-only assembly possible — accumulating
