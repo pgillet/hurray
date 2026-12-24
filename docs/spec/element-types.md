@@ -492,9 +492,15 @@ target represents exactly MUST be preserved exactly; one below the target's smal
 subnormal MUST be rounded under § Rounding, which MAY yield a zero of the source's sign.
 
 Between floating-point types, signed zero MUST be preserved in both directions: a
-negative source value that rounds to zero MUST produce a negative zero. (No integer type
-and no quantization scheme's storage represents a signed zero, so the requirement does not
-reach them; a dequantized zero's sign is whatever the specified arithmetic produces.)
+negative source value that rounds to zero MUST produce a negative zero. No integer type
+represents a signed zero, so the requirement does not reach an integer target, nor the
+integer storage of an affine scheme or of MXINT, nor NF4's grid, whose single zero entry
+is `+0.0`. It **does** reach MXFP's floating-point storage types, every one of which
+represents a negative zero — `float4_e2m1` encodes it as `0x8` and the `float6` pair
+encode zero sign-preservingly (§ Sub-Byte Floating-Point Types) — so a value whose
+quotient rounds to zero from below stores a negative zero there
+(`quantization/mxfp.md` § Quantization Formula). A dequantized zero's sign is whatever
+the specified arithmetic produces.
 
 ### Non-Finite Values
 

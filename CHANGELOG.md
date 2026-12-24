@@ -514,10 +514,24 @@ workspace share one version and are released together.
   defined, each in its own terms: the layout's counts the entries the buffers hold and
   remains authoritative for sizing and addressing, the statistics section's counts
   structurally non-zero values and MUST be less than or equal to it, equal when no stored
-  entry holds a zero. `sparsity_ratio` is computed from the statistics count, which is what
-  "fraction of zero elements" already said. New shared section `memory-layout.md`
-  § Stored Entries and `nnz` states it once for every sparse layout; the four layout files
-  and `metadata.md` reference it. Naming the stored count `nnz` follows the sparse
+  entry holds a zero, and **only while `NNZ_VALID` is set** — with that bit clear the field
+  is unknown whatever it encodes, so no relation is asserted. New `metadata.md`
+  § Statistics of a Sparse Tensor states the relation once, including that it is a writer's
+  obligation rather than a reader's scan and that `sparsity_ratio` is undefined for an
+  empty tensor, where `SPARSITY_VALID` MUST NOT be set; new `memory-layout.md` § Stored
+  Entries and `nnz` states the storage side. The four layout files delegate to both.
+
+  The predicate is over **logical** values, which for a quantized tensor are the
+  dequantized ones — a storage quantum of `0` under an asymmetric affine scheme denotes
+  `scale * (0 - zero_point)`, not zero, so the two questions are not the same question. Two
+  further rules follow and are stated: an **unstored** coordinate denotes the zero of the
+  element type, `+0.0` where the type distinguishes the signs, and a reader materialising
+  one into quantized storage writes the quantum its scheme maps to zero (`zero_point`, not
+  `0`). And eliding a stored zero preserves the logical value for `+0.0` but **not** for
+  `-0.0`, the two being distinct logical values with only the first having an unstored
+  form, so "is zero" is not the elision predicate. ADR-044 § 7(c) carries an amendment: its
+  claim that dropping a stored zero is value-preserving was true of the case it had in
+  mind and false in general, and canonical sparse output keeps a stored negative zero. Naming the stored count `nnz` follows the sparse
   ecosystem rather than departing from it — SciPy's `.nnz` is the stored count, with
   `count_nonzero()` separate — and permitting a stored zero is what keeps append-only
   assembly and in-place pruning possible. No wire format and no implementation behaviour
@@ -530,13 +544,21 @@ workspace share one version and are released together.
   `quantization.md`" to those sections' formulas, and no scheme section had one — all five
   stated a § Dequantization Formula and nothing in the other direction, leaving the clamp,
   the position of the zero point, NF4's forward mapping and MXFP's exponent arithmetic
-  unstated. New `quantization.md § Quantization Arithmetic` states the affine mapping
-  `clamp(rne(x / s) + z, q_min, q_max)` step by step — the zero point added *after* the
-  rounding, the division in `float32`, the clamp applied to the sum and never to the
-  quotient, a non-finite source refused — and `quantization/nf4.md` and
-  `quantization/mxfp.md` each gain a § Quantization Formula: NF4's nearest grid entry with
+  unstated. New `quantization.md § Quantization Arithmetic` has two parts: § Source
+  Normalization, which governs **every** scheme — a non-finite source refused, a wider
+  source narrowed to `float32` *before* the division and refused if that narrowing is not
+  finite — and § Affine Schemes, which states `clamp(rne(x / s) + z, q_min, q_max)` step by
+  step, with the zero point added *after* the rounding and the clamp applied to the sum and
+  never to the quotient. `quantization/nf4.md` and `quantization/mxfp.md` each gain a
+  § Quantization Formula referring to the same normalization: NF4's nearest grid entry with
   ties to the **even code**, a zero scale storing code `7`, and MXFP's `x / 2^(e - 127)`
-  with an overflow saturating rather than becoming an infinity. A writer MUST quantize
+  with an overflow saturating rather than becoming an infinity and a zero quotient keeping
+  its sign.
+
+  The narrowing order is normative because it is observable: against an NF4 scale of `3.0`,
+  the `float64` source `-0x1.45ab44c000001p+1` selects code 1 when narrowed first and code 0
+  when the wider quotient is narrowed afterwards — a whole grid level apart, the two
+  quotients straddling a midpoint `float32` cannot represent. A writer MUST quantize
   against the scale **as the descriptor publishes it**, which is what makes a per-block
   `float16` scale usable. What stays open is now deliberate and named: § Parameter
   Derivation records that choosing the parameters is the writer's, so two conforming
@@ -553,7 +575,22 @@ workspace share one version and are released together.
   is `{0, 1}`, both members are representable everywhere, and no survey can establish
   anything. Offering it in `hurray-transcode` is
   [#337](https://github.com/pgillet/hurray/issues/337); the matrix row moves from `refused`
-  to `deferred`. float → `bool` stays unaddressed.
+  to `deferred`, and the runtime refusal now says the implementation does not offer the
+  conversion yet rather than that its arithmetic is unspecified — the old message, and the
+  test asserting it, outlived the defect they described. float → `bool` stays unaddressed:
+  no row of § Conversion Arithmetic governs it.
+
+- **Spec: MXFP's float storage does represent a signed zero.**
+  `element-types.md § Subnormals and Signed Zero` exempted quantization wholesale — "no
+  quantization scheme's storage represents a signed zero, so the requirement does not reach
+  them" — which is false for every MXFP float storage type: `float4_e2m1` encodes `-0.0` as
+  `0x8` and the `float6` pair encode zero sign-preservingly, as their own value maps state.
+  The exemption now names what it actually covers (integer storage, and NF4's grid, whose
+  single zero entry is `+0.0`) and the requirement reaches MXFP, where
+  `hurray-transcode` was already preserving the sign. Found by the independent review of
+  PR #338. The related claim that no quantization storage represents a NaN or an infinity
+  is a design question rather than an editorial one and is filed as
+  [#339](https://github.com/pgillet/hurray/issues/339).
 
 - **Spec: six layout files sized sub-byte buffers with a per-byte divisor**
   ([#334](https://github.com/pgillet/hurray/issues/334)). `row-major.md`,

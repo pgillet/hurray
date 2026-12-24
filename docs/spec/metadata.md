@@ -341,8 +341,8 @@ little-endian.
 |--------|-------|------|-------------|
 | 0 | `computed_mask` | `uint32` | Validity bitmask (see above). |
 | 4 | `_reserved` | `uint32` | MUST be `0x00000000`. |
-| 8 | `nnz` | `uint64` | Number of structurally non-zero elements. For a sparse layout this is **not** the layout descriptor's stored-entry `nnz`, which it MUST NOT exceed (`memory-layout.md` § Stored Entries and `nnz`). Valid when `NNZ_VALID` is set. |
-| 16 | `sparsity_ratio` | `float64` | Fraction of zero elements: `(total_elements - nnz) / total_elements`. Range `[0.0, 1.0]`. Valid when `SPARSITY_VALID` is set. |
+| 8 | `nnz` | `uint64` | Number of non-zero **logical** values. For a sparse layout this is **not** the layout descriptor's stored-entry `nnz` (§ Statistics of a Sparse Tensor). Valid when `NNZ_VALID` is set. |
+| 16 | `sparsity_ratio` | `float64` | Fraction of zero logical values: `(total_elements - nnz) / total_elements`. Range `[0.0, 1.0]`; undefined when `total_elements` is `0` (§ Statistics of a Sparse Tensor). Valid when `SPARSITY_VALID` is set. |
 | 24 | `value_min` | `float64` | Minimum element value, dequantized to `float64`. Valid when `VALUE_RANGE_VALID` is set. |
 | 32 | `value_max` | `float64` | Maximum element value, dequantized to `float64`. Valid when `VALUE_RANGE_VALID` is set. |
 | 40 | `value_abs_max` | `float64` | Maximum absolute element value (`max(abs(value_min), abs(value_max))`). Key input for symmetric quantization range calibration. Valid when `VALUE_RANGE_VALID` is set. |
@@ -365,6 +365,31 @@ little-endian.
 > sparsity (2 non-zeros in every group of 4 consecutive elements). Declaring the
 > N:M pattern in the descriptor lets a receiver select the sparse kernel path without
 > scanning the buffer.
+
+### Statistics of a Sparse Tensor
+
+`nnz` counts the tensor's **logical** values that are not zero, as every value statistic
+here is computed over logical values — the note above states the same for a quantized
+tensor's `value_min`. For a floating-point element type both zeros count as zero: `+0.0`
+and `-0.0` are distinct logical values (`data-model.md` § Logical Value and Logical
+Equality), and neither is non-zero.
+
+A sparse layout descriptor carries a field of the same name counting **stored entries**
+(`memory-layout.md` § Stored Entries and `nnz`). The two are related, and are not the same
+number:
+
+- The statistics `nnz` MUST NOT exceed the layout descriptor's, and MUST equal it when
+  every stored entry is logically non-zero.
+- Both requirements hold **only when `NNZ_VALID` is set**. With that bit clear the field
+  is unknown whatever it encodes (§ computed_mask) and no relation is asserted.
+- The relation is a **writer's** obligation, discharged when the statistics are computed.
+  A reader MUST NOT be required to scan a payload to check it: statistics are advisory,
+  and the layout descriptor's `nnz` is what sizes and addresses the buffers.
+- `sparsity_ratio`'s validity bit is independent of `NNZ_VALID`. A writer MAY set
+  `SPARSITY_VALID` alone, and the ratio is then computed from the logical non-zero count
+  rather than from the encoded `nnz` field, which a reader may not read at all.
+- Where `total_elements` is `0` — an empty tensor — the ratio is undefined and
+  `SPARSITY_VALID` MUST NOT be set. `(0 - 0) / 0` has no value in `[0.0, 1.0]`.
 
 ---
 

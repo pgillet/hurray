@@ -810,18 +810,18 @@ impl Cast {
                 CastKind::IntToFloat { src, dst }
             }
             (ValueForm::Bool(src), ValueForm::Int(dst)) => CastKind::IntToInt { src, dst },
-            // Not grouped with the refusals below, and the message says why: this one is
-            // absent from the specification rather than decided against. The issue
-            // proposing the row is named in the rustdoc and the conversion matrix, not
-            // here — an error message a caller reads at runtime should not carry a
-            // tracking number that outlives it.
+            // Not grouped with the refusals below, and the message says why: the
+            // specification governs this pair, and what is missing is this crate's
+            // coverage of it. The issue tracking that is named in the rustdoc and the
+            // conversion matrix, not here — an error message a caller reads at runtime
+            // should not carry a tracking number that outlives it.
             (ValueForm::Bool(_), ValueForm::Float { .. }) => {
                 return Err(refuse(
-                    "element-types.md § Conversion Arithmetic governs bool → integer and \
-                     has no row for bool → float, so the arithmetic of this conversion is \
-                     unspecified rather than refused on its merits: every floating-point \
-                     data type the format defines represents 0 and 1 exactly, so a row \
-                     saying false → +0.0 and true → +1.0 would make it exact",
+                    "element-types.md § Conversion Arithmetic governs bool → float — \
+                     false is +0.0 and true is +1.0, exact in every floating-point data \
+                     type and admissible with no survey — but this implementation does \
+                     not offer the conversion yet; the conversion matrix names the issue \
+                     tracking it",
                 ));
             }
             (ValueForm::Float { .. }, ValueForm::Int(_) | ValueForm::Bool(_))
@@ -1410,11 +1410,15 @@ mod tests {
         for from in [ElementType::Int8, ElementType::Float32] {
             assert!(!refusal(from, ElementType::Bool).contains("many values to one"));
         }
-        // Out of `bool` into a float: the message says the specification has no row for
-        // it, which is a different thing from a refusal on the merits — and it carries no
-        // issue number, which would outlive the refusal.
+        // Out of `bool` into a float: the specification governs the pair, so the message
+        // attributes the refusal to this crate's coverage rather than to missing
+        // arithmetic — and it carries no issue number, which would outlive the refusal.
         let bool_to_float = refusal(ElementType::Bool, ElementType::Float32);
-        assert!(bool_to_float.contains("no row"), "{bool_to_float}");
+        assert!(
+            bool_to_float.contains("does not offer the conversion yet"),
+            "{bool_to_float}"
+        );
+        assert!(!bool_to_float.contains("no row"), "{bool_to_float}");
         assert!(
             !bool_to_float.contains("#"),
             "no tracking number in a runtime error"

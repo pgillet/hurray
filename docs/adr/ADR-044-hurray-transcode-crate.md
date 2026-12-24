@@ -578,6 +578,31 @@ rather than carried, which is value-preserving (a dropped stored zero decodes as
 implicit zero) and is what keeps the authoritative `nnz` and the statistical one the same
 number.
 
+> **Amendment (2026-12-24, #275 and PR #338's independent review).** Two claims in (c) are
+> superseded.
+>
+> **The statistics field does not "match" the layout's `nnz`.** That requirement was the
+> defect #275 reports: the four sparse files required equality while permitting a stored
+> zero, so a writer storing one had to make one of the two numbers false. The layout's
+> `nnz` now counts stored entries and the statistics field counts non-zero *logical*
+> values, related by `≤` and equal only when every stored entry is logically non-zero
+> (`metadata.md` § Statistics of a Sparse Tensor). A conversion still sets both from facts
+> in hand — it counted the entries and knows which it wrote — but it sets two numbers, not
+> one.
+>
+> **Dropping a stored zero is not unconditionally value-preserving.** An unstored
+> coordinate denotes `+0.0`, and `+0.0` and `-0.0` are distinct logical values
+> (`data-model.md` § Logical Value and Logical Equality), so dropping a stored `-0.0`
+> yields a tensor that is **not** logically equal to the source. Canonical sparse output
+> therefore drops a stored `+0.0` and **keeps** a stored `-0.0`; "is zero" is not the
+> elision predicate. A consequence worth stating because it reads as a defect otherwise:
+> canonical output's two counts coincide only when it retained no negative zero, and a
+> canonical COO tensor with one has `nnz` one greater than its statistics `nnz`, correctly.
+>
+> For a quantized sparse output the same care applies to the storage side: the quantum
+> denoting zero is `zero_point`, not `0`, for an asymmetric affine scheme
+> (`memory-layout.md` § Stored Entries and `nnz`).
+
 **Recomputation is a survey the caller asks for, on the output.** It is never a side effect
 of a run, because a layout permutation need not interpret a single element and making it
 decode every one — through a dequantization, for a quantized tensor — would turn a

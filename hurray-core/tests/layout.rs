@@ -945,6 +945,43 @@ fn morton_empty_shape_requires_no_storage() {
     assert_eq!(d.buffer_element_count(&shape(&[2, 2])).unwrap(), Some(4));
 }
 
+/// `morton.md § Buffer Size`: the empty case survives a descriptor round trip. The
+/// element-count helper above answers the question in isolation; this asserts that a
+/// descriptor built on that answer encodes and decodes with a zero-byte data buffer,
+/// which is the regression vector #333 asked for.
+#[test]
+fn morton_empty_shape_round_trips_with_a_zero_byte_buffer() {
+    let layout = LayoutDescriptor::Morton(MortonLayout::new(vec![1, 1]).unwrap());
+    let shape = Shape::new(vec![0u64, 2]).unwrap();
+    let buffer = BufferHandle::new(
+        0,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .unwrap();
+    let desc = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Float32,
+        shape,
+        0,
+        layout,
+        vec![buffer],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let decoded = TensorDescriptor::decode(&desc.encode().unwrap()).unwrap();
+    assert_eq!(decoded.buffers[0].byte_size(), 0);
+    assert_eq!(
+        decoded.layout.buffer_element_count(&decoded.shape).unwrap(),
+        Some(0)
+    );
+}
+
 /// Spec §layouts/morton.md: every morton_bits[k] MUST be > 0.
 #[test]
 fn morton_rejects_zero_bit_count() {

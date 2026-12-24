@@ -519,10 +519,13 @@ fn nearest_grid_code(x: f32, scale: f32) -> Quantized {
     for (code, &level) in NF4_LUT.iter().enumerate() {
         let distance = (level - target).abs();
         // Strictly nearer wins, and an exact tie keeps the **even code**. The grid is not
-        // uniform, so a midpoint is reachable between every adjacent pair and the rule has
-        // to be chosen rather than inherited: ties-to-even on the stored code is the rule
-        // IEEE 754 applies to a stored significand, which is what
-        // `element-types.md § Rounding` names for every other narrowing this crate performs.
+        // uniform, so the rule has to be chosen rather than inherited from a uniform one:
+        // ties-to-even on the stored code is the rule IEEE 754 applies to a stored
+        // significand, which is what `element-types.md § Rounding` names for every other
+        // narrowing this crate performs. A tie needs the pair's midpoint to be an `f32`
+        // itself, which it is not for every pair — between codes 0 and 1 it is not, so
+        // this branch never fires there (PR #338's review corrected the claim that every
+        // adjacent midpoint is reachable).
         // "The lower of the two" would not be it — code 1 is the lower of the pair (1, 2)
         // and the odd one.
         if distance < best_distance || (distance == best_distance && code.is_multiple_of(2)) {
@@ -2048,6 +2051,50 @@ mod tests {
     #[test]
     fn the_grid_s_zero_is_where_the_table_says_it_is() {
         assert_eq!(NF4_LUT[NF4_ZERO_CODE as usize], 0.0);
+    }
+
+    /// `mxfp.md § Quantization Formula`: a zero quotient keeps its sign where the storage
+    /// type represents a signed zero, which every MXFP float storage type does —
+    /// `float4_e2m1` encodes `-0.0` as `0x8` (`element-types.md § Sub-Byte Floating-Point
+    /// Types`). The general exemption in § Subnormals and Signed Zero used to say no
+    /// quantization storage represents one, which PR #338's review disproved for this
+    /// family (finding H338-03); the specification now states the rule this asserts.
+    #[test]
+    fn an_mxfp_zero_quotient_keeps_its_sign() {
+        let Some(ValueForm::Float { repr, .. }) = value_form(ElementType::Float4E2M1) else {
+            panic!("float4_e2m1 is a float storage type");
+        };
+        let kind = Kind::Mxfp(Quantum::Float(repr));
+        assert_eq!(quantize_with(kind, -0.0, (1.0, 0)).bits, 0x8);
+        assert_eq!(quantize_with(kind, 0.0, (1.0, 0)).bits, 0x0);
+        // A negative value that rounds to zero reaches the negative zero too: half of
+        // this type's smallest subnormal, which is 0.5, rounds to zero under ties-to-even.
+        assert_eq!(quantize_with(kind, -0.2, (1.0, 0)).bits, 0x8);
+    }
+
+    /// `quantization.md § Source Normalization`: a wider source narrows to `f32`
+    /// **before** the division, and the order is observable. Against an NF4 scale of 3,
+    /// this `float64` source and its `f32` form land on opposite sides of the midpoint
+    /// between codes 0 and 1 — a midpoint `f32` cannot represent, which is precisely why
+    /// the two orders can disagree — so narrowing first stores code 1 and dividing in
+    /// `f64` first would store code 0, a whole grid level away.
+    ///
+    /// The expected codes are literal. Deriving them from this module's own search would
+    /// assert the implementation against itself, which is the mistake PR #338's review
+    /// found in the oracle beside this one (finding H338-04).
+    #[test]
+    fn an_nf4_source_narrows_before_the_division() {
+        // -0x1.45ab44c000001p+1, which `f32` cannot hold exactly.
+        let x = f64::from_bits(0xC004_5AB4_4C00_0001);
+        assert_eq!(quantize_with(Kind::Nf4, x, (3.0, 0)).bits, 1);
+
+        // The other order, evaluated here rather than in the encoder, to show the
+        // counterexample is real and not an artefact of how the test reads.
+        let divided_first = (x / 3.0) as f32;
+        let narrowed_first = (x as f32) / 3.0;
+        assert_ne!(divided_first, narrowed_first);
+        assert_eq!(nearest_grid_code(divided_first, 1.0).bits, 0);
+        assert_eq!(nearest_grid_code(narrowed_first, 1.0).bits, 1);
     }
 
     /// An exact midpoint between two adjacent grid entries keeps the lower code, which is

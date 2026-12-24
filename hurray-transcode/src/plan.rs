@@ -299,8 +299,9 @@ impl Target {
     /// cast; an integer into `bool`, which this crate declines as policy — the values 0
     /// and 1 *are* false and true, so the conversion is value-preserving where they fit,
     /// but `bool`'s two-value domain means surveying for that charges a pass over the
-    /// data to learn what the caller already knows; `bool` into a float and a float into
-    /// `bool`, neither of which the specification governs (issue #313);
+    /// data to learn what the caller already knows; `bool` into a float, which the
+    /// specification now governs and this crate does not offer yet (issue #337), and a
+    /// float into `bool`, which no row of § Conversion Arithmetic governs;
     /// `float8_e8m0`, a power-of-two scale type that represents neither zero nor a
     /// negative value; `float128`, which has no portable arithmetic here; a complex type
     /// paired with a real one; and any cast of an extension-typed tensor, whose descriptor
