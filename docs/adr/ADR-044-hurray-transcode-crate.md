@@ -609,7 +609,9 @@ number.
 > NF4 is not that case: its reconstruction multiplies the scale by a grid entry, and the
 > grid's seven negative entries mean a reconstructed zero takes the product's sign. Under a
 > `+0.0` scale codes `0`–`6` denote `-0.0` and `7`–`15` denote `+0.0`; under `-0.0` they
-> swap. Both zeros are always representable, so the conversion proceeds — but it MUST pick
+> swap. Both zeros are representable under **either zero scale** — not under an arbitrary
+> one, a scale of `1.0` giving no code a negative-zero product — so for a zero scale the
+> conversion proceeds, and it MUST pick
 > the code whose product is the required zero rather than assuming code `7`, which is the
 > forward quantizer's answer to a different question (`memory-layout.md` § Stored Entries
 > and `nnz`).
