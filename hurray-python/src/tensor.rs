@@ -531,7 +531,8 @@ impl Tensor {
         layout_to_py(py, &self.descriptor.layout)
     }
 
-    /// Number of stored non-zero elements, for layouts that track it.
+    /// Number of **stored** entries, for layouts that track it — a zero-valued entry
+    /// included (`memory-layout.md` § Stored Entries and `nnz`).
     ///
     /// ## Errors
     ///

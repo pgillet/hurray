@@ -150,14 +150,16 @@
 //!
 //! The **reverse direction** is here too: a float tensor encoded as the quanta a scheme's
 //! parameters scale, for the same five schemes. It is not the mirror image of the above.
-//! A dequantization has one answer and the specification states it; a quantization has a
-//! *family* of answers — any scale and zero point produce a conforming tensor — so the
-//! format pins only two rules about it, round-to-nearest-ties-to-even on the division by
-//! the scale and a refusal to encode a NaN or an infinity, and leaves the rest open
-//! ([#335](https://github.com/pgillet/hurray/issues/335)). What this crate does meanwhile
-//! is pinned in ADR-044 § 15: the zero point added *after* the rounding, the division in
-//! `float32` with a wider source narrowed to it first, NF4's nearest grid entry with ties
-//! to the even code, and an MXFP overflow saturating rather than becoming an infinity.
+//! A dequantization has one answer; a quantization has a *family* of them, since any scale
+//! and zero point produce a conforming tensor. The specification draws the line between
+//! the two halves: `quantization.md § Quantization Arithmetic`, and the § Quantization
+//! Formula of `quantization/nf4.md` and `quantization/mxfp.md`, pin the mapping *given*
+//! the parameters — the zero point added after the rounding, the division in `float32`
+//! with a wider source narrowed to it first, NF4's nearest grid entry with ties to the
+//! even code, an MXFP overflow saturating rather than becoming an infinity — while
+//! § Parameter Derivation leaves the choice of parameters to the writer. Those sections
+//! landed with [#335](https://github.com/pgillet/hurray/issues/335) and state what
+//! ADR-044 § 15 had pinned meanwhile, so this crate's arithmetic is unchanged by them.
 //!
 //! **Where the parameters come from decides what clipping means**, which is why there are
 //! two constructors and no flag.
@@ -198,9 +200,10 @@
 //! governs the conversion conditionally; but `bool`'s domain holds two values, so one
 //! element outside `{0, 1}` leaves the tensor with no `bool` form at all, and surveying
 //! for that would charge a pass over the data to learn what the caller already knows.
-//! Two cases are absent from the specification rather than decided against, and are
-//! refused as such: `bool` into a float
-//! ([#313](https://github.com/pgillet/hurray/issues/313)), and a float into `bool`.
+//! `bool` into a float is **governed** — false is `+0.0` and true is `+1.0`, exact in
+//! every floating-point data type and admissible with no survey — and this crate does not
+//! offer it yet ([#337](https://github.com/pgillet/hurray/issues/337)). A float into
+//! `bool` is refused as absent: no row of § Conversion Arithmetic governs it.
 //! `float8_e8m0` is refused as a data type — it is a power-of-two scale with no zero and
 //! no negative value — and `float128` for want of portable arithmetic.
 //!

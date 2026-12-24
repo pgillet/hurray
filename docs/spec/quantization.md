@@ -217,6 +217,92 @@ step 5 rather than recomputing the expression.
 
 ---
 
+## Quantization Arithmetic
+
+§ Affine Dequantization Arithmetic pins how a stored quantum becomes a real value.
+This section pins the inverse: which quantum a writer stores for a real value,
+**given** a scale and a zero point. It governs every affine scheme (`0x01`, `0x02`,
+`0x03`); `quantization/nf4.md` § Quantization Formula and `quantization/mxfp.md`
+§ Quantization Formula state the forward direction of the other two.
+
+Let `x` be the source value, `s` the applicable scale, `z` the applicable zero point
+(`0` when the `SYMMETRIC` flag is set), and `q_min` and `q_max` the lowest and
+highest values the declared storage type represents. The quantum stored for `x` is:
+
+```text
+q = clamp(rne(x / s) + z, q_min, q_max)
+```
+
+A writer MUST evaluate it in the following steps, in this order:
+
+1. If `x` is a NaN or an infinity, the conversion is **refused**. No affine scheme's
+   storage represents a non-finite value, and no clamp substitutes a finite one for
+   it; see `element-types.md` § Non-Finite Values.
+2. Take `s` to be the scale **as the descriptor publishes it**. Where
+   `scale_type_tag` permits a type narrower than `float32` — per-block affine admits
+   `float16` and `bfloat16` — the divisor MUST be that stored value widened back to
+   `float32`, and not a wider value from which it was rounded.
+3. Convert `x` to `float32` if it is not already, rounding under `element-types.md`
+   § Rounding, then divide by `s` in `float32` arithmetic. If that narrowing yields a
+   non-finite value — which a finite `float64` source above `float32`'s finite range
+   does — the conversion is **refused**, on step 1's ground: a quantized tensor's
+   logical value is a `float32`, so a source with no `float32` image has no quantum
+   either.
+4. Round the quotient to an integer, to nearest with ties to even
+   (`element-types.md` § Rounding).
+5. Add `z` to that integer exactly. The addition MUST NOT be folded into step 4:
+   `rne(x / s) + z` and `rne(x / s + z)` differ at a tie, and this specification
+   requires the first. The sum MUST NOT wrap or truncate before step 6 clamps it,
+   and the clamp MUST NOT be applied to the quotient first: the quotient may exceed
+   the storage range by any amount, so `clamp(rne(x / s) + z)` and
+   `clamp(rne(x / s)) + z` differ whenever it does and `z` is not zero.
+6. Clamp the sum to `[q_min, q_max]`. A sum outside that range MUST be clamped, and
+   MUST NOT be wrapped or treated as a refusal. `element-types.md` § Overflow refuses
+   an out-of-range **integer cast** instead, and the difference is what the storage
+   element holds: there it holds the value itself, which a target outside whose range
+   it lies cannot represent at all; here it holds a *quantum*, and which quanta are
+   reachable follows from the parameters rather than from the value. A scale too small
+   for the data therefore **clips** — a writer that wants no clipping chooses
+   parameters that cannot clip (§ Parameter Derivation).
+
+The **quotient** is a separate case from the source. Dividing a finite `float32` by a
+very small scale can itself overflow to an infinity; that quotient is clamped by step
+6 to the bound of its sign, like any other value past the storage range, and is **not**
+refused. What steps 1 and 3 refuse is a source with no finite `float32` form of its
+own.
+
+> **Note (non-normative):** Step 3 divides in `float32` rather than in the source's
+> own precision because a quantized tensor's logical value *is* a `float32` — that
+> is what § Affine Dequantization Arithmetic produces — so a `float64` source
+> reaches its quanta through `float32` whatever a writer does. Rounding once at the
+> end instead would make the two directions disagree about the value a quantum
+> denotes, which is the mirror of the fold that section's own note forbids.
+
+A writer MUST NOT publish a scale or zero point other than the pair it quantized
+against. Quantizing against one value and recording another leaves every conforming
+reader computing from a different number than the writer used: the descriptor
+satisfies every validity constraint, the data it describes is wrong, and no reader
+can detect it. A writer whose chosen scale is not representable in `scale_type_tag`
+MUST therefore either quantize against the stored form of that scale (step 2) or
+choose a different scale — never quantize against the unrounded value.
+
+### Parameter Derivation
+
+How a writer arrives at `s` and `z` is **out of scope**. This specification defines
+the decode direction, so any descriptor satisfying its scheme's validity constraints
+is conforming, and two writers MAY legitimately choose different parameters for the
+same tensor: a calibration method is a quality-of-implementation matter, not a
+format question. The rules above fix only the step after that choice — given the
+*same* parameters, two conforming writers MUST produce the same quantum for the same
+value.
+
+> **Note (non-normative):** The asymmetry is deliberate and is what makes a
+> quantized Hurray tensor readable: a reader needs the decode direction to be exact
+> and has no interest in how the parameters were calibrated. It does mean a
+> round-trip test cannot certify a writer's calibration, only its encoding.
+
+---
+
 ## Zero-Point Convention
 
 The affine schemes (`0x01`, `0x02`, `0x03`) dequantize by subtracting

@@ -17,6 +17,11 @@ non-zeros and supports arbitrary rank.
 > but is well-suited for assembly (e.g., accumulating contributions from finite-element
 > computations) and as an interchange format between sparse kernels.
 
+Throughout this section, "non-zero" names a **stored entry**. A writer MAY store an
+entry whose value is zero, and such an entry is counted by `nnz` and addressed like any
+other; `memory-layout.md` § Stored Entries and `nnz` states the rule for every sparse
+layout. An **unstored** coordinate is implicitly zero.
+
 ## Buffer Table
 
 A COO tensor descriptor MUST have `buffer_count = 2` in the buffer table.
@@ -30,7 +35,7 @@ A COO tensor descriptor MUST have `buffer_count = 2` in the buffer table.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `nnz` | `uint64` | Number of stored (non-zero) elements. MAY be 0 for an empty sparse tensor. |
+| `nnz` | `uint64` | Number of **stored** entries, which MAY include an entry whose value is zero (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse tensor. |
 | `is_sorted` | `uint8` | `0x01` if the non-zeros are sorted in lexicographic index order (dimension 0 major); `0x00` otherwise. |
 | `_reserved` | `uint8[7]` | MUST be `0x00`. |
 
@@ -66,8 +71,11 @@ descriptors that violate them, unless operating in permissive mode.
 
 ## Buffer Size
 
-- `values` buffer: `nnz * element_byte_width` bytes (or `ceil(nnz / packing_factor)`
-  for sub-byte types).
+- `values` buffer: the size `element-types.md` § Buffer Size Calculation gives for
+  `nnz` contiguous elements of the tensor's element type. The buffer is contiguous
+  in storage, so that section's expression applies to it directly — including the
+  6-bit group rule, under which a `float6` `values` buffer with `nnz = 5` is 6
+  bytes and not 4.
 - `indices` buffer: `nnz * rank * 8` bytes (`uint64` elements).
 
 Both buffers MUST satisfy the alignment requirements in `buffer-protocol.md`.
@@ -89,10 +97,15 @@ To retrieve the value at logical index `idx[0..rank-1]`:
 
 ## Interaction with Statistics Section
 
-When the `HAS_STATISTICS` flag is set, the `nnz` field in the statistics section
-MUST match the `nnz` field in the COO descriptor, which is authoritative. The `sparsity_ratio` SHOULD be
-computed as `1.0 - (nnz / total_elements)` where `total_elements` is the product of
-all `shape` values.
+When the `HAS_STATISTICS` flag is set, the statistics section's `nnz` counts the
+tensor's structurally non-zero values, while this descriptor's `nnz` counts stored
+entries (`memory-layout.md` § Stored Entries and `nnz`). The statistics value MUST be
+less than or equal to this descriptor's `nnz`, and MUST equal it when no stored entry
+holds a zero. This descriptor's `nnz` remains authoritative for buffer sizing and
+addressing; the statistics value is advisory, as every statistic is. The
+`sparsity_ratio` SHOULD be computed as `1.0 - (nnz / total_elements)` from the
+**statistics** `nnz`, where `total_elements` is the product of all `shape` values — it
+reports the fraction of elements that are zero, which an explicitly stored zero is.
 
 ## Example
 

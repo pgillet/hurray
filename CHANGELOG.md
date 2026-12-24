@@ -93,14 +93,13 @@ workspace share one version and are released together.
   where the collapsed axis selects the scheme's parameters: equal source values no longer
   imply equal encodings once a scale is chosen per slot.
 
-  The **forward arithmetic is pinned by the crate, not by the format**.
-  `element-types.md § Conversion Arithmetic` routes quantization to "those sections'
-  formulas" and no scheme section has one
-  ([#335](https://github.com/pgillet/hurray/issues/335)); ADR-044 § 15's amendment states
-  what this crate does meanwhile — `clamp(rne(x / s) + z, q_min, q_max)` with the zero point
-  added *after* the rounding, the division in `float32` with a wider source narrowed to it
-  first, NF4's nearest grid entry with ties to the **even code**, and an MXFP overflow
-  saturating rather than becoming an infinity. A derived scale is never taken from the
+  The **forward arithmetic is the format's**, as of the same release:
+  `quantization.md § Quantization Arithmetic` and the § Quantization Formula of `nf4.md`
+  and `mxfp.md` state `clamp(rne(x / s) + z, q_min, q_max)` with the zero point added
+  *after* the rounding, the division in `float32` with a wider source narrowed to it first,
+  NF4's nearest grid entry with ties to the **even code**, and an MXFP overflow saturating
+  rather than becoming an infinity — the rules this crate had pinned in ADR-044 § 15 while
+  [#335](https://github.com/pgillet/hurray/issues/335) was open, adopted unchanged. A derived scale is never taken from the
   descriptor's advisory statistics, which `metadata.md` forbids relying on for correctness
   and which would clip without a symptom (ADR-044 § 8).
 
@@ -213,10 +212,11 @@ workspace share one version and are released together.
   which this crate declines as policy rather than as a disagreement between the
   representations; reinterpreting a signed integer's bits as unsigned at the same width
   (`-1` and `255` are not the same number); and an integer paired with a complex type.
-  `bool` → float and float → `bool` are refused for a different reason again — neither is
-  governed by `element-types.md § Conversion Arithmetic` at all, and
-  [#313](https://github.com/pgillet/hurray/issues/313) proposes the row the first of them
-  ought to have.
+  float → `bool` is refused for a different reason again: no row of
+  `element-types.md § Conversion Arithmetic` governs it. `bool` → float was refused on that
+  same ground and is now governed by a row of its own
+  ([#313](https://github.com/pgillet/hurray/issues/313)), with
+  [#337](https://github.com/pgillet/hurray/issues/337) to offer it.
 
   [Casting a Tensor's Element Type](docs/cookbook/casting-element-types.md) and
   `cargo run --example element_casts -p hurray-transcode` both cover the integer half.
@@ -505,6 +505,75 @@ workspace share one version and are released together.
   format's own addressing arithmetic is exactly what ADR-044 § 2 forbids.
 
 ### Changed
+
+- **Spec: a sparse layout's `nnz` counts stored entries; the statistics section's `nnz`
+  counts non-zeros** ([#275](https://github.com/pgillet/hurray/issues/275)). COO, CSR, CSC
+  and CSF each required the statistics `nnz` to *equal* the layout descriptor's, while
+  forbidding only duplicate coordinates — so a writer that stores an explicit zero had two
+  genuinely different numbers and the specification required them to be one. Both are now
+  defined, each in its own terms: the layout's counts the entries the buffers hold and
+  remains authoritative for sizing and addressing, the statistics section's counts
+  structurally non-zero values and MUST be less than or equal to it, equal when no stored
+  entry holds a zero. `sparsity_ratio` is computed from the statistics count, which is what
+  "fraction of zero elements" already said. New shared section `memory-layout.md`
+  § Stored Entries and `nnz` states it once for every sparse layout; the four layout files
+  and `metadata.md` reference it. Naming the stored count `nnz` follows the sparse
+  ecosystem rather than departing from it — SciPy's `.nnz` is the stored count, with
+  `count_nonzero()` separate — and permitting a stored zero is what keeps append-only
+  assembly and in-place pruning possible. No wire format and no implementation behaviour
+  changes; `hurray-core`'s and `hurray-python`'s doc comments for the field follow the new
+  wording. Settles the blocker `hurray-transcode`'s sparse pass was waiting on: its
+  canonical output stores no zeros, so for it the two counts coincide.
+
+- **Spec: the quantize direction has a formula** ([#335](https://github.com/pgillet/hurray/issues/335)).
+  `element-types.md § Conversion Arithmetic` routed "quantize … every scheme in
+  `quantization.md`" to those sections' formulas, and no scheme section had one — all five
+  stated a § Dequantization Formula and nothing in the other direction, leaving the clamp,
+  the position of the zero point, NF4's forward mapping and MXFP's exponent arithmetic
+  unstated. New `quantization.md § Quantization Arithmetic` states the affine mapping
+  `clamp(rne(x / s) + z, q_min, q_max)` step by step — the zero point added *after* the
+  rounding, the division in `float32`, the clamp applied to the sum and never to the
+  quotient, a non-finite source refused — and `quantization/nf4.md` and
+  `quantization/mxfp.md` each gain a § Quantization Formula: NF4's nearest grid entry with
+  ties to the **even code**, a zero scale storing code `7`, and MXFP's `x / 2^(e - 127)`
+  with an overflow saturating rather than becoming an infinity. A writer MUST quantize
+  against the scale **as the descriptor publishes it**, which is what makes a per-block
+  `float16` scale usable. What stays open is now deliberate and named: § Parameter
+  Derivation records that choosing the parameters is the writer's, so two conforming
+  writers may pick different scales but owe the same quanta given the same ones. The rules
+  are ADR-044 § 15's, adopted unchanged, so no `hurray-transcode` arithmetic moved.
+
+- **Spec: `bool` → float is governed** ([#313](https://github.com/pgillet/hurray/issues/313)).
+  § Conversion Arithmetic had a `bool` → integer row and none for a floating-point target,
+  so a conversion that is exact in every floating-point **data** type the format defines was
+  absent rather than decided — and `hurray-transcode` refused it alongside conversions
+  refused because no arithmetic makes them value-preserving. The table now carries it
+  ("false is `+0.0`, true is `+1.0`"), with `float8_e8m0` excluded as the scale type it is,
+  and the section states that a `bool` **source** is unconditionally admissible: its domain
+  is `{0, 1}`, both members are representable everywhere, and no survey can establish
+  anything. Offering it in `hurray-transcode` is
+  [#337](https://github.com/pgillet/hurray/issues/337); the matrix row moves from `refused`
+  to `deferred`. float → `bool` stays unaddressed.
+
+- **Spec: six layout files sized sub-byte buffers with a per-byte divisor**
+  ([#334](https://github.com/pgillet/hurray/issues/334)). `row-major.md`,
+  `column-major.md`, `coo.md`, `csr.md`, `csc.md` and `csf.md` each restated sub-byte
+  sizing as `ceil(n / packing_factor)`, which can only express a one-byte group and is
+  therefore wrong for the 6-bit types: `element-types.md § Buffer Size Calculation`
+  requires `ceil(N / 4) * 3`, so a `float6_e2m3` tensor of one element is 3 bytes and the
+  restatements gave 1. All six now delegate to that section, as `block-paged.md` already
+  does. `hurray-core` implements the canonical rule, so no buffer was ever mis-sized; a
+  second implementation written from a layout file would have under-allocated.
+
+- **Spec: an empty Morton tensor requires no storage**
+  ([#333](https://github.com/pgillet/hurray/issues/333)). `morton.md § Buffer Size`
+  required `2^sum(morton_bits)` elements unconditionally, and `morton_bits` mentions no
+  dimension size — so the formula applied to a logically empty shape and demanded storage
+  for it, against `data-model.md § Empty Tensors`. Morton was the only layout with this
+  gap: every other extent is a function of the shape and collapses to zero on its own. The
+  formula is now scoped to a non-empty tensor, with the empty case stated explicitly, which
+  is what `hurray-core` has always implemented and leaves `data-model.md`'s physical-extent
+  exception confined to block-paged.
 
 - **`hurray-core` applies the block-paged quantization rule to NF4 and MXFP, and refuses
   MXFP on an empty pool** ([#325](https://github.com/pgillet/hurray/issues/325),

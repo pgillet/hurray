@@ -378,11 +378,19 @@ The conversions governed, and the rule for each:
 | float → float | § Rounding, § Overflow, § Subnormals and Signed Zero, § Non-Finite Values |
 | integer → integer (either signedness) | Exact where the target represents the value; **refused** otherwise. No rounding arises: an integer value is representable or it is not. |
 | `bool` → integer | Exact: false is 0, true is 1 (§ Boolean Type). |
+| `bool` → float | Exact: false is `+0.0`, true is `+1.0`, for every floating-point **data** type (§ Boolean Type's bit values). No rounding and no overflow arises: every floating-point data type this specification defines represents both values exactly, `float4_e2m1` upward. `float8_e8m0` is excluded — it is a power-of-two scale type that represents neither zero nor a negative value (§ Float8 Variants). |
 | integer → `bool` | Exact where every value is 0 or 1 (§ Boolean Type); **refused** otherwise. No rounding arises, for the same reason integer → integer admits none. |
 | integer → float | § Rounding. Exact while the value's magnitude is below `2^(p+1)` for a target with `p` significand bits, and rounded above it. |
-| quantize / dequantize, every scheme in `quantization.md` | Those sections' formulas, under § Rounding, § Non-Finite Values and § Dequantization and Wider Targets. |
+| dequantize, every scheme in `quantization.md` | `quantization.md` § Affine Dequantization Arithmetic for the affine schemes, and each scheme's § Dequantization Formula, under § Rounding, § Non-Finite Values and § Dequantization and Wider Targets. |
+| quantize, every scheme in `quantization.md` | `quantization.md` § Quantization Arithmetic for the affine schemes, and § Quantization Formula in `quantization/nf4.md` and `quantization/mxfp.md`, under § Rounding and § Non-Finite Values. Those sections pin the mapping a given scale and zero point define; **deriving** the parameters is out of scope (`quantization.md` § Parameter Derivation). |
 | an overlay composite's `combine_op` | § Rounding and § Reproducibility, evaluated in the head's `type_tag` (`layouts/composite.md` § Composition Semantics). |
 | `complex64` ↔ `complex128` | The rules for the component type, applied to the real and imaginary parts independently. |
+
+A `bool` **source** is the one case that needs no condition at all: its domain is the two
+values 0 and 1, and both are representable in every integer type and in every floating-point
+data type, so `bool` → integer and `bool` → float are unconditionally admissible: no source
+value can make either fail, and no pass over the data is needed to establish that. The reverse direction carries the condition instead — integer → `bool` holds only
+where every value is 0 or 1.
 
 An integer → integer conversion is exact for **every** value, and therefore never refused,
 exactly when the target's range contains the source type's entire range: `int8` → `int32`

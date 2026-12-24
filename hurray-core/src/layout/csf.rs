@@ -45,7 +45,8 @@
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct CsfLayout {
-    /// Number of stored (non-zero) elements. MAY be 0 for an empty sparse tensor.
+    /// Number of **stored** entries, a zero-valued entry included
+    /// (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse tensor.
     pub nnz: u64,
 
     /// Permutation of `0..rank-1`; `mode_order[L]` is the logical dimension stored at

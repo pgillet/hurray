@@ -104,6 +104,48 @@ All arithmetic is performed in `float32` (or higher) precision; the shared
 exponent `s` is itself exactly representable in `float32` for every valid
 `float8_e8m0` bit pattern except `0xFF` (which is prohibited above).
 
+## Quantization Formula
+
+Let `e` be the block's `float8_e8m0` byte and `s = 2^(e - 127)` its shared exponent
+scale. The storage element for a source value `x` is `x / s`, encoded in the storage
+type:
+
+- for a **float** storage type, by the narrowing conversion of `element-types.md`
+  § Conversion Arithmetic — round to nearest with ties to even — subject to the
+  saturation rule below;
+- for an **integer** storage type (`int8`, `int4`), by rounding the quotient to an
+  integer, to nearest with ties to even, and clamping it to the storage type's
+  range. This is `quantization.md` § Quantization Arithmetic with `z = 0` — the
+  forward direction of the equivalence § Dequantization Formula states.
+
+The division is evaluated in `float32`. Two rules complete the mapping:
+
+- **An overflow saturates to the largest finite magnitude of the quotient's sign,
+  and MUST NOT produce an infinity.** This departs from `element-types.md`
+  § Overflow, whose infinity arm covers `float8_e5m2` — and it has to, because that
+  rule governs a conversion whose destination holds the **value**, where the
+  target's infinity is its own answer for a magnitude it cannot reach. Here the
+  destination holds a factor of the value, `x / s`, and § Dequantization Formula
+  multiplies it back: an infinity stored for a finite `x` dequantizes to an
+  infinity, substituting a non-finite value for a finite source, which
+  `element-types.md` § Non-Finite Values forbids in the other direction for the same
+  reason. The quotient itself can overflow `float32`, a shared exponent reaching
+  `2^-127`, and saturates the same way.
+- **A non-finite `x` is refused** (`element-types.md` § Non-Finite Values). This
+  constrains the conversion, not the descriptor: what a storage type's own bit
+  patterns may encode is § Valid Storage Types' question.
+  A source whose narrowing to `float32` is non-finite is refused on the same ground
+  (`quantization.md` § Quantization Arithmetic, step 3).
+
+How a writer derives `e` is out of scope, as `quantization.md` § Parameter
+Derivation states for the affine schemes.
+
+> **Note (non-normative):** OCP MX v1.0 derives it from the block's absolute
+> maximum, as `s = 2^(floor(log2(absmax)) - emax_elem)` where `emax_elem` is the
+> largest exponent of the storage type. That derivation is the one MX-compatible
+> hardware expects, and it is also the one that makes the saturation rule above
+> unreachable for a block whose own values produced it.
+
 ## Validity Constraints
 
 - `axis` MUST satisfy `axis < rank`.

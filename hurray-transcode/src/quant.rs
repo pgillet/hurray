@@ -1,19 +1,14 @@
 //! Quantization: a float tensor encoded as the quanta a scheme's parameters scale.
 //!
 //! The inverse of [`crate::dequant`], and not its mirror image. A dequantization has one
-//! answer and the specification states it; a quantization has a *family* of answers — any
-//! scale and zero point produce a conforming tensor — so what this module pins is the one
-//! answer this crate gives (ADR-044 § 15).
+//! answer; a quantization has a *family* of them, since any scale and zero point produce a
+//! conforming tensor. The specification splits the two halves and this module implements
+//! the half it pins.
 //!
 //! # The arithmetic
 //!
-//! `element-types.md § Rounding` governs "the division by a scale in the quantize
-//! direction", and § Non-Finite Values refuses a NaN or an infinity outright: no scheme's
-//! storage represents either, an affine storage type being an integer, NF4's grid a table
-//! of finite values and MXFP's shared exponent a scale over finite storage. Beyond those
-//! two sentences the specification is silent on the forward direction — none of the five
-//! scheme sections states a quantization formula
-//! ([#335](https://github.com/pgillet/hurray/issues/335)) — so the rest is ADR-044 § 15's:
+//! `quantization.md § Quantization Arithmetic` states the affine mapping, and
+//! `quantization/nf4.md` and `quantization/mxfp.md` each carry a § Quantization Formula:
 //!
 //! | Scheme | Quantum stored for a value `x` |
 //! |---|---|
@@ -21,14 +16,23 @@
 //! | NF4 | the code whose grid entry is nearest `x / s`, ties to the even code |
 //! | MXFP | `x / 2^(e - 127)`, encoded in the storage type |
 //!
-//! Two choices in that table are decisions rather than readings, and both are recorded in
-//! § 15. The zero point is added **after** the rounding, because `z` is an exact integer
-//! and folding it into the quotient would round the sum rather than the division § Rounding
-//! names. And the division is `float32`, the source value narrowed to `float32` first
-//! where it was wider: a quantized tensor's logical value *is* a `float32` — that is what
-//! every dequantization formula produces — so a `float64` source reaches its quanta
-//! through `float32` whatever this crate does, and rounding once at the end would make the
-//! pair of directions disagree about the value they denote.
+//! `element-types.md § Rounding` governs the division by the scale and § Non-Finite Values
+//! refuses a NaN or an infinity outright: no scheme's storage represents either, an affine
+//! storage type being an integer, NF4's grid a table of finite values and MXFP's shared
+//! exponent a scale over finite storage.
+//!
+//! Two parts of that table are decisions the format now records, having been this crate's
+//! until [#335](https://github.com/pgillet/hurray/issues/335) closed. The zero point is
+//! added **after** the rounding, because `z` is an exact integer and folding it into the
+//! quotient would round the sum rather than the division § Rounding names. And the division
+//! is `float32`, the source value narrowed to `float32` first where it was wider: a
+//! quantized tensor's logical value *is* a `float32` — that is what every dequantization
+//! formula produces — so a `float64` source reaches its quanta through `float32` whatever
+//! an implementation does, and rounding once at the end would make the pair of directions
+//! disagree about the value they denote.
+//!
+//! What the format deliberately leaves open is the **derivation** of the parameters
+//! (§ Parameter Derivation), which is the subject of the next section.
 //!
 //! # Where the parameters come from, which decides what clipping means
 //!

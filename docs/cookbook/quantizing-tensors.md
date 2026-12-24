@@ -12,13 +12,12 @@ fixes the arithmetic down to the order of the roundings, so a conforming reader 
 latitude: there is exactly one `float32` an NF4 code stands for.
 
 **A quantization has a *family* of answers.** Any finite non-zero scale produces a
-conforming tensor, so two writers may legitimately choose different ones. The format pins
-only two rules about the forward direction — round-to-nearest-ties-to-even on the division
-by the scale (`element-types.md § Rounding`), and a refusal to encode a NaN or an infinity,
-which no scheme's storage represents — and states no formula at all
-([#335](https://github.com/pgillet/hurray/issues/335)). What this crate does between those
-two rules is pinned in ADR-044 § 15, documented as the crate's answer rather than the
-format's.
+conforming tensor, so two writers may legitimately choose different ones. The format splits
+the question in two and answers one half: `quantization.md § Quantization Arithmetic`, and
+the § Quantization Formula of `quantization/nf4.md` and `quantization/mxfp.md`, fix which
+quantum a value gets **given** a scale and a zero point, while § Parameter Derivation
+leaves the choice of those parameters to the writer. So two conforming writers may still
+pick different scales — but given the same scale they now owe you the same bytes.
 
 ## Asking for it
 

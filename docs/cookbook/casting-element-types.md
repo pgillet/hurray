@@ -345,10 +345,11 @@ Integer to float is never gated, whatever the target lacks: an integer source ca
 a NaN or an infinity, so the one thing a cast's survey establishes cannot fail. The loss,
 where there is one, is the target's own rounding — `int32` → `float32` is exact up to
 2^24 and rounds above it, and a magnitude past the target's range overflows exactly as a
-float source would. `bool` to a float is the one gap: every floating-point **data** type
-the format defines represents 0 and 1 exactly, so the conversion would be exact — but
-`element-types.md § Conversion Arithmetic` governs no such row, so it is refused until one
-exists ([#313](https://github.com/pgillet/hurray/issues/313)). (`float8_e8m0`, which
+float source would. `bool` to a float is exact in every floating-point **data** type the
+format defines — false is `+0.0` and true is `+1.0`, with no rounding and no overflow to
+arise — and `element-types.md § Conversion Arithmetic` says so as of
+[#313](https://github.com/pgillet/hurray/issues/313). The crate does not offer it yet;
+that is [#337](https://github.com/pgillet/hurray/issues/337). (`float8_e8m0`, which
 represents no zero at all, is not a data type and is refused at either end regardless.)
 
 One consequence worth knowing if you read the output descriptor: an integer cast **keeps
@@ -414,7 +415,8 @@ Each refusal is an `UnsupportedConversion` naming both ends and the reason.
 |---|---|
 | float → integer | Without a scale this is quantization with a scale of 1, and the scale, the rounding and the zero point belong to `quantization.md`. |
 | integer → `bool` | This crate's **policy**, not a disagreement between the representations: `false` is the value 0 and `true` is the value 1, so an integer tensor holding only those is logically equal to the matching `bool` tensor, and the specification governs the conversion wherever every value fits. `bool` holds two values, though, so one element outside `{0, 1}` leaves the tensor with no `bool` form at all — and surveying for that charges a full pass over the data to learn what you almost certainly already know. `bool` in the other direction carries no condition and is supported. |
-| float → `bool`, and `bool` → float | Absent from `element-types.md § Conversion Arithmetic` rather than decided against — no row covers either pair. See [#313](https://github.com/pgillet/hurray/issues/313) for the `bool` → float row that ought to exist. |
+| float → `bool` | Absent from `element-types.md § Conversion Arithmetic` rather than decided against — no row covers the pair. |
+| `bool` → float | **Not refused on the format's account any more:** § Conversion Arithmetic governs it as of [#313](https://github.com/pgillet/hurray/issues/313) — false is `+0.0`, true is `+1.0`, exact in every floating-point data type. This crate has yet to offer it ([#337](https://github.com/pgillet/hurray/issues/337)). |
 | reinterpreting a signed integer's bits as unsigned at the same width | A different logical value: -1 and 255 are not the same number. The value-preserving conversion is the survey-gated one above. |
 | `float8_e8m0` at either end | A power-of-two scale type: it represents neither zero nor any negative value, and both its edge patterns are reserved. Deriving one from data is MXFP's quantization step. |
 | `float128` at either end | No portable 128-bit float arithmetic here. The bytes still move under a layout or placement conversion. |

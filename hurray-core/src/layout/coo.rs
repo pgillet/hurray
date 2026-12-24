@@ -28,7 +28,8 @@
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct CooLayout {
-    /// Number of stored (non-zero) elements. MAY be 0 for an empty sparse tensor.
+    /// Number of **stored** entries, a zero-valued entry included
+    /// (`memory-layout.md` § Stored Entries and `nnz`). MAY be 0 for an empty sparse tensor.
     pub nnz: u64,
 
     /// `true` if non-zeros are stored in lexicographic index order

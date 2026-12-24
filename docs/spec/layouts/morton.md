@@ -38,7 +38,20 @@ The element at Morton code `m` is stored at linear offset `m` in the buffer.
 
 ## Buffer Size
 
-The buffer MUST hold `2^(sum(morton_bits[k] for all k))` elements.
+For a non-empty tensor, the buffer MUST hold
+`2^(sum(morton_bits[k] for all k))` elements.
+
+For an **empty** tensor (`element_count = 0`) the data buffer MUST be `0` bytes.
+The extent above is not a physical storage extent that remains applicable to a
+logically empty tensor in the sense of `data-model.md` § Empty Tensors: it is a
+function of `morton_bits` alone, but `morton_bits` exists to address the elements
+a shape has, and an empty shape has none.
+
+> **Note (non-normative):** This clause is stated because it cannot be inferred.
+> A Morton buffer carries padding that no index reaches even when the tensor is
+> non-empty, so a reader cannot derive "zero bytes when empty" from "stores only
+> what indices reach" the way it can for row-major. `layouts/block-paged.md`
+> remains the one layout whose extent is deliberately independent of its shape.
 
 > **Note (non-normative):** For non-power-of-two dimension sizes, `morton_bits[k]`
 > SHOULD be set to `ceil(log2(shape[k]))` to minimise padding. The worst-case padding

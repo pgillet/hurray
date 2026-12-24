@@ -1309,9 +1309,12 @@ fn collapsed_row(data: &[u8], scales: &[u8]) -> Vec<f32> {
 
 // ── Quantization: the forward direction ───────────────────────────────────────
 //
-// The specification states no forward formula — none of the five scheme sections has one
-// ([#335](https://github.com/pgillet/hurray/issues/335)) — so these tests are written
-// against the two rules it *does* state and against ADR-044 § 15, which pins the rest:
+// `quantization.md § Quantization Arithmetic` and the § Quantization Formula of `nf4.md`
+// and `mxfp.md` state the forward mapping a given scale and zero point define
+// ([#335](https://github.com/pgillet/hurray/issues/335) closed), while the *derivation* of
+// those parameters stays a writer's own (§ Parameter Derivation). So these tests assert the
+// stated mapping, and assert the derivation only through the guarantee ADR-044 § 9 makes
+// about it:
 //
 // - **The round trip is the oracle.** A quantum is checked by dequantizing it through the
 //   same scheme's own § Dequantization Formula, which the format does state and which the

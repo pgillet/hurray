@@ -30,8 +30,8 @@ The byte address is computed from the element offset using the rules in
 
 ## Buffer Size
 
-Identical to row-major: `num_elements * element_byte_width` for whole-byte types,
-or `ceil(num_elements / packing_factor)` for sub-byte types.
+Identical to row-major: the size `element-types.md` § Buffer Size Calculation
+gives for `num_elements` contiguous elements of the tensor's element type.
 
 ## Additional Descriptor Fields
 
