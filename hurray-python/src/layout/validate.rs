@@ -36,6 +36,7 @@
 
 use pyo3::prelude::*;
 
+use hurray_core::descriptor::ExtensionTypeDescriptor;
 use hurray_core::{
     buffer_size_bytes_checked, ElementType, LayoutDescriptor, QuantizationDescriptor, Shape,
 };
@@ -52,6 +53,7 @@ pub(crate) fn validate_layout(
     layout: &LayoutDescriptor,
     shape: &Shape,
     element_type: ElementType,
+    extension_type: Option<&ExtensionTypeDescriptor>,
     buffer_lens: &[usize],
 ) -> PyResult<()> {
     // Tier 1 — shape. Core owns every rank and dimension rule; the binding must not
@@ -74,8 +76,25 @@ pub(crate) fn validate_layout(
         }
     }
 
-    // Tier 3 — buffer size.
-    for (index, minimum) in buffer_minimums(layout, shape, element_type)
+    // Tier 3a — the first element must be inside the buffer. A stride vector may reach
+    // backwards from the origin, which is legitimate in the format (strided.md: negative
+    // strides are valid) but needs a byte_offset that starts past the reversed extent.
+    // `hurray.Tensor` writes byte_offset = 0, so a layout whose lowest offset is negative
+    // describes bytes before the buffer no matter how large the buffer is, and size alone
+    // can never catch it. A reversed axis of extent 1 reaches nothing and is unaffected.
+    if let Ok(Some((min_offset, _))) = layout.element_offset_span(shape) {
+        if min_offset < 0 {
+            return Err(InvalidDescriptorError::new_err(format!(
+                "this {} layout addresses element offset {min_offset}, which is before the \
+                 start of the buffer; hurray.Tensor places element [0, ..., 0] at byte 0, so \
+                 a layout reaching backwards needs a byte_offset this constructor cannot set",
+                layout_name(layout),
+            )));
+        }
+    }
+
+    // Tier 3b — buffer size.
+    for (index, minimum) in buffer_minimums(layout, shape, element_type, extension_type)
         .into_iter()
         .enumerate()
     {
@@ -109,6 +128,16 @@ pub(crate) fn validate_layout(
                     layout_name(layout),
                 )));
             }
+            Minimum::Indeterminate => {
+                return Err(BufferError::new_err(format!(
+                    "buffer {index} ({}) has a size this {} layout determines, but one this \
+                     implementation cannot compute: the addressing arithmetic leaves the range \
+                     it is carried in. The descriptor is refused rather than accepted \
+                     unchecked (issue #343)",
+                    buffer_role(layout, index),
+                    layout_name(layout),
+                )));
+            }
             Minimum::AtLeast(_) | Minimum::Exactly(_) => {}
         }
     }
@@ -124,8 +153,10 @@ pub(crate) fn validate_layout(
 /// validated (issue #332).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Minimum {
-    /// The descriptor does not determine this buffer's size: its length lives in the
-    /// data, not in the layout (a COO index array, a CSF interior level, a block table).
+    /// The descriptor does not determine this buffer's size: a CSF interior level, a
+    /// block table whose length is `seq_ptr[num_seqs]`, or an extent the specification
+    /// itself leaves open. A dynamic dimension lands here too — the size is not stated
+    /// *yet*, which skips the same way.
     Unstated,
     /// The layout implies at least this many bytes. Alignment and padding slack above it
     /// are legitimate, so a larger buffer passes. A `0` here is a real requirement of
@@ -138,6 +169,15 @@ enum Minimum {
     /// table can satisfy it, which is a property of the descriptor rather than of the
     /// buffers supplied with it.
     Unsatisfiable,
+    /// The layout determines a size and this implementation cannot compute it — the
+    /// addressing arithmetic overflows the width it is carried in (issue #343).
+    ///
+    /// Distinct from both neighbours, and the distinction is the point: it is not
+    /// [`Minimum::Unstated`], because the descriptor does state a requirement, and it is
+    /// not [`Minimum::Unsatisfiable`], because a buffer may well satisfy it. Treating it
+    /// as either would be a claim this code cannot support — so it refuses, which is the
+    /// one answer that is honest about not knowing.
+    Indeterminate,
 }
 
 /// Reject a quantization parameter buffer that overlaps the layout's own buffers.
@@ -198,11 +238,26 @@ fn buffer_minimums(
     layout: &LayoutDescriptor,
     shape: &Shape,
     element_type: ElementType,
+    extension_type: Option<&ExtensionTypeDescriptor>,
 ) -> Vec<Minimum> {
     let rank = shape.rank() as u128;
-    let bytes = |elements: u128| match buffer_size_bytes_checked(element_type, elements) {
-        Some(n) => Minimum::AtLeast(n),
-        None => Minimum::Unsatisfiable,
+    // An extension type reports bit_width 0 as a sentinel, so the generic helper would
+    // size every such buffer at zero bytes and wave an empty one through. The width is in
+    // the section instead, which `metadata.md § Extension Type Section` requires a reader
+    // to size from even when it cannot interpret the type's values.
+    let bytes = |elements: u128| {
+        let computed = match extension_type {
+            Some(ext) => ext.buffer_size_bytes_checked(elements),
+            None if matches!(element_type, ElementType::Extension(_)) => {
+                // An extension dtype with no section: nothing here knows the width.
+                return Minimum::Unstated;
+            }
+            None => buffer_size_bytes_checked(element_type, elements),
+        };
+        match computed {
+            Some(n) => Minimum::AtLeast(n),
+            None => Minimum::Unsatisfiable,
+        }
     };
     let values = |nnz: u64| bytes(u128::from(nnz));
     let indices = |count: u128| match u64::try_from(count * INDEX_ELEMENT_BYTES) {
@@ -228,14 +283,21 @@ fn buffer_minimums(
         | LayoutDescriptor::Hilbert(_) => {
             match layout.buffer_element_count(shape) {
                 Ok(Some(n)) => vec![bytes(u128::from(n))],
-                // The spec states no extent for this layout (a strided tile grid, unequal
-                // morton_bits), or a dimension is dynamic.
-                Ok(None) => vec![Minimum::Unstated],
-                // An extent core cannot compute in uint64 is not a proof that no buffer
-                // satisfies it: the same count in a sub-byte type needs half the bytes or
-                // fewer, and the spec sets no uint64 bound on element_count. Unknown, not
-                // unsatisfiable.
-                Err(_) => vec![Minimum::Unstated],
+                // The spec itself states no extent for this descriptor — a strided tile
+                // grid, a recursive tiling that does not divide its parent, unequal
+                // morton_bits (issues #289, #291). The logical element count is then the
+                // only bound available, and it is stated as what it is: a floor this
+                // implementation can defend, not the layout's physical extent.
+                Ok(None) => vec![match shape.element_count() {
+                    Some(n) => bytes(u128::from(n)),
+                    None => Minimum::Unstated,
+                }],
+                // A dynamic dimension is the one error that is genuinely "not yet": the
+                // extent is unknowable until it resolves, by design.
+                Err(hurray_core::Error::DynamicDimInIndexing { .. }) => vec![Minimum::Unstated],
+                // Every other error means core could not carry the arithmetic, not that
+                // the descriptor states nothing. Refused rather than skipped (issue #343).
+                Err(_) => vec![Minimum::Indeterminate],
             }
         }
 
@@ -283,19 +345,34 @@ fn buffer_minimums(
         // sequence plus one. The block table's length is seq_ptr[num_seqs], which is
         // data, not descriptor.
         LayoutDescriptor::BlockPaged(l) => {
+            // DYNAMIC is u64::MAX on the wire. Multiplying it in would turn an unresolved
+            // dimension into a concrete enormous one and report a requirement no buffer
+            // can meet, when the honest answer is that the extent is not known yet.
             let per_page: Option<u128> = shape
                 .dims()
                 .iter()
                 .enumerate()
                 .filter(|(axis, _)| *axis != l.paged_axis as usize)
-                .try_fold(1u128, |acc, (_, &dim)| acc.checked_mul(u128::from(dim)));
-            let pool = match per_page
-                .and_then(|per| per.checked_mul(u128::from(l.num_pages)))
-                .and_then(|n| n.checked_mul(u128::from(l.page_size)))
-            {
-                Some(elements) => bytes(elements),
-                // Beyond uint128 the byte size exceeds 2^125 for every element type.
+                .try_fold(1u128, |acc, (_, &dim)| {
+                    if dim == hurray_core::DYNAMIC {
+                        None
+                    } else {
+                        acc.checked_mul(u128::from(dim))
+                    }
+                });
+            let pool = match per_page {
+                // An unresolved non-paged dimension: the pool's extent is not yet known.
+                None if shape.has_dynamic() => Minimum::Unstated,
+                // A product of uint64 fields that leaves uint128: the byte size then
+                // exceeds 2^125 for every element type this format has.
                 None => Minimum::Unsatisfiable,
+                Some(per) => match per
+                    .checked_mul(u128::from(l.num_pages))
+                    .and_then(|n| n.checked_mul(u128::from(l.page_size)))
+                {
+                    Some(elements) => bytes(elements),
+                    None => Minimum::Unsatisfiable,
+                },
             };
             let index_bytes = l.block_table_index_type.element_bytes() as u128;
             vec![
@@ -314,13 +391,23 @@ fn buffer_minimums(
     };
 
     // An empty tensor's data buffer is sized exactly, not bounded below
-    // (`data-model.md § Empty Tensors`). The extent itself is whatever the arms above
-    // computed: zero for every layout that stores only elements, and the full pool for
-    // block-paged, whose extent does not depend on the logical element count and so
-    // survives emptiness.
-    if shape.element_count() == Some(0) {
-        if let Some(Minimum::AtLeast(extent)) = minimums.first().copied() {
-            minimums[0] = Minimum::Exactly(extent);
+    // (`data-model.md § Empty Tensors`), and `is_empty_tensor` is the predicate to ask:
+    // `element_count() == Some(0)` is a product, and a product of a shape like
+    // [2^32, 2^32, 0] overflows before it reaches the zero.
+    //
+    // Block-paged is the only layout this specification version gives an extent that
+    // survives logical emptiness, so it keeps whatever the arm above computed. For every
+    // other layout the exact requirement is zero whatever that arm could or could not
+    // work out — no elements, so nothing to store and nothing to pad.
+    if shape.is_empty_tensor() {
+        if let Some(first) = minimums.first_mut() {
+            *first = match (&layout, *first) {
+                (LayoutDescriptor::BlockPaged(_), Minimum::AtLeast(extent)) => {
+                    Minimum::Exactly(extent)
+                }
+                (LayoutDescriptor::BlockPaged(_), other) => other,
+                _ => Minimum::Exactly(0),
+            };
         }
     }
 
@@ -367,6 +454,7 @@ mod tests {
             &LayoutDescriptor::RowMajor,
             &shape(&[2, 3]),
             ElementType::Float32,
+            None,
         );
         assert_eq!(minimums, vec![Minimum::AtLeast(24)]);
     }
@@ -376,7 +464,7 @@ mod tests {
         let layout = LayoutDescriptor::Coo(CooLayout::new(3, false));
         // values: 3 * 4 bytes; indices: 3 * rank * 8 bytes.
         assert_eq!(
-            buffer_minimums(&layout, &shape(&[2, 2]), ElementType::Float32),
+            buffer_minimums(&layout, &shape(&[2, 2]), ElementType::Float32, None),
             vec![Minimum::AtLeast(12), Minimum::AtLeast(48)]
         );
     }
@@ -385,7 +473,7 @@ mod tests {
     fn csr_row_ptr_has_one_entry_per_row_plus_one() {
         let layout = LayoutDescriptor::Csr(CsrLayout::new(4));
         assert_eq!(
-            buffer_minimums(&layout, &shape(&[3, 5]), ElementType::Float32),
+            buffer_minimums(&layout, &shape(&[3, 5]), ElementType::Float32, None),
             vec![
                 Minimum::AtLeast(16),
                 Minimum::AtLeast(32),
@@ -398,7 +486,7 @@ mod tests {
     fn csc_col_ptr_uses_the_second_dimension() {
         let layout = LayoutDescriptor::Csc(CscLayout::new(4));
         assert_eq!(
-            buffer_minimums(&layout, &shape(&[3, 5]), ElementType::Float32),
+            buffer_minimums(&layout, &shape(&[3, 5]), ElementType::Float32, None),
             vec![
                 Minimum::AtLeast(16),
                 Minimum::AtLeast(32),
@@ -410,7 +498,7 @@ mod tests {
     #[test]
     fn csf_sizes_only_what_the_descriptor_states() {
         let layout = LayoutDescriptor::Csf(CsfLayout::new(4, vec![0, 1, 2]));
-        let minimums = buffer_minimums(&layout, &shape(&[2, 3, 4]), ElementType::Float32);
+        let minimums = buffer_minimums(&layout, &shape(&[2, 3, 4]), ElementType::Float32, None);
 
         assert_eq!(minimums.len(), 7, "2 * rank + 1 buffers");
         assert_eq!(minimums[0], Minimum::AtLeast(16), "values: nnz * 4 bytes");
@@ -438,7 +526,7 @@ mod tests {
             None,
             BlockTableIndexType::U32,
         ));
-        let minimums = buffer_minimums(&layout, &shape(&[4, 2]), ElementType::Float32);
+        let minimums = buffer_minimums(&layout, &shape(&[4, 2]), ElementType::Float32, None);
 
         // page pool: num_pages * page_size * (dims except the paged axis) * 4 bytes.
         assert_eq!(minimums[0], Minimum::AtLeast(32));
@@ -459,7 +547,7 @@ mod tests {
         // slots, 64 bytes — not the 36 bytes nine elements would need.
         let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).expect("valid"));
         assert_eq!(
-            buffer_minimums(&morton, &shape(&[3, 3]), ElementType::Float32),
+            buffer_minimums(&morton, &shape(&[3, 3]), ElementType::Float32, None),
             vec![Minimum::AtLeast(64)]
         );
 
@@ -468,7 +556,7 @@ mod tests {
             TiledLayout::new(vec![4, 5], 0x01, 0x01, None, None, None).expect("valid"),
         ));
         assert_eq!(
-            buffer_minimums(&tiled, &shape(&[6, 8]), ElementType::Float32),
+            buffer_minimums(&tiled, &shape(&[6, 8]), ElementType::Float32, None),
             vec![Minimum::AtLeast(320)]
         );
     }
@@ -482,7 +570,7 @@ mod tests {
         // Strides [8, 1] over [3, 4] reach offset 8*2 + 3 = 19, so twenty elements.
         let strided = LayoutDescriptor::Strided(StridedLayout::new(vec![8, 1]));
         assert_eq!(
-            buffer_minimums(&strided, &shape(&[3, 4]), ElementType::Float32),
+            buffer_minimums(&strided, &shape(&[3, 4]), ElementType::Float32, None),
             vec![Minimum::AtLeast(80)]
         );
     }
@@ -502,7 +590,7 @@ mod tests {
         ));
         // 2^61 pages * 8 slots * 1 * 1 = 2^64 elements, which no uint64 count can hold;
         // at 4 bits each that is 2^63 bytes, which a uint64 byte_size holds comfortably.
-        let minimums = buffer_minimums(&layout, &shape(&[16, 1, 1]), ElementType::Int4);
+        let minimums = buffer_minimums(&layout, &shape(&[16, 1, 1]), ElementType::Int4, None);
         assert_eq!(minimums[0], Minimum::AtLeast(1 << 63));
     }
 
@@ -519,7 +607,7 @@ mod tests {
             None,
             BlockTableIndexType::U32,
         ));
-        let minimums = buffer_minimums(&layout, &shape(&[16, 1, 1]), ElementType::Float32);
+        let minimums = buffer_minimums(&layout, &shape(&[16, 1, 1]), ElementType::Float32, None);
         assert_eq!(minimums[0], Minimum::Unsatisfiable);
     }
 
@@ -531,7 +619,8 @@ mod tests {
             buffer_minimums(
                 &LayoutDescriptor::RowMajor,
                 &shape(&[0, 2]),
-                ElementType::Float32
+                ElementType::Float32,
+                None
             ),
             vec![Minimum::Exactly(0)]
         );
@@ -540,7 +629,7 @@ mod tests {
         let morton =
             LayoutDescriptor::Morton(hurray_core::layout::MortonLayout::new(vec![1, 1]).unwrap());
         assert_eq!(
-            buffer_minimums(&morton, &shape(&[0, 2]), ElementType::Float32),
+            buffer_minimums(&morton, &shape(&[0, 2]), ElementType::Float32, None),
             vec![Minimum::Exactly(0)]
         );
     }
@@ -560,7 +649,7 @@ mod tests {
             BlockTableIndexType::U32,
         ));
         // Rank 3, as block-paged requires: [batch, num_heads, head_dim].
-        let minimums = buffer_minimums(&layout, &shape(&[0, 2, 2]), ElementType::Float32);
+        let minimums = buffer_minimums(&layout, &shape(&[0, 2, 2]), ElementType::Float32, None);
         assert_eq!(
             minimums[0],
             Minimum::Exactly(64),
@@ -573,7 +662,7 @@ mod tests {
         let layout = LayoutDescriptor::Unknown(
             hurray_core::layout::UnknownLayout::new(0x0C, vec![]).expect("valid tag"),
         );
-        assert!(buffer_minimums(&layout, &shape(&[4]), ElementType::Float32).is_empty());
+        assert!(buffer_minimums(&layout, &shape(&[4]), ElementType::Float32, None).is_empty());
     }
 
     #[test]

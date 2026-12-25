@@ -23,7 +23,24 @@ fn buffer() -> BufferHandle {
 }
 
 /// Build a CSR descriptor over a 3x5 tensor with `buffers` entries and an optional scheme.
+///
+/// The last entry is sized for three `float32` scales — per-channel on axis 0 of a [3, 5]
+/// tensor — because `quantization.md § Buffer Table Placement Rules` rule 3 requires a
+/// scale entry of exactly `N * W` bytes. A positive control has to be conforming in every
+/// respect, not only the one under test.
 fn csr(buffers: usize, quantization: Option<Vec<u8>>) -> hurray_core::Result<TensorDescriptor> {
+    let mut table = vec![buffer(); buffers];
+    if quantization.is_some() {
+        if let Some(last) = table.last_mut() {
+            *last = BufferHandle::new(
+                3 * 4,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced,
+            )
+            .expect("valid handle");
+        }
+    }
     TensorDescriptor::new(
         1,
         0,
@@ -31,7 +48,7 @@ fn csr(buffers: usize, quantization: Option<Vec<u8>>) -> hurray_core::Result<Ten
         Shape::new(vec![3, 5]).expect("valid shape"),
         0,
         LayoutDescriptor::Csr(CsrLayout::new(4)),
-        vec![buffer(); buffers],
+        table,
         quantization,
         None,
         None,
@@ -60,9 +77,11 @@ fn main() {
     ));
     println!("short table      → {err}");
 
-    // The bound is a minimum: quantization parameters live above the layout's own.
+    // The bound is a minimum: quantization parameters live above the layout's own, which
+    // is what a fourth entry is for. Whether an entry nothing references conforms is a
+    // separate question this crate does not answer (issue #345).
     assert!(csr(3, None).is_ok());
-    assert!(csr(5, None).is_ok());
+    assert!(csr(4, Some(scales_at(3))).is_ok());
 
     // The same rule holds on the wire, because decoding routes through the same seam.
     let encoded = csr(3, None)
@@ -84,7 +103,9 @@ fn main() {
 
     // ── 3. A buffer is sized by its physical extent ──────────────────────────
     // Not by the element count: the padded layouts address more slots than they hold
-    // elements, and every extra slot is reachable from a logical index inside the shape.
+    // elements. Most of those slots have no logical coordinate — but a coordinate that
+    // does exist can sit beyond where the element count would end the buffer, and that is
+    // the read this check exists to prevent.
     let shape = Shape::new(vec![3, 3]).expect("valid shape");
     let morton = LayoutDescriptor::Morton(MortonLayout::new(vec![2, 2]).expect("valid bits"));
     let slots = morton

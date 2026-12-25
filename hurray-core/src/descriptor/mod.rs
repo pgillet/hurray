@@ -159,7 +159,9 @@ use crate::descriptor::composite_member::CompositeMemberDescriptor as CompositeM
 use crate::descriptor::ext_type::ExtensionTypeDescriptor as ExtDesc;
 use crate::descriptor::shard::ShardDescriptor as ShardDesc;
 use crate::descriptor::statistics::Statistics as Stats;
-use crate::quantization::{param_buffer_indices, QuantizationDescriptor, QuantizationSchemeTag};
+use crate::quantization::{
+    param_buffer_indices, QuantizationDescriptor, QuantizationHeader, QuantizationSchemeTag,
+};
 use crate::{BufferHandle, ElementType, Error, LayoutDescriptor, Result, Shape};
 
 /// The top-level tensor descriptor carrying all metadata required to interpret
@@ -232,6 +234,21 @@ pub struct TensorDescriptor {
     /// `member_count` before its members exist, so member-role assignment is
     /// necessarily a post-construction, opt-in step (see ADR-027).
     pub composite_member: Option<CompositeMemberDesc>,
+}
+
+/// The axis a scheme quantizes along, or `None` for a scheme that quantizes no axis.
+///
+/// Per-tensor affine is the `None`: its parameters describe the whole tensor, so there is
+/// no axis to bound against the rank, and reading its reserved field as an axis would
+/// invent a constraint the spec does not state.
+fn quantized_axis(desc: &QuantizationDescriptor) -> Option<u32> {
+    match desc {
+        QuantizationDescriptor::PerTensorAffine(_) => None,
+        QuantizationDescriptor::PerChannelAffine(x) => Some(x.axis()),
+        QuantizationDescriptor::PerBlockAffine(x) => Some(x.axis()),
+        QuantizationDescriptor::Nf4(x) => Some(x.axis()),
+        QuantizationDescriptor::Mxfp(x) => Some(x.axis()),
+    }
 }
 
 impl TensorDescriptor {
@@ -383,17 +400,38 @@ impl TensorDescriptor {
         // bytes are both in hand, and both rules below need them together. (The bytes are
         // stored raw on the descriptor, mirroring the shard rejections above.)
         //
-        // Only a scheme tag this crate knows is decoded. A private tag (0xF0–0xFE) carries
-        // a payload the spec puts out of band (quantization.md § Extension Schemes), so no
-        // rule below can be evaluated for it and its bytes stay opaque — skipped, not
-        // rejected, which is what keeps a private scheme movable through this crate.
+        // Which tags are decoded, and which travel opaque, is three rules rather than one:
+        //
+        // 1. A section shorter than the fixed 4-byte header is not a quantization section
+        //    at all, and 0x00 / 0xFF are permanently reserved (quantization.md § Scheme
+        //    Tag Registry). Neither is an extension scheme, so both are rejected whatever
+        //    the layout — no reading of the spec makes either valid.
+        // 2. A tag this crate knows is decoded, for every layout, so the rules below can
+        //    be evaluated against it.
+        // 3. Any other tag (unallocated, reserved, private) has a payload the spec puts
+        //    out of band (§ Extension Schemes), so no rule below can be evaluated for it.
+        //    It stays opaque — EXCEPT under a block-paged layout, whose own compatibility
+        //    rules then could not be checked either; refusing there is what this crate has
+        //    always done for that layout, and it stands pending issue #342.
         let known_scheme = match &quantization {
-            Some(q)
-                if QuantizationSchemeTag::from_byte(q.first().copied().unwrap_or(0)).is_ok() =>
-            {
-                Some(QuantizationDescriptor::decode(q)?.0)
+            None => None,
+            Some(q) => {
+                if q.len() < QuantizationHeader::LEN {
+                    return Err(Error::QuantizationDescriptorTooShort {
+                        found: q.len(),
+                        needed: QuantizationHeader::LEN,
+                    });
+                }
+                let tag_byte = q[0];
+                if tag_byte == 0x00 || tag_byte == 0xFF {
+                    return Err(Error::InvalidQuantizationSchemeTag(tag_byte));
+                }
+                match QuantizationSchemeTag::from_byte(tag_byte) {
+                    Ok(_) => Some(QuantizationDescriptor::decode(q)?.0),
+                    Err(e) if matches!(&layout, LayoutDescriptor::BlockPaged(_)) => return Err(e),
+                    Err(_) => None,
+                }
             }
-            _ => None,
         };
         if let Some(qd) = &known_scheme {
             // Spec (quantization.md § Buffer Table Placement Rules 1–2): a parameter
@@ -411,17 +449,33 @@ impl TensorDescriptor {
                 }
             }
 
+            // Spec (quantization.md § Buffer Table Placement Rules 2 and 4): a parameter
+            // index must name an entry that exists, must not be the data buffer, and must
+            // sit on the data buffer's device. The helper for all three has existed since
+            // Layer 2, and nothing called it from the one seam that holds the buffer table.
+            crate::quantization::validate_buffer_placement(qd, &buffers, 0)?;
+
+            // Spec (per-channel-affine.md § Validity Constraints and its siblings): the
+            // quantized axis MUST be within the tensor's rank. A scheme descriptor cannot
+            // check this for itself — it does not know the shape — so this is the only
+            // seam where it can be checked at all.
+            if let Some(axis) = quantized_axis(qd) {
+                crate::quantization::validate_axis(axis, shape.rank() as u32)?;
+            }
+
             // Spec (block-paged.md § Quantization Compatibility): a block-paged layout
             // carrying a quantization descriptor must use a quant axis/block_size
             // compatible with the paged layout.
             if let LayoutDescriptor::BlockPaged(bp) = &layout {
-                let (axis, block_size) = match qd {
-                    QuantizationDescriptor::PerChannelAffine(x) => (x.axis(), 0u32),
-                    QuantizationDescriptor::PerBlockAffine(x) => (x.axis(), x.block_size()),
-                    QuantizationDescriptor::Nf4(x) => (x.axis(), x.block_size()),
-                    QuantizationDescriptor::Mxfp(x) => (x.axis(), x.block_size()),
-                    QuantizationDescriptor::PerTensorAffine(_) => (0u32, 0u32),
+                let block_size = match qd {
+                    QuantizationDescriptor::PerBlockAffine(x) => x.block_size(),
+                    QuantizationDescriptor::Nf4(x) => x.block_size(),
+                    QuantizationDescriptor::Mxfp(x) => x.block_size(),
+                    QuantizationDescriptor::PerChannelAffine(_)
+                    | QuantizationDescriptor::PerTensorAffine(_) => 0,
                 };
+                // Per-tensor affine quantizes no axis; the paged rule reads that as axis 0.
+                let axis = quantized_axis(qd).unwrap_or(0);
                 bp.validate_quantization_compatibility(qd.scheme_tag().tag(), axis, block_size)?;
 
                 // Spec (block-paged.md § Paged-Axis Quantization Parameters rule 1.1):
@@ -620,6 +674,23 @@ mod tests {
     fn per_tensor_affine_bytes() -> Vec<u8> {
         QuantizationDescriptor::PerTensorAffine(crate::PerTensorAffine::new(0.5, 0).unwrap())
             .encode_to_vec()
+    }
+
+    // Helper: a row-major int8 tensor carrying `quantization` verbatim.
+    fn row_major_with_quantization(quantization: Vec<u8>) -> Result<TensorDescriptor> {
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Int8,
+            Shape::new(vec![4u64]).unwrap(),
+            0,
+            LayoutDescriptor::RowMajor,
+            vec![test_buf()],
+            Some(quantization),
+            None,
+            None,
+            None,
+        )
     }
 
     // Helper: build the spec's worked example (float32, [3,4], row-major, 1 buffer).
@@ -910,21 +981,38 @@ mod tests {
         );
     }
 
-    /// The bound is a minimum: quantization-parameter buffers occupy the entries above
-    /// the layout's own (quantization.md § Buffer Table Placement Rules).
+    /// The bound is a minimum, and what justifies an entry above it is a parameter that
+    /// references it (quantization.md § Buffer Table Placement Rules). The fixture carries
+    /// the reference rather than a bare surplus entry: whether an *unreferenced* surplus
+    /// entry conforms is a separate question this crate does not answer (issue #345).
     #[test]
-    fn new_accepts_a_buffer_table_longer_than_the_layout_requires() {
+    fn new_accepts_the_parameter_buffers_above_a_layouts_own() {
         use crate::layout::CsrLayout;
+        use crate::quantization::PerChannelAffine;
 
+        // Per-channel symmetric on axis 0 of a [3, 5] tensor: three float32 scales, so
+        // the scale entry is exactly 12 bytes (rule 3), at index 3 — the first CSR does
+        // not claim.
+        let quant = QuantizationDescriptor::PerChannelAffine(
+            PerChannelAffine::new_symmetric(0, 3).unwrap(),
+        )
+        .encode_to_vec();
+        let scales = BufferHandle::new(
+            12,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap();
         let desc = TensorDescriptor::new(
             1,
             0,
-            ElementType::Float32,
+            ElementType::Int8,
             Shape::new(vec![3u64, 5]).unwrap(),
             0,
             LayoutDescriptor::Csr(CsrLayout::new(4)),
-            vec![test_buf(); 5],
-            None,
+            vec![test_buf(), test_buf(), test_buf(), scales],
+            Some(quant),
             None,
             None,
             None,
@@ -1065,6 +1153,142 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+    }
+
+    /// Spec (quantization.md): a section shorter than the fixed 4-byte header is not a
+    /// quantization section, and 0x00 / 0xFF are permanently reserved. Neither is an
+    /// extension scheme, so neither is carried opaquely under any layout.
+    #[test]
+    fn new_rejects_a_section_that_cannot_be_a_header() {
+        for bytes in [vec![], vec![0x01], vec![0x01, 0x00, 0x00]] {
+            let found = bytes.len();
+            let err = row_major_with_quantization(bytes).unwrap_err();
+            assert!(
+                matches!(err, Error::QuantizationDescriptorTooShort { found: f, .. } if f == found),
+                "{err:?}"
+            );
+        }
+        for tag in [0x00u8, 0xFF] {
+            let err = row_major_with_quantization(vec![tag, 0x01, 0x00, 0x00]).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidQuantizationSchemeTag(t) if t == tag),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// A tag this crate cannot decode leaves a block-paged layout's own compatibility
+    /// rules uncheckable, so that layout refuses it — which is what this crate has always
+    /// done there, and the asymmetry with other layouts stands pending issue #342.
+    #[test]
+    fn new_refuses_an_undecodable_scheme_under_a_paged_layout() {
+        use crate::layout::{BlockPagedLayout, BlockTableIndexType, KvRole};
+
+        let paged = LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+            4,
+            1,
+            0,
+            1,
+            KvRole::Key,
+            None,
+            BlockTableIndexType::U32,
+        ));
+        for (tag, is_private) in [(0x06u8, false), (0xF5, true)] {
+            let err = TensorDescriptor::new(
+                1,
+                0,
+                ElementType::Float16,
+                Shape::new(vec![4u64, 1, 1]).unwrap(),
+                0,
+                paged.clone(),
+                vec![test_buf(); 3],
+                Some(vec![tag, 0x01, 0x00, 0x00]),
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            if is_private {
+                assert!(
+                    matches!(err, Error::PrivateQuantizationSchemeTag(_)),
+                    "{err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, Error::UnknownQuantizationSchemeTag(_)),
+                    "{err:?}"
+                );
+            }
+            // The same section under a layout with no rules of its own travels opaque.
+            assert!(row_major_with_quantization(vec![tag, 0x01, 0x00, 0x00]).is_ok());
+        }
+    }
+
+    /// Spec (quantization.md § Buffer Table Placement Rules): an index must name an entry
+    /// that exists and sit on the data buffer's device, and the axis must be within the
+    /// rank. All three were checkable from this seam and none was checked.
+    #[test]
+    fn new_rejects_parameter_references_that_cannot_resolve() {
+        use crate::layout::CsrLayout;
+        use crate::quantization::PerChannelAffine;
+
+        let csr = |buffers: Vec<BufferHandle>, axis: u32, index: u32, rank_two: bool| {
+            let quant = QuantizationDescriptor::PerChannelAffine(
+                PerChannelAffine::new_symmetric(axis, index).unwrap(),
+            )
+            .encode_to_vec();
+            let shape = if rank_two {
+                Shape::new(vec![2u64, 2]).unwrap()
+            } else {
+                Shape::new(vec![4u64]).unwrap()
+            };
+            let layout = if rank_two {
+                LayoutDescriptor::Csr(CsrLayout::new(2))
+            } else {
+                LayoutDescriptor::RowMajor
+            };
+            TensorDescriptor::new(
+                1,
+                0,
+                ElementType::Int8,
+                shape,
+                0,
+                layout,
+                buffers,
+                Some(quant),
+                None,
+                None,
+                None,
+            )
+        };
+
+        // An index one past the end of the table names no buffer at all.
+        let err = csr(vec![test_buf(); 3], 0, 3, true).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::QuantizationBufferIndexOutOfRange { index: 3, .. }
+            ),
+            "{err:?}"
+        );
+
+        // Rule 4: a parameter buffer sits on the data buffer's device.
+        let cuda = BufferHandle::new(
+            64,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cuda,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap();
+        let err = csr(vec![test_buf(), test_buf(), test_buf(), cuda], 0, 3, true).unwrap_err();
+        assert!(matches!(err, Error::DeviceTagMismatch { .. }), "{err:?}");
+
+        // A scheme cannot bound its own axis: it does not know the rank.
+        let err = csr(vec![test_buf(); 2], 7, 1, false).unwrap_err();
+        assert!(
+            matches!(err, Error::QuantizationAxisOutOfBounds { axis: 7, rank: 1 }),
+            "{err:?}"
+        );
     }
 
     /// A private scheme tag (0xF0–0xFE) has a payload the spec puts out of band

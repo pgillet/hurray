@@ -164,6 +164,43 @@ pub(crate) fn parse_static_shape(shape: Vec<Option<i64>>, what: &str) -> PyResul
     parse_shape(shape)
 }
 
+/// The element count and the buffer size to allocate for it, or a Python error.
+///
+/// Every allocating constructor goes through this. Three things can go wrong between a
+/// shape and a `Vec`, and all three used to go wrong quietly: a shape whose product leaves
+/// `uint64` was read as zero elements and built a tensor with an empty buffer; a byte size
+/// that leaves `uint64` saturated and reached `Vec` as `usize::MAX`; and a size inside
+/// `uint64` but above what a `Vec` can hold aborted the interpreter. A caller gets an
+/// exception for all three now, because "this cannot be allocated" is an answer, and a
+/// panic across the FFI boundary is not.
+fn allocation(element_type: ElementType, shape: &Shape, what: &str) -> PyResult<(u64, usize)> {
+    let n = shape.element_count().ok_or_else(|| {
+        BufferError::new_err(format!(
+            "{what}: this shape has more than 2^64 - 1 elements, so neither its element \
+             count nor its buffer size can be named"
+        ))
+    })?;
+    let bytes =
+        hurray_core::buffer_size_bytes_checked(element_type, u128::from(n)).ok_or_else(|| {
+            BufferError::new_err(format!(
+                "{what}: {n} elements of this type need more bytes than a uint64 byte_size \
+                 can name"
+            ))
+        })?;
+    // Vec cannot hold more than isize::MAX bytes, whatever the machine has.
+    let cap = usize::try_from(bytes)
+        .ok()
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| {
+            BufferError::new_err(format!(
+                "{what}: {bytes} bytes is beyond the largest buffer this process can \
+                 allocate; build the descriptor with hurray.Tensor(...) over storage you \
+                 own instead"
+            ))
+        })?;
+    Ok((n, cap))
+}
+
 // ── Buffer fill helpers ────────────────────────────────────────────────────────
 
 /// Byte pattern for the value 1 for each non-Bool, non-packed Tier 1 type.
@@ -398,8 +435,8 @@ pub fn zeros(
     check_tier1(et)?;
     let (dtag, mc) = resolve_device(device)?;
     let s = parse_static_shape(shape, "hurray.zeros()")?;
-    let n = s.element_count().unwrap_or(0);
-    let buf = vec![0u8; buffer_size_bytes(et, n) as usize];
+    let (_, buf_size) = allocation(et, &s, "hurray.zeros()")?;
+    let buf = vec![0u8; buf_size];
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
 
@@ -428,7 +465,7 @@ pub fn ones(
     check_tier1(et)?;
     let (dtag, mc) = resolve_device(device)?;
     let s = parse_static_shape(shape, "hurray.ones()")?;
-    let n = s.element_count().unwrap_or(0);
+    let (n, _) = allocation(et, &s, "hurray.ones()")?;
     let buf = fill_ones(et, n);
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
@@ -464,7 +501,7 @@ pub fn full(
     check_tier1(et)?;
     let (dtag, mc) = resolve_device(device)?;
     let s = parse_static_shape(shape, "hurray.full()")?;
-    let n = s.element_count().unwrap_or(0);
+    let (n, _) = allocation(et, &s, "hurray.full()")?;
     let buf = fill_scalar(et, fill_value, n)?;
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
@@ -494,9 +531,9 @@ pub fn empty(
     check_tier1(et)?;
     let (dtag, mc) = resolve_device(device)?;
     let s = parse_static_shape(shape, "hurray.empty()")?;
-    let n = s.element_count().unwrap_or(0);
+    let (_, buf_size) = allocation(et, &s, "hurray.empty()")?;
     // Zero-fill is a safe default; the contents of an "empty" tensor are unspecified.
-    let buf = vec![0u8; buffer_size_bytes(et, n) as usize];
+    let buf = vec![0u8; buf_size];
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
 
@@ -536,8 +573,8 @@ pub fn zeros_like(
         (dev.tag, dev.memory_class)
     };
     let s = xr.descriptor.shape.clone();
-    let n = s.element_count().unwrap_or(0);
-    let buf = vec![0u8; buffer_size_bytes(et, n) as usize];
+    let (_, buf_size) = allocation(et, &s, "a *_like constructor")?;
+    let buf = vec![0u8; buf_size];
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
 
@@ -577,7 +614,7 @@ pub fn ones_like(
         (dev.tag, dev.memory_class)
     };
     let s = xr.descriptor.shape.clone();
-    let n = s.element_count().unwrap_or(0);
+    let (n, _) = allocation(et, &s, "a *_like constructor")?;
     let buf = fill_ones(et, n);
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
@@ -619,7 +656,7 @@ pub fn full_like(
         (dev.tag, dev.memory_class)
     };
     let s = xr.descriptor.shape.clone();
-    let n = s.element_count().unwrap_or(0);
+    let (n, _) = allocation(et, &s, "a *_like constructor")?;
     let buf = fill_scalar(et, fill_value, n)?;
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
@@ -660,8 +697,8 @@ pub fn empty_like(
         (dev.tag, dev.memory_class)
     };
     let s = xr.descriptor.shape.clone();
-    let n = s.element_count().unwrap_or(0);
-    let buf = vec![0u8; buffer_size_bytes(et, n) as usize];
+    let (_, buf_size) = allocation(et, &s, "a *_like constructor")?;
+    let buf = vec![0u8; buf_size];
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
 

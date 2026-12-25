@@ -19,9 +19,8 @@ use pyo3::types::{PyBytes, PyTuple};
 use pyo3::IntoPyObjectExt;
 
 use hurray_core::{
-    buffer_size_bytes, BufferHandle, ElementType, LayoutDescriptor, Shape, SyncMode,
-    TensorDescriptor, DESCRIPTOR_VERSION_MAJOR, DESCRIPTOR_VERSION_MINOR, DYNAMIC,
-    MIN_BUFFER_ALIGNMENT,
+    BufferHandle, ElementType, LayoutDescriptor, Shape, SyncMode, TensorDescriptor,
+    DESCRIPTOR_VERSION_MAJOR, DESCRIPTOR_VERSION_MINOR, DYNAMIC, MIN_BUFFER_ALIGNMENT,
 };
 
 use crate::buffer::BufferStore;
@@ -250,32 +249,12 @@ impl Tensor {
             _ => {}
         }
 
-        // ── 4. Validate buffer size ──────────────────────────────────────────
-        // Only a dense layout stores one element per logical index. A sparse or
-        // indirect layout's buffer 0 holds nnz values or a page pool instead, and its
-        // sizes come from the layout's own parameters in step 6b.
-        if is_dense(&layout_desc) {
-            // A dynamic shape has no element count, so there is no size to check against
-            // — 0 makes the check vacuous, which is the only honest option: the whole
-            // point of a dynamic dimension is that the extent is not known yet.
-            let element_count = hurray_shape.element_count().unwrap_or(0);
-            // An extension dtype reports bit_width 0, so the generic helper would size
-            // every such tensor at 0 bytes and wave through an empty buffer. The width
-            // lives in the section instead — which is what it is for.
-            let expected = match &ext_desc {
-                Some(ext) => ext.buffer_size_bytes(element_count),
-                None => buffer_size_bytes(dtype.get().inner, element_count),
-            };
-            if (buf_bytes.len() as u64) < expected {
-                return Err(BufferError::new_err(format!(
-                    "buffer too small: need at least {expected} bytes for {} elements of {}, \
-                     got {}",
-                    element_count,
-                    dtype.get().name(),
-                    buf_bytes.len(),
-                )));
-            }
-        }
+        // Buffer sizes are checked in step 6b and nowhere else. A logical element count
+        // here would be a second, weaker predicate over the same fact: it is too small for
+        // a padded layout (a Morton buffer holds its whole cube) and too large for a
+        // broadcast one (a zero stride stores one element for many indices), so the two
+        // checks disagreed about valid descriptors in both directions. The layout's own
+        // extent is the only quantity that answers the question.
 
         // ── 5. Build the TensorDescriptor ────────────────────────────────────
         let (device_tag, memory_class) = {
@@ -333,6 +312,7 @@ impl Tensor {
             &layout_desc,
             &hurray_shape,
             dtype.get().inner,
+            ext_desc.as_ref(),
             &buffer_lens,
         )?;
 

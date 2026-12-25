@@ -746,6 +746,7 @@ constructor MUST check three tiers:
 |---|---|---|
 | Shape | rank and shape constraints (CSR rank 2, CSF rank ≥ 3, `len(strides) == rank`, …) | `hurray.InvalidDescriptorError` |
 | Buffer count | supplied buffers ≥ the layout's required count; quantization buffer indices fall beyond them | `hurray.InvalidDescriptorError` |
+| Addressability | the layout's lowest element offset is not before the buffer | `hurray.InvalidDescriptorError` |
 | Buffer size | each buffer as large as the layout's parameters imply | `hurray.BufferError` |
 
 A layout MUST NOT be inferred from the buffers, and the buffers MUST NOT be
@@ -754,6 +755,14 @@ buffer MUST raise: the descriptor MUST NOT be silently corrected to `nnz=2`, and
 NOT be accepted as given, since it would encode and decode cleanly and hand the
 consumer an out-of-bounds read. Over-sized buffers MUST be permitted; alignment and
 padding slack are legitimate.
+
+These tiers are the **only** place the constructor checks buffer sizes. A second check
+against the logical element count would be a weaker predicate over the same fact, and it
+disagrees with the layout in both directions: it is too small for a padded layout, whose
+buffer holds its whole cube or tile grid, and too large for a broadcast one, where a zero
+stride stores one element for many indices. An implementation MUST NOT reject a broadcast
+descriptor whose buffer covers the layout's span on the grounds that it is smaller than the
+element count.
 
 The size a layout's parameters imply is its **physical storage extent**, not the tensor's
 element count: a tiled layout stores whole tiles including boundary padding
@@ -770,6 +779,33 @@ logically empty tensor, as a block-paged `page_pool` does — to satisfy that ex
 rather than as a lower bound, and a `hurray.BufferError` MUST say which of the two rules
 applies. Every other buffer of an empty tensor, and every buffer of a non-empty one,
 keeps the lower-bound reading above.
+
+### What the extent is not
+
+Three answers are not a size, and an implementation MUST distinguish them. A **stated**
+requirement is checked. A requirement the descriptor does not state — a CSF interior
+level, a block table whose length is `seq_ptr[num_seqs]`, a dimension still dynamic — is
+not checked, and MUST NOT be guessed. A requirement beyond what a `uint64 byte_size` can
+name MUST be rejected: no buffer table can satisfy it, so it is a property of the
+descriptor rather than of the buffers supplied with it.
+
+The fourth answer is the one an implementation is most tempted to collapse into the
+second: the layout states a requirement and **this implementation cannot compute it**,
+because its own addressing arithmetic overflows the width it is carried in. An
+implementation MUST NOT treat that as an unstated requirement — doing so means the most
+extreme descriptors receive the least validation, which inverts the purpose of the tier.
+It SHOULD reject such a descriptor and say that the extent could not be established.
+
+An element width is part of the extent, not separate from it: for an extension element
+type, the width comes from the extension section (`metadata.md` § Extension Type Section),
+and an implementation MUST size padded and exact extents from it rather than from the
+`0` bit-width sentinel the generic element-type table reports.
+
+Negative strides are valid, and a layout whose lowest element offset is negative needs a
+`byte_offset` that starts past the reversed extent. An implementation that writes
+`byte_offset = 0` for every tensor it constructs MUST reject such a layout rather than
+emit a descriptor whose first element lies before its buffer; a reversed axis of extent
+`1` reaches nothing and MUST be accepted.
 
 Consequently `nnz` MUST be a required argument on the sparse layout constructors.
 Inference belongs to the array-shaped constructors — `hurray.sparse_coo`,
