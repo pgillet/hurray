@@ -587,7 +587,7 @@ workspace share one version and are released together.
   step, with the zero point added *after* the rounding and the clamp applied to the sum and
   never to the quotient. `quantization/nf4.md` and `quantization/mxfp.md` each gain a
   § Quantization Formula referring to the same normalization: NF4's nearest grid entry with
-  ties to the **even code**, except where the signed-zero rule below selects another code,
+  ties to the **even code**, except where the signed-zero rule stated earlier in this entry selects another code,
   and MXFP's `x / 2^(e - 127)` with an overflow saturating rather than becoming an infinity
   and a zero quotient keeping its sign.
 
