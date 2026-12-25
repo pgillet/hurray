@@ -132,7 +132,7 @@ mapping:
     entry, its magnitude being the least of them, and naming one code keeps the encoding
     canonical where several would be exact.
   - Otherwise the nearest-entry rule applies unchanged: a `-0.0` source stores code `7` and
-    reconstructs `+0.0`, a sign no code can hold under that scale.
+    reconstructs `+0.0`, no code's product being a negative zero under that scale.
 
   A non-zero `x` under a zero scale is clipped to zero rather than refused, and takes the
   code carrying its own sign by the same rule.

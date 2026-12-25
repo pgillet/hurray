@@ -2402,9 +2402,9 @@ fn an_nf4_outlier_saturates_at_the_endpoint_of_its_own_sign() {
 /// The end-to-end case behind `nf4.md § Quantization Formula`'s zero-source rule, through
 /// the derivation rather than supplied parameters: a block of mixed signed zeros has an
 /// absolute maximum of zero, so the derived scale is `+0.0`, and the old rule stored code 7
-/// for every element — turning four logical values into positive zeros with an exact
-/// encoding available (PR #338's rounds 4 and 5). Nibbles pack low-first, so a `-0.0` at an
-/// even index and a `+0.0` at the odd one above it make `0x76`.
+/// for every element — turning this vector's two negative zeros into positive ones with an
+/// exact encoding available (PR #338's rounds 4 and 5). Nibbles pack low-first, so a `-0.0`
+/// at an even index and a `+0.0` at the odd one above it make `0x76`.
 #[test]
 fn a_derived_zero_scale_keeps_each_element_s_zero_sign() {
     let source = float_source(vec![8]);
@@ -2429,6 +2429,34 @@ fn a_derived_zero_scale_keeps_each_element_s_zero_sign() {
     // The derived scale is a positive zero, which is what makes code 6 the negative-zero
     // carrier rather than code 7.
     assert_eq!(buffers[1], vec![0x00, 0x00, 0x00, 0x00]);
+}
+
+/// The same rule at the **subnormal boundary**, through the derivation: a block whose
+/// absolute maximum is the smallest positive `float32` derives exactly that scale, and code
+/// 6's product underflows to `-0.0` under it, so the negative zeros survive there too.
+///
+/// The vector round 6 of PR #338's review proposed, which covers what the unit test cannot:
+/// derivation, parameter serialisation, quantization and reconstruction in one pass. Codes
+/// `[15, 6, 7, 6, 7, 7, 7, 7]` pack low-first into `6F 67 77 77`.
+#[test]
+fn a_derived_subnormal_scale_keeps_a_negative_zero() {
+    let u = f32::from_bits(1);
+    let source = float_source(vec![8]);
+    let data = f32_bytes(&[u, -0.0, 0.0, -0.0, 0.0, 0.0, 0.0, 0.0]);
+    let target = Target::quantization(QuantizationScheme::Nf4 {
+        axis: 0,
+        block_size: 8,
+    })
+    .with_element_type(ElementType::Uint4);
+    let ready = ready(&source, &target, &[&data]);
+    let (buffers, report) = run_all(&ready, &[&data]);
+    assert_eq!(buffers[0], vec![0x6F, 0x67, 0x77, 0x77]);
+    assert_eq!(
+        buffers[1],
+        u.to_le_bytes().to_vec(),
+        "the derived scale is u"
+    );
+    assert_eq!(report.saturated_elements(), 0, "nothing was clipped");
 }
 
 /// An NF4 block whose scale is zero represents only zero, so a non-zero value encoded into
