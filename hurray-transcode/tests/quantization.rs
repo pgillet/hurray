@@ -2429,6 +2429,18 @@ fn a_derived_zero_scale_keeps_each_element_s_zero_sign() {
     // The derived scale is a positive zero, which is what makes code 6 the negative-zero
     // carrier rather than code 7.
     assert_eq!(buffers[1], vec![0x00, 0x00, 0x00, 0x00]);
+
+    // And back through the public dequantization path, on bytes so the two zeros stay
+    // distinguishable. A decoder defect specific to a *zero* scale would not be caught by
+    // the subnormal vector's round trip, which is the coverage the commit claiming both
+    // tests had this did not actually add (PR #338's round-8 review).
+    let views: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    let (back, _) = convert(
+        &ready.outputs()[0],
+        &Target::element_type(ElementType::Float32),
+        &views,
+    );
+    assert_eq!(back, data, "the round trip preserves every bit pattern");
 }
 
 /// The same rule at the **subnormal boundary**, through the derivation: a block whose
