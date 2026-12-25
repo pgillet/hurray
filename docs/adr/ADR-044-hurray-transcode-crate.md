@@ -1094,7 +1094,9 @@ because a round-trip test cannot find it — two symmetric errors cancel.
 > `quantization.md § Quantization Arithmetic` states the affine mapping, `nf4.md` and
 > `mxfp.md` each carry a § Quantization Formula, and `quantization.md § Parameter
 > Derivation` records the asymmetry the amendment below opens with — the choice of
-> parameters stays the writer's. The four rules were adopted unchanged, so no arithmetic in
+> parameters stays the writer's. The four rules were adopted unchanged — bar NF4's
+> zero-signed sources, which the spec pass's own review corrected to preserve a zero sign
+> the parameters can represent, so that one rule *did* move — and otherwise no arithmetic in
 > this crate moved; what was pinned here meanwhile is now pinned where a second
 > implementation will look for it.
 

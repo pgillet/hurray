@@ -156,7 +156,10 @@ The **forward formulas are the format's** as of the spec pass that closed
 [#335](https://github.com/pgillet/hurray/issues/335): `quantization.md § Quantization
 Arithmetic` states the affine mapping and `quantization/nf4.md` and
 `quantization/mxfp.md` each carry a § Quantization Formula. They state the rules ADR-044
-§ 15 had pinned meanwhile, so this crate's arithmetic is unchanged by their landing. What
+§ 15 had pinned meanwhile, so this crate's arithmetic is unchanged by their landing — with
+  one exception the landing itself introduced: a zero-signed source now takes the NF4 code
+  whose product is that same zero, where one exists, rather than code `7` unconditionally
+  (`quantization/nf4.md` § Quantization Formula). What
 stays open is deliberate and the specification says so: **deriving** the parameters is a
 writer's own (`quantization.md § Parameter Derivation`), so a writer choosing different
 scales is still conforming — given the same parameters, two conforming writers now MUST

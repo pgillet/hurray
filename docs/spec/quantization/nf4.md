@@ -114,25 +114,37 @@ mapping:
   below `-1.0`, code `15` above `+1.0`. Those are the nearest entries, and reaching
   one from outside the grid is this scheme's **clipping**: it arises only when `s`
   is below the block's true absolute maximum.
-- **A zero scale stores the code whose product carries `x`'s sign of zero.** Zero is a
-  valid `scale` value for this scheme, unlike for the affine schemes, and it encodes an
-  all-zero block: *every* code dequantizes to a zero through it, so `x / s` is not formed
-  at all and the only question is which zero. A product's zero sign is the exclusive or of
-  its operands', so code `7` — whose entry is `+0.0` — reconstructs the scale's own sign of
-  zero, and code `6` — the negative entry of least magnitude — reconstructs the opposite
-  one. A writer MUST store `7` where `x` and the scale carry the same sign of zero and `6`
-  where they differ, which makes a zero source exact under either zero scale. A non-zero
-  `x` is clipped to zero, not refused, and takes the code carrying its own sign by the same
-  rule.
+- **A source that is a zero takes a code whose product is that same zero, wherever one
+  exists.** This is an exception to the nearest-entry rule above, and it is needed because
+  the entry nearest a zero quotient is always code `7`, whose product carries the
+  **scale's** sign of zero rather than the source's. A product's zero sign is the exclusive
+  or of its operands', which gives three cases:
 
-  > **Note (non-normative):** Storing code `7` unconditionally would be simpler and would
-  > discard a sign these parameters represent exactly: with a `scale` of `+0.0` it turns a
-  > `-0.0` into a `+0.0`, which `data-model.md` § Logical Value and Logical Equality counts
-  > as a different value. The case is not exotic — a block of mixed signed zeros derives a
-  > scale of `+0.0` — and a loss that the representation does not force is the kind
-  > `ADR-044 § 1` separates from a loss the target declares. Under a **non-zero** scale no
-  > code reconstructs `-0.0` at all, so a `-0.0` source there is lost to the
-  > representation, which is a different matter.
+  - Under a **zero scale** — valid for this scheme, unlike for the affine ones — every
+    code's product is a zero, and no quotient is formed at all: code `7`, whose entry is
+    `+0.0`, reconstructs the scale's own sign, and code `6`, the negative entry of least
+    magnitude, reconstructs the opposite one. A writer MUST store `7` where `x` and the
+    scale carry the same sign of zero, and `6` where they differ.
+  - Under a **non-zero scale** a negative entry's product may still round to `-0.0`, which
+    happens when the scale is small enough: with `u = 2^-149`, code `6`'s product is `-0.0`
+    for scales `u` through `5u`, and `-u` at `6u`. Where `x` is `-0.0` and code `6`'s
+    product is `-0.0`, a writer MUST store code `6`. Code `6` settles it for every negative
+    entry, its magnitude being the least of them, and naming one code keeps the encoding
+    canonical where several would be exact.
+  - Otherwise the nearest-entry rule applies unchanged: a `-0.0` source stores code `7` and
+    reconstructs `+0.0`, a sign no code can hold under that scale.
+
+  A non-zero `x` under a zero scale is clipped to zero rather than refused, and takes the
+  code carrying its own sign by the same rule.
+
+  > **Note (non-normative):** The exception exists because the loss it prevents belongs to
+  > the **conversion** and not to the representation, which is the distinction `ADR-044 § 1`
+  > draws and the reason the two cases above are treated differently from the third. The
+  > case is not exotic: a block of mixed signed zeros derives a scale of `+0.0`, and
+  > `[-0.0, +0.0, -0.0, …]` would otherwise quantize to a tensor of positive zeros, four
+  > logical values changed with an exact encoding available. In the third case no code's
+  > product is a negative zero, so the sign is beyond what the representation can carry and
+  > `element-types.md` § Subnormals and Signed Zero's requirement does not reach it.
 
 How a writer derives `scale[b]` is out of scope, as `quantization.md` § Parameter
 Derivation states for the affine schemes. A writer that intends no clipping sets it
