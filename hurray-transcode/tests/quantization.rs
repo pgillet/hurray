@@ -2457,6 +2457,19 @@ fn a_derived_subnormal_scale_keeps_a_negative_zero() {
         "the derived scale is u"
     );
     assert_eq!(report.saturated_elements(), 0, "nothing was clipped");
+
+    // And back, through the public dequantization path rather than the derivation's own
+    // verifier: the forward assertions above would still hold if the decoder canonicalised a
+    // reconstructed `-0.0` to `+0.0`, which is the coverage this test's header claims
+    // (PR #338's round-7 review, finding H338-14). Byte equality is the oracle because every
+    // element here is exactly representable and `-0.0 == 0.0` compares true.
+    let views: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    let (back, _) = convert(
+        &ready.outputs()[0],
+        &Target::element_type(ElementType::Float32),
+        &views,
+    );
+    assert_eq!(back, data, "the round trip preserves every bit pattern");
 }
 
 /// An NF4 block whose scale is zero represents only zero, so a non-zero value encoded into
