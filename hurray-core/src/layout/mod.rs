@@ -429,6 +429,33 @@ impl LayoutDescriptor {
     /// let u = LayoutDescriptor::Unknown(UnknownLayout::new(0x0C, vec![]).unwrap());
     /// assert_eq!(u.buffer_count(), None);
     /// ```
+    /// The number of stored entries a sparse layout declares, or `None` for a layout that
+    /// stores every coordinate.
+    ///
+    /// This is the layout descriptor's `nnz` — the **stored** count, which `memory-layout.md`
+    /// § Stored Entries and `nnz` makes authoritative for sizing and addressing, and which a
+    /// stored zero still counts towards. It is not the statistics section's `nnz`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::layout::{CooLayout, LayoutDescriptor};
+    ///
+    /// let coo = LayoutDescriptor::Coo(CooLayout::new(4, false));
+    /// assert_eq!(coo.declared_stored_entries(), Some(4));
+    /// assert_eq!(LayoutDescriptor::RowMajor.declared_stored_entries(), None);
+    /// ```
+    #[inline]
+    pub fn declared_stored_entries(&self) -> Option<u64> {
+        match self {
+            Self::Coo(l) => Some(l.nnz),
+            Self::Csr(l) => Some(l.nnz),
+            Self::Csc(l) => Some(l.nnz),
+            Self::Csf(l) => Some(l.nnz),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn buffer_count(&self) -> Option<NonZeroU8> {
         match self {
@@ -534,6 +561,25 @@ impl LayoutDescriptor {
     /// assert!(bad.validate_against_shape(&shape).is_err());
     /// ```
     pub fn validate_against_shape(&self, shape: &Shape) -> Result<()> {
+        // Spec (ADR-007 decision 6; `coo.md` and siblings § Buffer Table): a stored entry
+        // occupies a logical coordinate, and no coordinate may be stored twice, so a
+        // sparse layout cannot declare more stored entries than the shape has coordinates
+        // — and none at all when the shape has none.
+        //
+        // Checked here rather than left to a buffer-size rule, because the size rules
+        // cannot catch it: an empty tensor's data buffer is sized to exactly zero bytes,
+        // so `nnz = 1` over an empty shape would be satisfied by an empty values buffer
+        // and hand a consumer a one-element view of nothing.
+        if let Some(nnz) = self.declared_stored_entries() {
+            if let Some(coordinates) = shape.element_count() {
+                if nnz > coordinates {
+                    return Err(Error::InvalidLayout(format!(
+                        "layout declares {nnz} stored entries, but this shape has only                          {coordinates} coordinate(s) to store them at"
+                    )));
+                }
+            }
+        }
+
         match self {
             Self::RowMajor | Self::ColMajor => {
                 // No layout-specific constraints beyond what the tensor descriptor checks.

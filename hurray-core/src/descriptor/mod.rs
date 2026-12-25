@@ -461,6 +461,15 @@ impl TensorDescriptor {
             // seam where it can be checked at all.
             if let Some(axis) = quantized_axis(qd) {
                 crate::quantization::validate_axis(axis, shape.rank() as u32)?;
+                // Every axis-bearing scheme additionally requires that dimension to be
+                // resolved (per-channel-affine.md § Validity Constraints and the same
+                // line in per-block-affine.md, nf4.md and mxfp.md): the parameter count
+                // is a function of `shape[axis]`, so a dynamic one sizes nothing.
+                if shape.dims().get(axis as usize) == Some(&crate::DYNAMIC) {
+                    return Err(Error::InvalidQuantization(format!(
+                        "quantized axis {axis} is a dynamic dimension; this scheme's                          parameter count is a function of shape[{axis}], which must be                          resolved before the descriptor is written"
+                    )));
+                }
             }
 
             // Spec (block-paged.md § Quantization Compatibility): a block-paged layout
@@ -1093,7 +1102,10 @@ mod tests {
         );
     }
 
-    /// The same scheme one entry higher is where it belongs.
+    /// The same scheme one entry higher is where it belongs. The scale entry is sized
+    /// exactly — three `float32` scales for axis 0 of a [3, 5] tensor, so 12 bytes — because
+    /// a positive control should be conforming in every respect, not only the one on trial
+    /// (`quantization.md` § Buffer Table Placement Rules rule 3).
     #[test]
     fn new_accepts_a_quantization_index_above_the_layouts_own_buffers() {
         use crate::layout::CsrLayout;
@@ -1103,6 +1115,13 @@ mod tests {
             PerChannelAffine::new_symmetric(0, 3).unwrap(),
         )
         .encode_to_vec();
+        let scales = BufferHandle::new(
+            12,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap();
         let desc = TensorDescriptor::new(
             1,
             0,
@@ -1110,7 +1129,7 @@ mod tests {
             Shape::new(vec![3u64, 5]).unwrap(),
             0,
             LayoutDescriptor::Csr(CsrLayout::new(4)),
-            vec![test_buf(); 4],
+            vec![test_buf(), test_buf(), test_buf(), scales],
             Some(quant),
             None,
             None,
@@ -1222,6 +1241,41 @@ mod tests {
             // The same section under a layout with no rules of its own travels opaque.
             assert!(row_major_with_quantization(vec![tag, 0x01, 0x00, 0x00]).is_ok());
         }
+    }
+
+    /// Spec (per-channel-affine.md § Validity Constraints, and the same line in
+    /// per-block-affine.md, nf4.md and mxfp.md): the quantized axis must be resolved, since
+    /// the scheme's parameter count is a function of `shape[axis]`.
+    #[test]
+    fn new_rejects_a_quantized_axis_that_is_still_dynamic() {
+        use crate::quantization::PerChannelAffine;
+
+        let quant = QuantizationDescriptor::PerChannelAffine(
+            PerChannelAffine::new_symmetric(0, 1).unwrap(),
+        )
+        .encode_to_vec();
+        let with_shape = |dims: Vec<u64>| {
+            TensorDescriptor::new(
+                1,
+                0,
+                ElementType::Int8,
+                Shape::new(dims).unwrap(),
+                0,
+                LayoutDescriptor::RowMajor,
+                vec![test_buf(); 2],
+                Some(quant.clone()),
+                None,
+                None,
+                None,
+            )
+        };
+
+        let err = with_shape(vec![crate::DYNAMIC, 2]).unwrap_err();
+        assert!(matches!(err, Error::InvalidQuantization(_)), "{err:?}");
+
+        // A dynamic dimension the scheme does not quantize is still permitted.
+        assert!(with_shape(vec![2, crate::DYNAMIC]).is_ok());
+        assert!(with_shape(vec![2, 2]).is_ok());
     }
 
     /// Spec (quantization.md § Buffer Table Placement Rules): an index must name an entry

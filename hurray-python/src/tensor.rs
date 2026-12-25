@@ -1668,6 +1668,25 @@ impl Tensor {
         // NumPy array served by a fresh mmap misses 64 entirely. Declaring an
         // alignment the address does not have invites a consumer's aligned SIMD
         // load to fault.
+        // The borrowed length must cover the shape being declared over it. This function
+        // hands back a tensor that exports its pointer, dtype and shape independently —
+        // over DLPack, over the native protocol — so a shape larger than the storage is a
+        // promise a consumer reads out of bounds on. Checked here as well as wherever the
+        // view is derived from, because here is where the pointer and the length meet.
+        if let Some(count) = shape.element_count() {
+            let needed = hurray_core::buffer_size_bytes_checked(element_type, u128::from(count));
+            if needed.is_some_and(|n| n > len as u64) {
+                return Err(BufferError::new_err(format!(
+                    "a view of shape {:?} over {} byte(s) of {} needs {} — the borrowed \
+                     storage is smaller than the shape declared over it",
+                    shape.dims(),
+                    len,
+                    crate::dtype::element_type_name(element_type),
+                    needed.unwrap_or(u64::MAX),
+                )));
+            }
+        }
+
         let alignment = crate::buffer::measured_alignment(ptr, len);
         let buffer_handle = BufferHandle::with_memory_class(
             len as u64,
