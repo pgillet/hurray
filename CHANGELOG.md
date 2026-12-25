@@ -99,7 +99,9 @@ workspace share one version and are released together.
   *after* the rounding, the division in `float32` with a wider source narrowed to it first,
   NF4's nearest grid entry with ties to the **even code**, and an MXFP overflow saturating
   rather than becoming an infinity — the rules this crate had pinned in ADR-044 § 15 while
-  [#335](https://github.com/pgillet/hurray/issues/335) was open, adopted unchanged. A derived scale is never taken from the
+  [#335](https://github.com/pgillet/hurray/issues/335) was open — adopted unchanged except
+  for NF4's zero-signed sources, which the review of that landing corrected (see
+  § Changed). A derived scale is never taken from the
   descriptor's advisory statistics, which `metadata.md` forbids relying on for correctness
   and which would clip without a symptom (ADR-044 § 8).
 
@@ -556,14 +558,22 @@ workspace share one version and are released together.
   materialisation always exists — it simply must not assume code `7`. A test asserts the
   `to_bits()` of all sixteen codes under both zero scales.
 
-  The forward direction follows the same arithmetic as of the fourth review round: a zero
-  scale stores code `7` where the source and the scale carry the same sign of zero and code
-  `6` — the negative entry of least magnitude — where they differ, so a signed zero these
-  parameters represent exactly is no longer flattened. Storing `7` unconditionally turned
-  `-0.0` into `+0.0` under a `+0.0` scale, which is not exotic: a block of mixed signed
-  zeros derives exactly that scale. A non-zero value is still clipped to zero and now takes
-  its own sign there. Four sign combinations are asserted on the stored code and on the bit
-  pattern it reconstructs.
+  The forward direction follows the same arithmetic as of the fourth and fifth review
+  rounds: **a source that is a zero takes the code whose product is that same zero,
+  wherever one exists.** Under a zero scale that is code `7` where the source and the scale
+  share a sign and code `6` — the negative entry of least magnitude — where they differ;
+  under a non-zero scale small enough that code `6`'s product underflows, which with
+  `u = 2^-149` is every scale from `u` to `5u`, a `-0.0` source takes code `6` as well.
+  Only where no code's product is a negative zero does the sign go, and it goes to the
+  representation rather than to the conversion.
+
+  Storing code `7` unconditionally dropped it instead, and not only in exotic cases: a block
+  of mixed signed zeros derives a scale of `+0.0`, and every `-0.0` in it became `+0.0` with
+  an exact encoding available. A non-zero value is still clipped to zero and now takes its
+  own sign there. Tests assert the four zero-scale sign combinations, the subnormal
+  boundary at `5u`/`6u`, and an ordinary scale where the loss is the representation's —
+  each on the stored code and on the bit pattern it reconstructs, since every value
+  involved compares equal to `0.0`.
 
 - **Spec: the quantize direction has a formula** ([#335](https://github.com/pgillet/hurray/issues/335)).
   `element-types.md § Conversion Arithmetic` routed "quantize … every scheme in
@@ -589,7 +599,9 @@ workspace share one version and are released together.
   `float16` scale usable. What stays open is now deliberate and named: § Parameter
   Derivation records that choosing the parameters is the writer's, so two conforming
   writers may pick different scales but owe the same quanta given the same ones. The rules
-  are ADR-044 § 15's, adopted unchanged, so no `hurray-transcode` arithmetic moved.
+  are ADR-044 § 15's, adopted unchanged in every respect but one: NF4's treatment of a
+  zero-signed source changed during this PR's review, and it is the only forward arithmetic
+  this release moves (see the NF4 paragraph above).
 
 - **Spec: `bool` → float is governed** ([#313](https://github.com/pgillet/hurray/issues/313)).
   § Conversion Arithmetic had a `bool` → integer row and none for a floating-point target,

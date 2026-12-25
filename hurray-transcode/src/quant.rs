@@ -514,6 +514,23 @@ fn nearest_grid_code(x: f32, scale: f32) -> Quantized {
             saturated: x != 0.0,
         };
     }
+    // A negative zero survives some **non-zero** scales too, and the nearest-grid rule
+    // would drop it: the quotient is `-0.0`, code 7's entry is the nearest at distance
+    // zero, and its product is `+0.0`. But a small enough scale makes a negative entry's
+    // product underflow — `2^-149 * nf4[6]` rounds to `-0.0` — so the sign is representable
+    // after all, which round 4 of PR #338's review established and round 5 found asserted
+    // the other way in the specification. Code 6 is both the test and the answer: its
+    // magnitude is the least of the negative entries, so if its product does not round to a
+    // zero, no other negative code's does either.
+    if x == 0.0 && x.is_sign_negative() {
+        let candidate = scale * NF4_LUT[NF4_NEAREST_NEGATIVE_CODE as usize];
+        if candidate == 0.0 && candidate.is_sign_negative() {
+            return Quantized {
+                bits: NF4_NEAREST_NEGATIVE_CODE,
+                saturated: false,
+            };
+        }
+    }
     let target = x / scale;
     if target < -1.0 {
         return Quantized {
@@ -2243,6 +2260,51 @@ mod tests {
             .min_by(|&a, &b| NF4_LUT[a].abs().total_cmp(&NF4_LUT[b].abs()))
             .expect("the grid has negative entries");
         assert_eq!(nearest as u64, NF4_NEAREST_NEGATIVE_CODE);
+    }
+
+    /// A negative zero survives a **non-zero** scale wherever the arithmetic lets it: a
+    /// scale small enough that a negative entry's product underflows reconstructs `-0.0`.
+    ///
+    /// The boundary is exact and worth pinning, because it is the evidence round 4 of PR
+    /// #338's review supplied and round 5 found contradicted in the specification. With
+    /// `u = 2^-149`, code 6's product rounds to `-0.0` for scales `u` through `5u` and to
+    /// `-u` at `6u` — so `6u` is the first scale where a `-0.0` source has no exact
+    /// encoding, and the loss there belongs to the representation.
+    #[test]
+    fn a_subnormal_scale_can_still_represent_a_negative_zero() {
+        let u = f32::from_bits(1);
+        for multiple in 1..=5u32 {
+            let scale = u * multiple as f32;
+            let got = nearest_grid_code(-0.0, scale);
+            assert_eq!(
+                got.bits, NF4_NEAREST_NEGATIVE_CODE,
+                "scale {multiple}u must keep the sign"
+            );
+            assert!(!got.saturated, "an exactly represented zero is not clipped");
+            assert_eq!(
+                Kind::Nf4.reconstruct(scale, 0, got.bits).to_bits(),
+                (-0.0f32).to_bits(),
+                "scale {multiple}u"
+            );
+        }
+
+        // The first scale with no negative-zero product, and an ordinary one: the nearest
+        // entry wins and the sign is lost to the representation, which is a different kind
+        // of loss (`element-types.md § Subnormals and Signed Zero`).
+        for scale in [u * 6.0, 1.0] {
+            let got = nearest_grid_code(-0.0, scale);
+            assert_eq!(got.bits, NF4_ZERO_CODE, "scale {scale:e}");
+            assert_eq!(
+                Kind::Nf4.reconstruct(scale, 0, got.bits).to_bits(),
+                0.0f32.to_bits(),
+                "scale {scale:e} reconstructs a positive zero"
+            );
+        }
+
+        // A positive zero needs nothing special: code 7's product is positive for every
+        // positive scale.
+        assert_eq!(nearest_grid_code(0.0, u).bits, NF4_ZERO_CODE);
+        assert_eq!(nearest_grid_code(0.0, 1.0).bits, NF4_ZERO_CODE);
     }
 
     /// A zero scale preserves the source's zero sign, which these parameters can represent

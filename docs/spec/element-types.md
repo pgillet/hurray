@@ -495,10 +495,11 @@ Between floating-point types, signed zero MUST be preserved in both directions: 
 negative source value that rounds to zero MUST produce a negative zero. No integer type
 represents a signed zero, so the requirement does not reach an integer target, nor the
 integer storage of an affine scheme or of MXINT. NF4's grid holds one zero entry, `+0.0`,
-so a signed zero survives there only through the scale: under a zero scale the product's
-sign is the stored code's to choose, and `quantization/nf4.md` § Quantization Formula
-requires the code that preserves the source's — under any other scale no code reconstructs
-a negative zero, and the sign is lost to the representation. It **does** reach MXFP's floating-point storage types, every one of which
+so a signed zero survives there only through the product: `quantization/nf4.md`
+§ Quantization Formula requires the code whose product is the source's own zero wherever
+one exists — which covers every zero scale and every scale small enough that a negative
+entry's product underflows to `-0.0`. Where no code's product is a negative zero, the sign
+is beyond that representation and this requirement does not reach it. It **does** reach MXFP's floating-point storage types, every one of which
 represents a negative zero — `float4_e2m1` encodes it as `0x8` and the `float6` pair
 encode zero sign-preservingly (§ Sub-Byte Floating-Point Types) — so a value whose
 quotient rounds to zero from below stores a negative zero there

@@ -2397,6 +2397,40 @@ fn an_nf4_outlier_saturates_at_the_endpoint_of_its_own_sign() {
     assert_eq!(report.saturated_elements(), 2);
 }
 
+/// A **derived** all-zero NF4 block keeps each element's sign of zero.
+///
+/// The end-to-end case behind `nf4.md § Quantization Formula`'s zero-source rule, through
+/// the derivation rather than supplied parameters: a block of mixed signed zeros has an
+/// absolute maximum of zero, so the derived scale is `+0.0`, and the old rule stored code 7
+/// for every element — turning four logical values into positive zeros with an exact
+/// encoding available (PR #338's rounds 4 and 5). Nibbles pack low-first, so a `-0.0` at an
+/// even index and a `+0.0` at the odd one above it make `0x76`.
+#[test]
+fn a_derived_zero_scale_keeps_each_element_s_zero_sign() {
+    let source = float_source(vec![8]);
+    let data = f32_bytes(&[-0.0, 0.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    let target = Target::quantization(QuantizationScheme::Nf4 {
+        axis: 0,
+        block_size: 8,
+    })
+    .with_element_type(ElementType::Uint4);
+    let ready = ready(&source, &target, &[&data]);
+    let (buffers, report) = run_all(&ready, &[&data]);
+    assert_eq!(
+        buffers[0],
+        vec![0x76, 0x76, 0x77, 0x77],
+        "code 6 carries the negative zeros, code 7 the positive ones"
+    );
+    assert_eq!(
+        report.saturated_elements(),
+        0,
+        "every element is represented exactly"
+    );
+    // The derived scale is a positive zero, which is what makes code 6 the negative-zero
+    // carrier rather than code 7.
+    assert_eq!(buffers[1], vec![0x00, 0x00, 0x00, 0x00]);
+}
+
 /// An NF4 block whose scale is zero represents only zero, so a non-zero value encoded into
 /// it has been clipped — however small it was.
 #[test]

@@ -159,7 +159,11 @@
 //! even code, an MXFP overflow saturating rather than becoming an infinity — while
 //! § Parameter Derivation leaves the choice of parameters to the writer. Those sections
 //! landed with [#335](https://github.com/pgillet/hurray/issues/335) and state what
-//! ADR-044 § 15 had pinned meanwhile, so this crate's arithmetic is unchanged by them.
+//! ADR-044 § 15 had pinned meanwhile. One rule moved in the process: a **zero-signed
+//! source** now takes the NF4 code whose product is that same zero where one exists —
+//! code 6 rather than code 7 under a zero scale of the opposite sign, and under any scale
+//! small enough that code 6's product underflows to `-0.0` — instead of dropping a sign
+//! those parameters can represent exactly.
 //!
 //! **Where the parameters come from decides what clipping means**, which is why there are
 //! two constructors and no flag.
