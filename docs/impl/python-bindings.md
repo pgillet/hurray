@@ -790,16 +790,35 @@ name MUST be rejected: no buffer table can satisfy it, so it is a property of th
 descriptor rather than of the buffers supplied with it.
 
 The fourth answer is the one an implementation is most tempted to collapse into the
-second: the layout states a requirement and **this implementation cannot compute it**,
-because its own addressing arithmetic overflows the width it is carried in. An
-implementation MUST NOT treat that as an unstated requirement — doing so means the most
-extreme descriptors receive the least validation, which inverts the purpose of the tier.
-It SHOULD reject such a descriptor and say that the extent could not be established.
+second: the layout states a requirement and **this implementation cannot establish it**.
+Two things cause that — the implementation's own addressing arithmetic overflows the width
+it is carried in, or this specification states no buffer extent for the descriptor while
+its addressing formula still places elements (a strided tile grid, a recursive tiling that
+does not divide its parent, unequal `morton_bits`). An implementation MUST NOT treat
+either as an unstated requirement: doing so means the most extreme descriptors receive the
+least validation, which inverts the purpose of the tier. It SHOULD reject such a
+descriptor and say that the extent could not be established.
+
+In particular the **logical element count is not a substitute** for an extent a layout
+does not state. It is smaller than the padded extent, larger than a broadcast one, and
+unrelated to a strided tile grid's reach: a tile grid with `outer_strides = [4, 1]` over
+`[3, 3]` in `2 × 2` tiles addresses byte 80, where the element count implies 36 bytes
+altogether. An implementation MUST NOT present a bound derived from the element count as a
+validated physical extent for such a layout.
 
 An element width is part of the extent, not separate from it: for an extension element
 type, the width comes from the extension section (`metadata.md` § Extension Type Section),
 and an implementation MUST size padded and exact extents from it rather than from the
 `0` bit-width sentinel the generic element-type table reports.
+
+A sparse layout's `nnz` is bounded by the shape, not only by its field width. A stored
+entry occupies a logical coordinate and `layouts/coo.md` § Storage Invariants forbids
+storing one twice, so `nnz` MUST NOT exceed the shape's coordinate count and MUST be `0`
+for an empty tensor (ADR-007 decision 6). This bound follows from the descriptor alone,
+needs none of the index data, and an implementation MUST check it: the buffer-size rules
+cannot, because an empty tensor's data buffer is sized to exactly zero bytes, so a claim
+of one stored entry is satisfied by an empty values buffer — and a component view over
+that buffer promises a consumer an element that does not exist.
 
 Negative strides are valid, and a layout whose lowest element offset is negative needs a
 `byte_offset` that starts past the reversed extent. An implementation that writes

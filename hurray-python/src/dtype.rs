@@ -22,7 +22,7 @@ use hurray_core::ElementType;
 use pyo3::sync::PyOnceLock;
 use std::collections::HashMap;
 
-use crate::errors::InvalidDescriptorError;
+use crate::errors::{BufferError, InvalidDescriptorError};
 
 /// Every `Dtype` singleton, keyed by wire tag.
 ///
@@ -345,6 +345,12 @@ impl Dtype {
 ///     pass
 ///
 /// assert hurray.ExtensionType(bit_width=24).buffer_size_bytes(10) == 30
+///
+/// # A count whose byte size no uint64 can name raises rather than saturating.
+/// try:
+///     hurray.buffer_size_bytes(hurray.float32, 1 << 62)
+/// except hurray.BufferError:
+///     pass
 /// ```
 #[pyfunction]
 pub fn buffer_size_bytes(dtype: &Dtype, count: u64) -> PyResult<u64> {
@@ -356,7 +362,16 @@ pub fn buffer_size_bytes(dtype: &Dtype, count: u64) -> PyResult<u64> {
              use hurray.ExtensionType(...).buffer_size_bytes(count)",
         ));
     }
-    Ok(hurray_core::buffer_size_bytes(dtype.inner, count))
+    // Checked, not saturating: this function answers "how many bytes?", and `2^64 - 1`
+    // is not the answer to a question whose answer is `2^64`. The Rust helper keeps its
+    // documented saturation for callers that want a bound; a Python caller gets the
+    // number or an exception.
+    hurray_core::buffer_size_bytes_checked(dtype.inner, u128::from(count)).ok_or_else(|| {
+        BufferError::new_err(format!(
+            "{count} elements of {} need more bytes than a uint64 byte_size can name",
+            dtype.name()
+        ))
+    })
 }
 
 // ── Name ↔ ElementType helpers ────────────────────────────────────────────────

@@ -177,18 +177,29 @@ impl Shape {
     /// // Scalar: product of empty sequence is 1.
     /// assert_eq!(Shape::scalar().element_count(), Some(1));
     ///
-    /// // Empty tensor: any zero dimension makes the count 0.
+    /// // Empty tensor: any zero dimension makes the count 0, wherever it sits and
+    /// // whatever the other dimensions would multiply to.
     /// assert_eq!(Shape::new(vec![3, 0, 5]).unwrap().element_count(), Some(0));
+    /// assert_eq!(
+    ///     Shape::new(vec![1 << 32, 1 << 32, 0]).unwrap().element_count(),
+    ///     Some(0)
+    /// );
     ///
     /// // Dynamic dimension: result is unknown.
     /// assert_eq!(Shape::new(vec![1, DYNAMIC, 768]).unwrap().element_count(), None);
     /// ```
     pub fn element_count(&self) -> Option<u64> {
+        if self.has_dynamic() {
+            return None;
+        }
+        // A zero dimension makes the product zero whatever the others are, and asking
+        // first makes the answer independent of their order: [2^32, 2^32, 0] is empty,
+        // and multiplying left to right overflows before it ever reaches the zero.
+        if self.is_empty_tensor() {
+            return Some(0);
+        }
         let mut product: u64 = 1;
         for &dim in &self.0 {
-            if dim == DYNAMIC {
-                return None;
-            }
             product = product.checked_mul(dim)?;
         }
         Some(product)

@@ -1291,22 +1291,56 @@ fn morton_shape_one_above_2_pow_32_bits_is_rejected() {
 // ── COO/CSR/CSC: nnz u64::MAX is structurally valid ──────────────────────────
 
 #[test]
-fn coo_nnz_u64_max_is_structurally_valid() {
-    // u64::MAX is a valid nnz value at the descriptor level.
+fn an_empty_sparse_tensor_can_store_nothing() {
+    // ADR-007 decision 6: element_count = 0 and nnz = 0 together. A claim of one stored
+    // entry over a shape with no coordinates is what let a zero-byte values buffer pass
+    // for a one-element view, since an empty tensor's data buffer is sized to zero.
+    for empty in [
+        shape(&[0, 2]),
+        shape(&[2, 0]),
+        shape(&[1 << 32, 1 << 32, 0]),
+    ] {
+        let claims_one = LayoutDescriptor::Coo(CooLayout::new(1, false));
+        assert!(
+            claims_one.validate_against_shape(&empty).is_err(),
+            "nnz = 1 over {:?}",
+            empty.dims()
+        );
+        let claims_none = LayoutDescriptor::Coo(CooLayout::new(0, false));
+        assert!(claims_none.validate_against_shape(&empty).is_ok());
+    }
+}
+
+#[test]
+fn coo_nnz_is_bounded_by_the_shape_not_by_the_field_width() {
+    // nnz is a uint64 and the field admits any value, but a stored entry occupies a
+    // coordinate and coo.md forbids storing one twice — so 10_000 coordinates cannot
+    // hold u64::MAX entries, and a reader must reject the claim (coo.md § Storage
+    // Invariants constraint 2, by pigeonhole, which needs no index data to see).
     let d = LayoutDescriptor::Coo(CooLayout::new(u64::MAX, false));
-    assert!(d.validate_against_shape(&shape(&[100, 100])).is_ok());
+    assert!(d.validate_against_shape(&shape(&[100, 100])).is_err());
+
+    // Up to and including one entry per coordinate is structurally valid.
+    let full = LayoutDescriptor::Coo(CooLayout::new(10_000, false));
+    assert!(full.validate_against_shape(&shape(&[100, 100])).is_ok());
+    let over = LayoutDescriptor::Coo(CooLayout::new(10_001, false));
+    assert!(over.validate_against_shape(&shape(&[100, 100])).is_err());
 }
 
 #[test]
-fn csr_nnz_u64_max_is_structurally_valid() {
+fn csr_nnz_is_bounded_by_the_shape() {
     let d = LayoutDescriptor::Csr(CsrLayout::new(u64::MAX));
-    assert!(d.validate_against_shape(&shape(&[50, 50])).is_ok());
+    assert!(d.validate_against_shape(&shape(&[50, 50])).is_err());
+    let full = LayoutDescriptor::Csr(CsrLayout::new(2_500));
+    assert!(full.validate_against_shape(&shape(&[50, 50])).is_ok());
 }
 
 #[test]
-fn csc_nnz_u64_max_is_structurally_valid() {
+fn csc_nnz_is_bounded_by_the_shape() {
     let d = LayoutDescriptor::Csc(CscLayout::new(u64::MAX));
-    assert!(d.validate_against_shape(&shape(&[50, 50])).is_ok());
+    assert!(d.validate_against_shape(&shape(&[50, 50])).is_err());
+    let full = LayoutDescriptor::Csc(CscLayout::new(2_500));
+    assert!(full.validate_against_shape(&shape(&[50, 50])).is_ok());
 }
 
 // ── Hilbert: tag passthrough and invariants via LayoutDescriptor wrapper ───────

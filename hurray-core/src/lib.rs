@@ -59,11 +59,13 @@ pub use shape::{Shape, DYNAMIC, MAX_RANK};
 /// - Other sub-byte types (`bit_width ∈ {1, 2, 4}`): `⌈N × bit_width / 8⌉`
 ///
 /// Uses 128-bit intermediate arithmetic, and **saturates at `u64::MAX`** when the
-/// requirement does not fit `uint64`. Saturation is the safe direction for the two things
-/// callers do with this number — allocate a buffer, or check one is large enough — because
-/// an unsatisfiable requirement fails both, where a wrapped one silently passes a buffer
-/// far too small. A caller that needs to tell "enormous" from "not representable" apart
-/// should use [`buffer_size_bytes_checked`].
+/// requirement does not fit `uint64`. Saturation is the better of two bad answers, not a
+/// safe one: it beats wrapping, which silently passes a buffer far too small, but a
+/// requirement reported as `u64::MAX` is indistinguishable from one that really is
+/// `u64::MAX`, so a buffer declaring that size compares equal to a requirement that was
+/// actually larger. Anything that decides whether a buffer is big enough, or how many
+/// bytes to allocate, should use [`buffer_size_bytes_checked`] instead; this function is
+/// for callers that want a bound and already know the size is reasonable.
 ///
 /// # Examples
 ///

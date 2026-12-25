@@ -566,7 +566,11 @@ def test_a_physical_extent_beyond_uint128_is_still_rejected():
     to a minimum of zero and accept the four-byte pool).
     """
     layout = hurray.BlockPagedLayout(
-        page_size=4, num_pages=1 << 62, paged_axis=0, num_seqs=1
+        page_size=4,
+        num_pages=1 << 62,
+        paged_axis=0,
+        num_seqs=1,
+        block_table_index_type="uint64",
     )
     with pytest.raises(hurray.BufferError) as exc:
         hurray.Tensor(
@@ -589,7 +593,7 @@ def test_an_extent_the_implementation_cannot_compute_is_refused():
     """
     with pytest.raises(hurray.BufferError) as exc:
         hurray.Tensor(bytes(3), hurray.uint8, [3], layout=hurray.StridedLayout([1 << 62]))
-    assert "cannot compute" in str(exc.value)
+    assert "cannot establish" in str(exc.value)
 
     # Same class, reached through a logical element count that overflows uint64.
     with pytest.raises(hurray.BufferError):
@@ -597,7 +601,11 @@ def test_an_extent_the_implementation_cannot_compute_is_refused():
 
 
 def test_a_zero_page_pool_states_a_real_requirement_of_zero():
-    """num_pages = 0 is a minimum of zero, which is a requirement and not an absence."""
+    """num_pages = 0 is a requirement of zero bytes, not the absence of a requirement.
+
+    The negative half is what distinguishes the two: were the pool reported as unstated,
+    a 16-byte buffer would pass as unchecked slack.
+    """
     layout = hurray.BlockPagedLayout(page_size=2, num_pages=0, paged_axis=0, num_seqs=0)
     t = hurray.Tensor(
         bytes(0),
@@ -607,6 +615,49 @@ def test_a_zero_page_pool_states_a_real_requirement_of_zero():
         aux_buffers=[bytes(0), struct.pack("I", 0)],
     )
     assert t.layout.num_pages == 0
+
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(16),
+            hurray.float32,
+            [0, 2, 2],
+            layout=layout,
+            aux_buffers=[bytes(0), struct.pack("I", 0)],
+        )
+    assert "exactly 0 for an empty tensor" in str(exc.value)
+
+
+def test_an_unresolved_dimension_is_not_an_enormous_one():
+    """DYNAMIC is 0xFFFF...FFFF on the wire, and multiplying it in reports a requirement
+    no buffer could ever meet — where the truth is that the extent is not known yet."""
+    layout = hurray.BlockPagedLayout(page_size=2, num_pages=1, paged_axis=0, num_seqs=1)
+    t = hurray.Tensor(
+        bytes(8),
+        hurray.float32,
+        [1, None, 1],
+        layout=layout,
+        aux_buffers=[struct.pack("<I", 0), struct.pack("<2I", 0, 1)],
+    )
+    assert t.shape == (1, None, 1)
+
+    # Resolved to 1, the same eight bytes are exactly the pool: 1 page x 2 slots x 4.
+    assert hurray.Tensor(
+        bytes(8),
+        hurray.float32,
+        [1, 1, 1],
+        layout=layout,
+        aux_buffers=[struct.pack("<I", 0), struct.pack("<2I", 0, 1)],
+    ).shape == (1, 1, 1)
+
+    # Resolved to 2, eight bytes is half of what the pool needs.
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(
+            bytes(8),
+            hurray.float32,
+            [1, 2, 1],
+            layout=layout,
+            aux_buffers=[struct.pack("<I", 0), struct.pack("<2I", 0, 1)],
+        )
 
 
 # ── The storage width comes from the extension section (issue #340) ───────────
@@ -698,6 +749,105 @@ def test_a_broadcast_tensor_is_sized_by_its_physical_extent():
         bytes(16), hurray.float32, [3, 4], layout=hurray.StridedLayout([0, 1])
     )
     assert t.shape == (3, 4)
+
+
+# ── A sparse layout cannot store what the shape cannot hold (#347) ────────────
+
+
+def test_an_empty_sparse_tensor_cannot_claim_a_stored_entry():
+    """An empty tensor has no coordinates, so nnz MUST be 0 (ADR-007 decision 6).
+
+    The buffer-size rules cannot catch this on their own: an empty tensor's data buffer
+    is sized to exactly zero bytes, so `nnz = 1` was satisfied by an empty values buffer
+    and `t.values` handed out a one-element view of nothing.
+    """
+    for layout, aux in (
+        (hurray.CooLayout(nnz=1), [struct.pack("<2Q", 0, 0)]),
+        (hurray.CsrLayout(nnz=1), [struct.pack("<Q", 0), struct.pack("<Q", 0)]),
+        (hurray.CscLayout(nnz=1), [struct.pack("<Q", 0), struct.pack("<Q", 0)]),
+    ):
+        with pytest.raises(hurray.InvalidDescriptorError) as exc:
+            hurray.Tensor(b"", hurray.float32, [0, 2], layout=layout, aux_buffers=aux)
+        assert "stored entr" in str(exc.value)
+
+        # A four-byte values buffer does not rescue it either: the shape, not the
+        # buffer, is what makes the claim impossible.
+        with pytest.raises(hurray.InvalidDescriptorError):
+            hurray.Tensor(
+                struct.pack("f", 1.0),
+                hurray.float32,
+                [0, 2],
+                layout=layout,
+                aux_buffers=aux,
+            )
+
+
+def test_an_empty_sparse_tensor_with_no_stored_entries_is_valid():
+    t = hurray.Tensor(
+        b"", hurray.float32, [0, 2], layout=hurray.CooLayout(nnz=0), aux_buffers=[b""]
+    )
+    assert t.shape == (0, 2) and t.nnz == 0
+
+
+def test_nnz_cannot_exceed_the_coordinates_the_shape_offers():
+    """coo.md forbids duplicate coordinates, so five entries need five places."""
+    with pytest.raises(hurray.InvalidDescriptorError) as exc:
+        hurray.Tensor(
+            struct.pack("5f", *range(5)),
+            hurray.float32,
+            [2, 2],
+            layout=hurray.CooLayout(nnz=5),
+            aux_buffers=[struct.pack("<10Q", *range(10))],
+        )
+    assert "coordinate" in str(exc.value)
+
+    # One entry per coordinate is the boundary, and it is valid.
+    t = hurray.Tensor(
+        struct.pack("4f", *range(4)),
+        hurray.float32,
+        [2, 2],
+        layout=hurray.CooLayout(nnz=4),
+        aux_buffers=[struct.pack("<8Q", *range(8))],
+    )
+    assert t.nnz == 4
+
+
+# ── An extent the spec does not state is not a smaller extent (#289, #291) ────
+
+
+def test_a_tiled_grid_whose_extent_is_unstated_is_refused():
+    """A strided tile grid addresses positions no logical element count predicts.
+
+    `outer_strides = [4, 1]` over [3, 3] in 2x2 tiles puts logical [2, 2] at element
+    offset 20 — byte 80 — so reading it needs 84 bytes where the element count implies
+    36. The specification states no buffer extent for this descriptor (#289), and the
+    logical count is not a floor that can stand in for one.
+    """
+    layout = hurray.TiledLayout([2, 2], outer_layout="strided", outer_strides=[4, 1])
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(bytes(64), hurray.float32, [3, 3], layout=layout)
+    assert "cannot establish" in str(exc.value)
+
+    # Nor does more storage help: the extent is unknown, not merely larger.
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(bytes(4096), hurray.float32, [3, 3], layout=layout)
+
+
+def test_a_tiled_grid_reaching_before_the_buffer_is_refused():
+    """A negative outer stride puts tile [1, 0] one element before the origin."""
+    layout = hurray.TiledLayout([1, 1], outer_layout="strided", outer_strides=[-1, 1])
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(bytes(16), hurray.float32, [2, 2], layout=layout)
+
+
+def test_an_ordinary_tiled_layout_is_undisturbed():
+    """The control: a tile grid the specification does size, which still validates."""
+    t = hurray.Tensor(
+        bytes(320), hurray.float32, [6, 8], layout=hurray.TiledLayout([4, 5])
+    )
+    assert t.shape == (6, 8)
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(bytes(192), hurray.float32, [6, 8], layout=hurray.TiledLayout([4, 5]))
 
 
 # ── Composite authoring ───────────────────────────────────────────────────────

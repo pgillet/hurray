@@ -323,6 +323,37 @@ empty_batch = hurray.Tensor(
 assert empty_batch.shape == (0, 2, 2)
 ```
 
+## A sparse layout cannot store more than the shape can hold
+
+`nnz` counts stored entries, each of which occupies a logical coordinate — and `coo.md`
+forbids storing one coordinate twice. So `nnz` is bounded by the shape's coordinate count,
+and an **empty** tensor can store nothing at all. That bound follows from the descriptor
+alone, and the buffer-size rules cannot stand in for it: an empty tensor's data buffer is
+sized to exactly zero bytes, so `nnz = 1` over an empty shape would be satisfied by an
+empty values buffer — and `t.values` would hand a consumer a one-element view of nothing.
+
+```python
+import struct
+
+import hurray
+
+try:
+    hurray.Tensor(
+        b"", hurray.float32, [0, 2],
+        layout=hurray.CooLayout(nnz=1),
+        aux_buffers=[struct.pack("<2Q", 0, 0)],
+    )
+    raise AssertionError("expected a rejection")
+except hurray.InvalidDescriptorError as e:
+    assert "stored entr" in str(e)
+    print(e)
+
+# Empty and storing nothing is the valid form.
+assert hurray.Tensor(
+    b"", hurray.float32, [0, 2], layout=hurray.CooLayout(nnz=0), aux_buffers=[b""]
+).nnz == 0
+```
+
 ## What is not checked, and why
 
 Three holes, each for a reason that is not an oversight:
@@ -330,6 +361,7 @@ Three holes, each for a reason that is not an oversight:
 | Not checked | Why |
 |---|---|
 | A buffer whose length lives in the data — a CSF interior level, a block table whose length is `seq_ptr[num_seqs]` | The descriptor does not state it. A validator that guessed would be inventing a promise the producer never made. (A COO index array is *not* one of these: `nnz × rank × 8` is stated, and is checked.) |
+| A buffer whose extent the **specification** does not state — a strided tile grid, unequal `morton_bits` | Nothing is accepted here either: the descriptor is **refused**. Its addressing formula still places elements, so a size cannot be waved through on the grounds that the extent is unclear (issues #289, #291). |
 | Any buffer of a private or unknown layout | Nothing in such a descriptor says how many buffers it needs or how large they are; only its definer knows. |
 | The payload of a private quantization scheme (`0xF0`–`0xFE`) | `quantization.md` § Extension Schemes puts that format out of band by design, so its parameter indices are not readable here. Its bytes travel unexamined rather than being rejected. |
 
@@ -353,7 +385,7 @@ try:
     hurray.Tensor(bytes(3), hurray.uint8, [3], layout=hurray.StridedLayout([1 << 62]))
     raise AssertionError("expected a rejection")
 except hurray.BufferError as e:
-    assert "cannot compute" in str(e)
+    assert "cannot establish" in str(e)
     print(e)
 ```
 

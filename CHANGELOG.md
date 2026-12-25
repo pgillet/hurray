@@ -929,11 +929,36 @@ workspace share one version and are released together.
   bound, which `data-model.md` § Empty Tensors requires: size `0`, and "no unused storage
   that a layout does not itself require". Emptiness is read from the shape directly rather
   than from an element count, which is a product: `[2^32, 2^32, 0]` is empty, and its
-  product overflows `uint64` before it reaches the zero. The exception it names is the one case where that
+  product overflows `uint64` before it reaches the zero. Exactness never *lowers* a
+  requirement the layout already stated, which is the other half of the sparse rule below.
+
+  Where the **specification** states no extent for a descriptor whose addressing formula
+  still places elements — a strided tile grid, a recursive tiling that does not divide its
+  parent, unequal `morton_bits` ([#289](https://github.com/pgillet/hurray/issues/289),
+  [#291](https://github.com/pgillet/hurray/issues/291)) — the descriptor is now **refused**
+  rather than measured against its logical element count. That count is not a floor for
+  such a layout: a tile grid with `outer_strides = [4, 1]` over `[3, 3]` addresses byte 80
+  where the element count implies 36 bytes in total, and a negative outer stride reaches
+  before the buffer entirely. An unresolved specification question is a reason to refuse a
+  descriptor, not a reason to accept a buffer known to be too small. The exception it names is the one case where that
   number is not zero — a block-paged `page_pool` is a function of `num_pages` and
   `page_size` rather than of `shape[0]`, so it survives a batch holding no sequences and
   must then be satisfied exactly. `docs/impl/python-bindings.md` now scopes its own
   over-sized-buffers permission accordingly, which is the contradiction the issue surfaced.
+
+- **`hurray-core`: a sparse layout could declare more stored entries than the shape has
+  coordinates** ([#347](https://github.com/pgillet/hurray/issues/347)). `nnz` counts stored
+  entries, each occupying a logical coordinate, and `layouts/coo.md` § Storage Invariants
+  forbids storing one coordinate twice — so `nnz` is bounded by the shape's coordinate
+  count by pigeonhole, which needs none of the index data to see, and is `0` for an empty
+  tensor (ADR-007 decision 6). `validate_against_shape` now enforces both.
+
+  This is what the buffer-size rules could not reach. An empty tensor's data buffer is
+  sized to exactly zero bytes, so a COO descriptor claiming one stored entry was satisfied
+  by an **empty** values buffer — and `Tensor.values` then handed out a one-element
+  `float32` view backed by no bytes at all, which a DLPack consumer would read. Three of
+  `hurray-core`'s own tests asserted that `nnz = u64::MAX` over a 100×100 shape was
+  structurally valid; they now assert the bound that makes it impossible.
 
 - **`hurray-python`: an overflowing size computation disabled the check it was making**
   ([#332](https://github.com/pgillet/hurray/issues/332), external review of PR #330 § 4.2).
@@ -983,6 +1008,29 @@ workspace share one version and are released together.
   `hurray.BufferError` for a count beyond `uint64`, a byte size beyond `uint64`, and a size
   no `Vec` can hold. A size the machine merely does not have still aborts, which is
   [#346](https://github.com/pgillet/hurray/issues/346).
+
+  `arange`, `linspace` and `eye` derive their own element counts rather than taking a
+  shape, and each multiplied that count by an element width with no check at all:
+  `hurray.eye(1, 2^62, k=-1)` wrapped to a zero-length buffer in a release build and then
+  built a **non-empty** tensor over no bytes, because the negative diagonal wrote nothing.
+  All three are checked now. So are the public size queries: `hurray.buffer_size_bytes`
+  and `ExtensionType.buffer_size_bytes` return the exact size or raise, where they used to
+  answer `2^64 - 1` to a question whose answer is `2^64`. The Rust helper keeps its
+  documented saturation — and its doc comment no longer claims that saturation is *safe*
+  for sizing a buffer, since a buffer declaring `u64::MAX` compares equal to a saturated
+  requirement that was really larger.
+
+- **`hurray-core`: `Shape::element_count` depended on dimension order**. `[2^32, 2^32, 0]`
+  is empty and its count is `0`, but multiplying left to right overflowed `uint64` before
+  reaching the zero and returned `None` — so `Tensor.size` reported "unknown" for a
+  statically empty tensor, and the new allocation guard rejected `hurray.zeros` of a shape
+  needing no allocation. A zero dimension is now answered before the product is taken.
+
+- **`hurray-core`: a quantized axis could be a dynamic dimension**. Every axis-bearing
+  scheme requires `shape[axis]` to be resolved, since the parameter count is a function of
+  it (`per-channel-affine.md` § Validity Constraints and the same line in
+  `per-block-affine.md`, `nf4.md`, `mxfp.md`). A descriptor quantizing along an unresolved
+  axis was accepted. A dynamic dimension the scheme does *not* quantize remains valid.
 
 - **`hurray-transcode`: a per-block affine or NF4 tensor with a partial trailing block
   converts** ([#318](https://github.com/pgillet/hurray/issues/318)). The crate refused one

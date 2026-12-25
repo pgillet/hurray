@@ -180,6 +180,16 @@ fn allocation(element_type: ElementType, shape: &Shape, what: &str) -> PyResult<
              count nor its buffer size can be named"
         ))
     })?;
+    Ok((n, allocation_bytes(element_type, n, what)?))
+}
+
+/// The buffer size for `n` elements of `element_type`, or a Python error.
+///
+/// The half of [`allocation`] that `arange`, `linspace` and `eye` need: they derive their
+/// own element count rather than taking a shape, and each of them used to multiply that
+/// count by an element width with no check at all — wrapping to a short buffer in release,
+/// panicking in debug, and in one case building a non-empty tensor over zero bytes.
+fn allocation_bytes(element_type: ElementType, n: u64, what: &str) -> PyResult<usize> {
     let bytes =
         hurray_core::buffer_size_bytes_checked(element_type, u128::from(n)).ok_or_else(|| {
             BufferError::new_err(format!(
@@ -198,7 +208,7 @@ fn allocation(element_type: ElementType, shape: &Shape, what: &str) -> PyResult<
                  own instead"
             ))
         })?;
-    Ok((n, cap))
+    Ok(cap)
 }
 
 // ── Buffer fill helpers ────────────────────────────────────────────────────────
@@ -773,8 +783,7 @@ pub fn arange(
         ));
     }
 
-    let elem_bytes = buffer_size_bytes(et, 1) as usize;
-    let mut buf = Vec::with_capacity(n as usize * elem_bytes);
+    let mut buf = Vec::with_capacity(allocation_bytes(et, n, "hurray.arange()")?);
     for i in 0..n {
         let v = eff_start + i as f64 * eff_step;
         buf.extend_from_slice(&f64_to_bytes(v, et));
@@ -826,7 +835,7 @@ pub fn linspace(
     let (dtag, mc) = resolve_device(device)?;
 
     let elem_bytes = buffer_size_bytes(et, 1) as usize;
-    let mut buf = Vec::with_capacity(n as usize * elem_bytes);
+    let mut buf = Vec::with_capacity(allocation_bytes(et, n, "hurray.linspace()")?);
 
     if n == 0 {
         // empty tensor
@@ -900,19 +909,21 @@ pub fn eye(
         .map_err(|e| InvalidDescriptorError::new_err(format!("eye shape error: {e}")))?;
 
     let buf = if et == ElementType::Bool {
-        fill_eye_bool(rows, cols, k)
+        fill_eye_bool(rows, cols, k)?
     } else {
-        fill_eye(rows, cols, k, et)
+        fill_eye(rows, cols, k, et)?
     };
 
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
 
 /// Fill an eye buffer for non-Bool types.
-fn fill_eye(n_rows: u64, n_cols: u64, k: i64, et: ElementType) -> Vec<u8> {
-    let n_elements = n_rows * n_cols;
+fn fill_eye(n_rows: u64, n_cols: u64, k: i64, et: ElementType) -> PyResult<Vec<u8>> {
+    let n_elements = n_rows
+        .checked_mul(n_cols)
+        .ok_or_else(|| BufferError::new_err("hurray.eye(): rows * cols exceeds uint64"))?;
     let elem_bytes = buffer_size_bytes(et, 1) as usize;
-    let mut buf = vec![0u8; n_elements as usize * elem_bytes];
+    let mut buf = vec![0u8; allocation_bytes(et, n_elements, "hurray.eye()")?];
     let one = one_bytes(et);
 
     for i in 0..n_rows {
@@ -923,13 +934,15 @@ fn fill_eye(n_rows: u64, n_cols: u64, k: i64, et: ElementType) -> Vec<u8> {
             buf[byte_offset..byte_offset + elem_bytes].copy_from_slice(one);
         }
     }
-    buf
+    Ok(buf)
 }
 
 /// Fill an eye buffer for Bool type (LSB-first bit packing, padding bits = 0).
-fn fill_eye_bool(n_rows: u64, n_cols: u64, k: i64) -> Vec<u8> {
-    let n_elements = n_rows * n_cols;
-    let buf_size = buffer_size_bytes(ElementType::Bool, n_elements) as usize;
+fn fill_eye_bool(n_rows: u64, n_cols: u64, k: i64) -> PyResult<Vec<u8>> {
+    let n_elements = n_rows
+        .checked_mul(n_cols)
+        .ok_or_else(|| BufferError::new_err("hurray.eye(): rows * cols exceeds uint64"))?;
+    let buf_size = allocation_bytes(ElementType::Bool, n_elements, "hurray.eye()")?;
     let mut buf = vec![0u8; buf_size];
 
     for i in 0..n_rows {
@@ -942,7 +955,7 @@ fn fill_eye_bool(n_rows: u64, n_cols: u64, k: i64) -> Vec<u8> {
             buf[byte_idx] |= 1u8 << bit_pos; // LSB-first
         }
     }
-    buf
+    Ok(buf)
 }
 
 /// Convert an object to a `hurray.Tensor`.

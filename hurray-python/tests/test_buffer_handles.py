@@ -314,6 +314,57 @@ def test_an_allocation_beyond_uint64_raises_rather_than_aborting():
         assert "uint64" in str(exc.value) or "allocate" in str(exc.value)
 
 
+def test_a_statically_empty_shape_still_allocates_nothing_and_succeeds():
+    """A zero dimension makes the count zero wherever it sits — including after
+    dimensions whose product overflows uint64, which is where the guard first looked
+    like an overflow and rejected a tensor needing no allocation at all."""
+    for shape in ([0, 1 << 32, 1 << 32], [1 << 32, 0, 1 << 32], [1 << 32, 1 << 32, 0]):
+        for build in (
+            lambda s=shape: hurray.zeros(s, dtype=hurray.float32),
+            lambda s=shape: hurray.ones(s, dtype=hurray.float32),
+            lambda s=shape: hurray.empty(s, dtype=hurray.float32),
+            lambda s=shape: hurray.full(s, 1.0, dtype=hurray.float32),
+        ):
+            t = build()
+            assert t.shape == tuple(shape)
+            assert t.size == 0
+            assert t.buffer_handles[0].byte_size == 0
+
+    # And the direct constructor agrees with them.
+    assert hurray.Tensor(b"", hurray.float32, [1 << 32, 1 << 32, 0]).size == 0
+
+
+def test_the_other_allocating_constructors_are_checked_too():
+    """arange, linspace and eye derive their own counts and multiplied them unchecked."""
+    with pytest.raises(hurray.BufferError):
+        hurray.arange(0, 1 << 62, dtype=hurray.float32)
+    with pytest.raises(hurray.BufferError):
+        hurray.linspace(0.0, 1.0, 1 << 61, dtype=hurray.float32)
+    with pytest.raises(hurray.BufferError):
+        # Wrapped to a zero-length buffer in release, and the k=-1 diagonal wrote
+        # nothing, so a non-empty tensor was built over no bytes at all.
+        hurray.eye(1, 1 << 62, k=-1, dtype=hurray.float32)
+    with pytest.raises(hurray.BufferError):
+        hurray.eye(1 << 32, 1 << 32, dtype=hurray.float32)
+
+    # The ordinary cases still work.
+    assert hurray.arange(0, 4, dtype=hurray.float32).size == 4
+    assert hurray.linspace(0.0, 1.0, 5, dtype=hurray.float32).size == 5
+    assert hurray.eye(3, dtype=hurray.float32).shape == (3, 3)
+
+
+def test_the_public_size_queries_are_exact_or_raise():
+    """A function answering "how many bytes?" must not answer 2^64 - 1 when it is 2^64."""
+    assert hurray.buffer_size_bytes(hurray.float32, 60) == 240
+    with pytest.raises(hurray.BufferError):
+        hurray.buffer_size_bytes(hurray.float32, 1 << 62)
+
+    ext = hurray.ExtensionType(bit_width=24)
+    assert ext.buffer_size_bytes(10) == 30
+    with pytest.raises(hurray.BufferError):
+        ext.buffer_size_bytes(1 << 63)
+
+
 def test_an_element_count_beyond_uint64_raises_rather_than_allocating_nothing():
     """A shape whose product overflows was read as zero elements and silently built."""
     with pytest.raises(hurray.BufferError) as exc:

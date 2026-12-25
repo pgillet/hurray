@@ -130,10 +130,12 @@ pub(crate) fn validate_layout(
             }
             Minimum::Indeterminate => {
                 return Err(BufferError::new_err(format!(
-                    "buffer {index} ({}) has a size this {} layout determines, but one this \
-                     implementation cannot compute: the addressing arithmetic leaves the range \
-                     it is carried in. The descriptor is refused rather than accepted \
-                     unchecked (issue #343)",
+                    "buffer {index} ({}) has a size this {} layout determines and this \
+                     implementation cannot establish — either the addressing arithmetic \
+                     leaves the range it is carried in (issue #343), or the specification \
+                     states no extent for this descriptor while its addressing formula \
+                     still places elements (issues #289, #291). Refused rather than \
+                     accepted unchecked",
                     buffer_role(layout, index),
                     layout_name(layout),
                 )));
@@ -285,13 +287,13 @@ fn buffer_minimums(
                 Ok(Some(n)) => vec![bytes(u128::from(n))],
                 // The spec itself states no extent for this descriptor — a strided tile
                 // grid, a recursive tiling that does not divide its parent, unequal
-                // morton_bits (issues #289, #291). The logical element count is then the
-                // only bound available, and it is stated as what it is: a floor this
-                // implementation can defend, not the layout's physical extent.
-                Ok(None) => vec![match shape.element_count() {
-                    Some(n) => bytes(u128::from(n)),
-                    None => Minimum::Unstated,
-                }],
+                // morton_bits (issues #289, #291) — and its addressing formula still
+                // places elements this implementation cannot bound. The logical element
+                // count is NOT a defensible floor for these: a strided tile grid with
+                // `outer_strides = [4, 1]` over [3, 3] reaches byte 84 of a buffer the
+                // element count would size at 36. Refused, as an implementation limit,
+                // until those issues settle what the extent is.
+                Ok(None) => vec![Minimum::Indeterminate],
                 // A dynamic dimension is the one error that is genuinely "not yet": the
                 // extent is unknowable until it resolves, by design.
                 Err(hurray_core::Error::DynamicDimInIndexing { .. }) => vec![Minimum::Unstated],
@@ -406,7 +408,14 @@ fn buffer_minimums(
                     Minimum::Exactly(extent)
                 }
                 (LayoutDescriptor::BlockPaged(_), other) => other,
-                _ => Minimum::Exactly(0),
+                // Exactness MUST NOT weaken a requirement the layout already stated. A
+                // sparse layout claiming stored entries over an empty shape states a
+                // non-zero one, and replacing it with zero accepted an empty values
+                // buffer for a one-element view. Core rejects that descriptor outright
+                // (`validate_against_shape`); this arm is what makes the override
+                // incapable of causing it in the first place.
+                (_, Minimum::AtLeast(0)) | (_, Minimum::Unstated) => Minimum::Exactly(0),
+                (_, other) => other,
             };
         }
     }

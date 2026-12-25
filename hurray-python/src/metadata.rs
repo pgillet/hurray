@@ -7,7 +7,7 @@ use pyo3::types::{PyModule, PyTuple};
 use hurray_core::descriptor::ExtensionTypeDescriptor as CoreExtType;
 use hurray_core::{ShardDescriptor as CoreShard, Statistics as CoreStats, StatisticsMask};
 
-use crate::errors::InvalidDescriptorError;
+use crate::errors::{BufferError, InvalidDescriptorError};
 
 // ── Statistics ────────────────────────────────────────────────────────────────
 
@@ -723,9 +723,23 @@ impl ExtensionType {
     /// assert hurray.ExtensionType(bit_width=24).buffer_size_bytes(10) == 30
     /// assert hurray.ExtensionType(bit_width=4).buffer_size_bytes(7) == 4   # ceil(7 / 2)
     /// assert hurray.ExtensionType(bit_width=4).buffer_size_bytes(0) == 0
+    ///
+    /// # A size no uint64 byte_size can name raises rather than saturating.
+    /// try:
+    ///     hurray.ExtensionType(bit_width=24).buffer_size_bytes(1 << 63)
+    /// except hurray.BufferError:
+    ///     pass
     /// ```
-    pub fn buffer_size_bytes(&self, element_count: u64) -> u64 {
-        self.inner.buffer_size_bytes(element_count)
+    pub fn buffer_size_bytes(&self, element_count: u64) -> PyResult<u64> {
+        self.inner
+            .buffer_size_bytes_checked(u128::from(element_count))
+            .ok_or_else(|| {
+                BufferError::new_err(format!(
+                    "{element_count} elements of a {}-bit type need more bytes than a \
+                     uint64 byte_size can name",
+                    self.inner.bit_width
+                ))
+            })
     }
 
     pub fn __repr__(&self) -> String {
