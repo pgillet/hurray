@@ -177,10 +177,14 @@ impl ExtensionTypeDescriptor {
     pub fn buffer_size_bytes(&self, element_count: u64) -> u64 {
         if self.bit_width >= 8 {
             // Whole-byte type: packing_factor is 1, so the width divides exactly.
-            element_count * (self.bit_width as u64 / 8)
+            // Saturating, like the generic `buffer_size_bytes`: a declared bit_width is a
+            // uint32, so the product leaves uint64 long before the element count does, and
+            // a wrapped size would understate a buffer requirement rather than fail it.
+            let bytes = u128::from(element_count) * u128::from(self.bit_width / 8);
+            bytes.try_into().unwrap_or(u64::MAX)
         } else {
             // Sub-byte: the packing rule guarantees packing_factor elements per byte.
-            element_count.div_ceil(self.packing_factor as u64)
+            element_count.div_ceil(u64::from(self.packing_factor))
         }
     }
 

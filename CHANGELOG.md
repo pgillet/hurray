@@ -852,6 +852,77 @@ workspace share one version and are released together.
 
 ### Fixed
 
+- **`hurray-core` accepted a buffer table shorter than its layout requires**
+  ([#329](https://github.com/pgillet/hurray/issues/329)). `LayoutDescriptor::buffer_count()`
+  has always reported what each layout needs — 2 for COO, 3 for CSR, CSC and block-paged,
+  `2 * rank + 1` for CSF — and nothing compared it against the table actually supplied. A
+  block-paged descriptor carrying one buffer constructed and encoded cleanly, and a
+  consumer that indexed buffer 1 for its block table, as `block-paged.md` § Buffer Table
+  entitles it to, read out of bounds. `TensorDescriptor::new` now rejects a short table
+  with the new `Error::BufferTableTooSmall`, and so does `decode`, which routes through the
+  same seam — which matters because every field of `TensorDescriptor` is public, so a
+  producer can build a short table without passing through either. The bound is a
+  **minimum**: quantization parameters occupy the entries above the layout's own.
+
+  The same seam gained the other half of `quantization.md` § Buffer Table Placement Rules
+  1–2, raised by the external review of PR #330. Core knew only that a parameter index must
+  not alias the *data* buffer; it did not know that a CSR layout owns indices 1 and 2 as
+  well, so a `scale_buffer_index` of `2` designated the row-pointer array as scales — and a
+  `uint64` row pointer read as a `float32` scale is an ordinary finite number, so nothing
+  downstream would notice. New `Error::QuantizationBufferAliasesLayout`. With it,
+  `block-paged.md` § Paged-Axis Quantization Parameters rule 1.1 — per-tensor affine
+  carries its parameters inline, so a paged tensor using it has exactly three buffers — is
+  enforced for the first time; ADR-046 recorded it as deliberately unenforced for want of
+  this mechanism.
+
+  Consequently a quantization section whose scheme tag this crate **knows** is now decoded
+  at construction for every layout, not only the paged one, and a malformed or truncated
+  section is rejected there rather than stored. A **private** tag (`0xF0`–`0xFE`) is not
+  decoded and not rejected: `quantization.md` § Extension Schemes puts that payload out of
+  band, so no placement rule can be evaluated for it and its bytes travel unexamined.
+
+- **`hurray-python`: a padded layout's buffer was sized by its logical element count**
+  ([#340](https://github.com/pgillet/hurray/issues/340)). Tier 3 of the binding's layout
+  validation put six layouts in one arm and sized them all by `shape.element_count()`,
+  which is true of row-major and column-major and false of the other four: a tiled layout
+  stores whole tiles including boundary padding, a Morton layout its whole
+  `2^Σ morton_bits` cube, a strided layout the span its strides reach. A Morton `[3, 3]`
+  tensor with two bits per dimension was accepted with 36 bytes though its own code for
+  logical `[2, 2]` is 12 — a read starting at byte 48. `hurray_core::LayoutDescriptor::buffer_element_count`
+  already computed every one of these correctly and was simply not called; it is now.
+
+  An **empty** tensor's data buffer is also checked for equality rather than as a lower
+  bound, which `data-model.md` § Empty Tensors requires: size `0`, and "no unused storage
+  that a layout does not itself require". The exception it names is the one case where that
+  number is not zero — a block-paged `page_pool` is a function of `num_pages` and
+  `page_size` rather than of `shape[0]`, so it survives a batch holding no sequences and
+  must then be satisfied exactly. `docs/impl/python-bindings.md` now scopes its own
+  over-sized-buffers permission accordingly, which is the contradiction the issue surfaced.
+
+- **`hurray-python`: an overflowing size computation disabled the check it was making**
+  ([#332](https://github.com/pgillet/hurray/issues/332), external review of PR #330 § 4.2).
+  The per-buffer minimum was an `Option<u64>` in which `None` meant two different things —
+  *this layout states no size for this buffer*, which is legitimate for a COO index array
+  whose length is data, and *the arithmetic overflowed* — and the Tier 3 loop skipped both.
+  The more extreme the descriptor, the less it was validated: a block-paged pool of `2^61`
+  pages × 8 slots received no size check at all, though its `uint4` requirement of `2^63`
+  bytes is one a `uint64 byte_size` names comfortably. The minimum is now a four-way
+  `Minimum` — unstated, a bound (`0` included, as a real requirement rather than an absent
+  one), and *unsatisfiable*, for a requirement beyond `uint64` that no buffer table can
+  ever declare — computed in `uint128` and narrowed once at the end.
+
+- **`hurray_core::buffer_size_bytes` overflowed on whole-byte types**, having documented
+  that it does not. The `bit_width >= 8` branch multiplied in `uint64` while the doc comment
+  promised "128-bit intermediate arithmetic to avoid overflow for large `element_count`" —
+  so `float32` over `2^62` elements panicked in a debug build and wrapped in a release one,
+  understating a buffer requirement by `2^64` bytes. Both the generic function and
+  `ExtensionTypeDescriptor::buffer_size_bytes` now compute in `uint128` and **saturate**,
+  which is the safe direction for allocating a buffer or checking one, and the new
+  `buffer_size_bytes_checked` reports the overflow instead for callers that must tell
+  "enormous" from "not representable" — the distinction `hurray-python`'s validator needs.
+  It takes the count as `uint128`, because a count that overflowed a `uint64` intermediate
+  can still have a byte size `uint64` holds.
+
 - **`hurray-transcode`: a per-block affine or NF4 tensor with a partial trailing block
   converts** ([#318](https://github.com/pgillet/hurray/issues/318)). The crate refused one
   while the specification left the padding's position open; `per-block-affine.md § Partial

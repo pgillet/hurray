@@ -746,7 +746,7 @@ constructor MUST check three tiers:
 |---|---|---|
 | Shape | rank and shape constraints (CSR rank 2, CSF rank ≥ 3, `len(strides) == rank`, …) | `hurray.InvalidDescriptorError` |
 | Buffer count | supplied buffers ≥ the layout's required count; quantization buffer indices fall beyond them | `hurray.InvalidDescriptorError` |
-| Buffer size | each buffer at least as large as the layout's parameters imply | `hurray.BufferError` |
+| Buffer size | each buffer as large as the layout's parameters imply | `hurray.BufferError` |
 
 A layout MUST NOT be inferred from the buffers, and the buffers MUST NOT be
 reinterpreted to fit the layout. `CooLayout(nnz=4)` supplied with a two-element values
@@ -754,6 +754,22 @@ buffer MUST raise: the descriptor MUST NOT be silently corrected to `nnz=2`, and
 NOT be accepted as given, since it would encode and decode cleanly and hand the
 consumer an out-of-bounds read. Over-sized buffers MUST be permitted; alignment and
 padding slack are legitimate.
+
+The size a layout's parameters imply is its **physical storage extent**, not the tensor's
+element count: a tiled layout stores whole tiles including boundary padding
+(`layouts/tiled.md` § Boundary Padding) and a Morton layout the whole `2^Σ morton_bits`
+cube (`layouts/morton.md` § Buffer Size). Checking the element count instead admits
+exactly the out-of-bounds read this tier exists to prevent, since a logical index inside
+the shape can address a slot beyond the smaller number.
+
+The permission for over-sized buffers has one exception, and it is not this tier's to
+soften: `data-model.md` § Empty Tensors requires an **empty** tensor's data buffer to be
+`0` bytes, or — where the layout defines a physical extent that remains applicable to a
+logically empty tensor, as a block-paged `page_pool` does — to satisfy that extent
+*exactly*. For an empty tensor the data buffer's size is therefore checked for equality
+rather than as a lower bound, and a `hurray.BufferError` MUST say which of the two rules
+applies. Every other buffer of an empty tensor, and every buffer of a non-empty one,
+keeps the lower-bound reading above.
 
 Consequently `nnz` MUST be a required argument on the sparse layout constructors.
 Inference belongs to the array-shaped constructors — `hurray.sparse_coo`,

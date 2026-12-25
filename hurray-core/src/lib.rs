@@ -58,7 +58,12 @@ pub use shape::{Shape, DYNAMIC, MAX_RANK};
 /// - 6-bit types (`float6_e2m3`, `float6_e3m2`): `⌈N / 4⌉ × 3`
 /// - Other sub-byte types (`bit_width ∈ {1, 2, 4}`): `⌈N × bit_width / 8⌉`
 ///
-/// Uses 128-bit intermediate arithmetic to avoid overflow for large `element_count`.
+/// Uses 128-bit intermediate arithmetic, and **saturates at `u64::MAX`** when the
+/// requirement does not fit `uint64`. Saturation is the safe direction for the two things
+/// callers do with this number — allocate a buffer, or check one is large enough — because
+/// an unsatisfiable requirement fails both, where a wrapped one silently passes a buffer
+/// far too small. A caller that needs to tell "enormous" from "not representable" apart
+/// should use [`buffer_size_bytes_checked`].
 ///
 /// # Examples
 ///
@@ -81,7 +86,60 @@ pub use shape::{Shape, DYNAMIC, MAX_RANK};
 /// assert_eq!(buffer_size_bytes(ElementType::Float32, 0), 0);
 /// ```
 pub fn buffer_size_bytes(ty: ElementType, element_count: u64) -> u64 {
-    let bits = ty.bit_width() as u64;
+    buffer_size_bytes_u128(ty, u128::from(element_count))
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+/// Returns the minimum buffer size in bytes for `element_count` elements, or `None`
+/// when that size does not fit `uint64`.
+///
+/// Same formulas as [`buffer_size_bytes`], which saturates where this reports the
+/// overflow. The distinction matters to a validator: a requirement beyond `uint64` is a
+/// descriptor no buffer table can ever satisfy — the wire's `byte_size` field cannot even
+/// name it — and saying so is more useful than returning a number that is merely very
+/// large. An **extension** element type reports `bit_width == 0` and yields `Some(0)`
+/// here, as it does there; size it with
+/// [`ExtensionTypeDescriptor::buffer_size_bytes`][crate::descriptor::ExtensionTypeDescriptor::buffer_size_bytes]
+/// instead.
+///
+/// The count is taken as `uint128` for the reason the distinction exists: a count that
+/// overflowed a `uint64` intermediate — a paged pool's `num_pages × page_size × …` — can
+/// still have a byte size `uint64` holds comfortably, and a caller that had to widen its
+/// own arithmetic to find that out should not have to narrow it again to ask.
+///
+/// # Examples
+///
+/// ```
+/// use hurray_core::{buffer_size_bytes, buffer_size_bytes_checked, ElementType};
+///
+/// assert_eq!(buffer_size_bytes_checked(ElementType::Float32, 60), Some(240));
+///
+/// // 2^64 int4 elements — beyond uint64 as a count — need 2^63 bytes, which fits.
+/// assert_eq!(
+///     buffer_size_bytes_checked(ElementType::Int4, 1u128 << 64),
+///     Some(1 << 63),
+/// );
+///
+/// // 2^62 float32 elements need 2^64 bytes, which uint64 cannot express.
+/// assert_eq!(buffer_size_bytes_checked(ElementType::Float32, 1u128 << 62), None);
+/// assert_eq!(buffer_size_bytes(ElementType::Float32, 1 << 62), u64::MAX);
+///
+/// // The same element count in int4 needs 2^61 bytes, which it can.
+/// assert_eq!(buffer_size_bytes_checked(ElementType::Int4, 1u128 << 62), Some(1 << 61));
+/// ```
+pub fn buffer_size_bytes_checked(ty: ElementType, element_count: u128) -> Option<u64> {
+    buffer_size_bytes_u128(ty, element_count).try_into().ok()
+}
+
+/// The buffer-size formulas in `uint128`, where no input can overflow them.
+///
+/// `element_count` and `bit_width` are both bounded by their own types, so the widest
+/// product is below 2^96 and the two wrappers differ only in how they report a result
+/// above `u64::MAX`.
+fn buffer_size_bytes_u128(ty: ElementType, element_count: u128) -> u128 {
+    let bits = u128::from(ty.bit_width());
+    let n = element_count;
     // Extension types declare bit_width == 0 (sentinel); caller must use
     // ExtensionTypeDescriptor for buffer sizing — return 0 here.
     if bits == 0 {
@@ -89,13 +147,13 @@ pub fn buffer_size_bytes(ty: ElementType, element_count: u64) -> u64 {
     }
     if bits >= 8 {
         // Whole-byte type: exact multiplication, no rounding needed.
-        element_count * (bits / 8)
+        n * (bits / 8)
     } else if bits == 6 {
         // 6-bit packing: 4 elements per 3 bytes (ceil(N/4)*3).
-        element_count.div_ceil(4) * 3
+        n.div_ceil(4) * 3
     } else {
         // Sub-byte power-of-two packing (bits ∈ {1, 2, 4}): ceil(N*bits/8).
-        (element_count as u128 * bits as u128).div_ceil(8) as u64
+        (n * bits).div_ceil(8)
     }
 }
 
