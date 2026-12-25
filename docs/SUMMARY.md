@@ -55,6 +55,7 @@
 - [Tiled, Morton and Hilbert Layouts](cookbook/tiled-and-space-filling-layouts.md)
 - [Packed Tensors: int4, bool and the 6-bit Floats](cookbook/packed-sub-byte-tensors.md)
 - [Buffer Alignment and Placement](cookbook/buffer-placement.md)
+- [What a Descriptor Promises Its Consumer](cookbook/descriptor-validation.md)
 - [Casting a Tensor's Element Type](cookbook/casting-element-types.md)
 - [Dequantizing a Tensor](cookbook/dequantizing-tensors.md)
 - [Quantizing a Tensor](cookbook/quantizing-tensors.md)

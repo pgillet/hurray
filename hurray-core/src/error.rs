@@ -252,6 +252,46 @@ pub enum Error {
         index: u32,
     },
 
+    /// A quantization-parameter buffer index falls inside the layout's own buffers.
+    ///
+    /// `quantization.md` § Buffer Table Placement Rules 1 and 2: parameter buffers MUST
+    /// occupy entries distinct from every entry the layout itself uses. For a dense
+    /// layout that is index `0` alone, which
+    /// [`Error::QuantizationBufferAliasesData`] also reports; for a multi-buffer layout
+    /// it is every index below the layout's own count, and only this variant covers
+    /// those. The two are kept apart because the data buffer is a layout-independent
+    /// rule a caller may check without a layout in hand.
+    #[error(
+        "quantization parameter buffer index {index} is inside the layout's own buffers \
+         (it occupies the first {layout_buffer_count}); parameters must occupy entries the \
+         layout does not use"
+    )]
+    QuantizationBufferAliasesLayout {
+        /// The offending quantization-parameter buffer index.
+        index: u32,
+        /// The number of buffer table entries the layout itself occupies.
+        layout_buffer_count: u8,
+    },
+
+    /// The buffer table holds fewer entries than the layout requires.
+    ///
+    /// Every layout with a statically known buffer count states it as a `MUST`
+    /// (`layouts/csr.md`, `layouts/csf.md`, `layouts/block-paged.md` § Buffer Table), and
+    /// a reader is told it may rely on those entries being present. The bound is a
+    /// minimum, not an equality: quantization-parameter buffers are appended after the
+    /// layout's own (`quantization.md` § Buffer Table Placement Rules).
+    #[error(
+        "layout 0x{layout_tag:02X} requires at least {required} buffer(s), but the buffer table holds {actual}"
+    )]
+    BufferTableTooSmall {
+        /// The layout tag whose requirement was not met.
+        layout_tag: u8,
+        /// The number of buffers the layout requires.
+        required: u8,
+        /// The number of buffers the descriptor actually carries.
+        actual: u8,
+    },
+
     /// A quantization-parameter buffer index is out of range.
     ///
     /// The index must be less than `buffer_count` in the tensor descriptor's

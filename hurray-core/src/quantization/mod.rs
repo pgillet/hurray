@@ -704,7 +704,7 @@ pub fn validate_buffer_placement(
 ///
 /// This is an internal helper that collects the indices in a small fixed-size
 /// array to avoid allocating per call.
-fn param_buffer_indices(desc: &QuantizationDescriptor) -> impl Iterator<Item = u32> {
+pub(crate) fn param_buffer_indices(desc: &QuantizationDescriptor) -> impl Iterator<Item = u32> {
     // Max 2 parameter buffers (scale + optional zero_point for per-channel/per-block).
     let mut indices = [u32::MAX; 2];
     let mut count = 0usize;

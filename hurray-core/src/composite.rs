@@ -812,7 +812,12 @@ mod tests {
             0,
             LayoutDescriptor::RowMajor,
             vec![buf(64)],
-            Some(vec![0x01, 0x00, 0x00, 0x00]),
+            Some(
+                crate::QuantizationDescriptor::PerTensorAffine(
+                    crate::PerTensorAffine::new(0.5, 0).unwrap(),
+                )
+                .encode_to_vec(),
+            ),
             Some(shard(vec![8, 8], vec![0, 0])),
             None,
             None,

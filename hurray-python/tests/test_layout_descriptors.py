@@ -374,6 +374,165 @@ def test_a_dense_tensor_still_checks_its_element_count():
         hurray.Tensor(bytes(4), hurray.float32, [4])
 
 
+# ── Tier 3: the physical extent, not the element count (issue #340) ───────────
+
+
+def test_a_morton_buffer_must_hold_the_whole_cube():
+    """Morton [3, 3] with 2 bits per dimension addresses 2^4 = 16 slots, so 64 bytes.
+
+    Logical [2, 2] has Morton code 12 and starts at byte 48 — the out-of-bounds read
+    Tier 3 exists to prevent, which sizing by the nine logical elements would admit.
+    """
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(36),
+            hurray.float32,
+            [3, 3],
+            layout=hurray.MortonLayout(morton_bits=[2, 2]),
+        )
+    assert "at least 64" in str(exc.value)
+
+    t = hurray.Tensor(
+        bytes(64), hurray.float32, [3, 3], layout=hurray.MortonLayout(morton_bits=[2, 2])
+    )
+    assert t.layout.name == "morton"
+
+
+def test_a_tiled_buffer_must_hold_its_padded_tile_grid():
+    """[6, 8] in 4x5 tiles is a 2x2 grid of 20-element tiles: 80 elements, 320 bytes."""
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(192), hurray.float32, [6, 8], layout=hurray.TiledLayout(tile_shape=[4, 5])
+        )
+    assert "at least 320" in str(exc.value)
+
+    t = hurray.Tensor(
+        bytes(320), hurray.float32, [6, 8], layout=hurray.TiledLayout(tile_shape=[4, 5])
+    )
+    assert t.layout.tile_shape == (4, 5)
+
+
+def test_a_strided_buffer_must_span_the_reach_of_its_strides():
+    """Strides [8, 1] over [3, 4] reach offset 19, so twenty elements — not twelve."""
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(48), hurray.float32, [3, 4], layout=hurray.StridedLayout(strides=[8, 1])
+        )
+    assert "at least 80" in str(exc.value)
+
+
+def test_a_non_empty_morton_control_is_undisturbed():
+    """Equal morton_bits that exactly cover the shape need no padding at all."""
+    t = hurray.Tensor(
+        bytes(64), hurray.float32, [4, 4], layout=hurray.MortonLayout(morton_bits=[2, 2])
+    )
+    assert t.shape == (4, 4)
+
+
+# ── Tier 3: an extent too large to name (issue #332) ──────────────────────────
+
+
+def test_an_overflowing_element_extent_is_still_checked():
+    """2^61 pages x 8 slots is 2^64 elements, which no uint64 count holds.
+
+    At 4 bits each that is 2^63 bytes, a requirement a uint64 `byte_size` names
+    comfortably — so it must be enforced, not skipped because an intermediate overflowed.
+    """
+    layout = hurray.BlockPagedLayout(
+        page_size=8, num_pages=1 << 61, paged_axis=0, num_seqs=1
+    )
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(8),
+            hurray.dtype.int4,
+            [16, 1, 1],
+            layout=layout,
+            aux_buffers=[bytes(8), bytes(8)],
+        )
+    assert "at least 9223372036854775808" in str(exc.value)
+
+
+def test_a_requirement_beyond_uint64_is_rejected_as_unsatisfiable():
+    """The same extent in float32 needs 2^66 bytes, which no buffer table can declare."""
+    layout = hurray.BlockPagedLayout(
+        page_size=8, num_pages=1 << 61, paged_axis=0, num_seqs=1
+    )
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(8),
+            hurray.float32,
+            [16, 1, 1],
+            layout=layout,
+            aux_buffers=[bytes(8), bytes(8)],
+        )
+    assert "uint64" in str(exc.value)
+
+
+def test_an_index_buffer_whose_length_is_data_is_still_skipped():
+    """A block table's length is seq_ptr[num_seqs]: not in the descriptor, not checked."""
+    layout = hurray.BlockPagedLayout(page_size=2, num_pages=2, paged_axis=0, num_seqs=1)
+    t = hurray.Tensor(
+        bytes(64),  # 2 pages x 2 slots x (2 x 2 per slot) x 4 bytes
+        hurray.float32,
+        [4, 2, 2],
+        layout=layout,
+        aux_buffers=[bytes(4), struct.pack("2I", 0, 1)],
+    )
+    assert t.layout.num_pages == 2
+
+
+# ── Tier 3: an empty tensor is sized exactly (issue #340) ─────────────────────
+
+
+def test_an_empty_tensor_permits_no_unused_storage():
+    """data-model.md § Empty Tensors: size 0, and no slack a layout does not require."""
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(bytes(16), hurray.float32, [0, 2])
+    assert "exactly 0 for an empty tensor" in str(exc.value)
+
+    assert hurray.Tensor(bytes(0), hurray.float32, [0, 2]).shape == (0, 2)
+
+
+def test_an_empty_padded_tensor_pads_nothing():
+    """A Morton layout's cube has nothing to address once a dimension is zero."""
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(
+            bytes(16), hurray.float32, [0, 2], layout=hurray.MortonLayout(morton_bits=[1, 1])
+        )
+
+    t = hurray.Tensor(
+        bytes(0), hurray.float32, [0, 2], layout=hurray.MortonLayout(morton_bits=[1, 1])
+    )
+    assert t.shape == (0, 2)
+
+
+def test_an_empty_paged_batch_still_carries_its_whole_pool():
+    """The one exception the spec names: an extent that survives logical emptiness.
+
+    A page pool is a function of num_pages and page_size, not of shape[0], so a batch
+    holding no sequences still declares the whole pool — exactly, not merely at least.
+    """
+    layout = hurray.BlockPagedLayout(page_size=2, num_pages=2, paged_axis=0, num_seqs=0)
+    t = hurray.Tensor(
+        bytes(64),  # 2 pages x 2 slots x (2 x 2 per slot) x 4 bytes, batch or no batch
+        hurray.float32,
+        [0, 2, 2],
+        layout=layout,
+        aux_buffers=[bytes(0), struct.pack("I", 0)],
+    )
+    assert t.shape == (0, 2, 2)
+
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(128),
+            hurray.float32,
+            [0, 2, 2],
+            layout=layout,
+            aux_buffers=[bytes(0), struct.pack("I", 0)],
+        )
+    assert "exactly 64 for an empty tensor" in str(exc.value)
+
+
 # ── Composite authoring ───────────────────────────────────────────────────────
 
 
