@@ -86,9 +86,7 @@ pub use shape::{Shape, DYNAMIC, MAX_RANK};
 /// assert_eq!(buffer_size_bytes(ElementType::Float32, 0), 0);
 /// ```
 pub fn buffer_size_bytes(ty: ElementType, element_count: u64) -> u64 {
-    buffer_size_bytes_u128(ty, u128::from(element_count))
-        .try_into()
-        .unwrap_or(u64::MAX)
+    buffer_size_bytes_checked(ty, u128::from(element_count)).unwrap_or(u64::MAX)
 }
 
 /// Returns the minimum buffer size in bytes for `element_count` elements, or `None`
@@ -123,37 +121,46 @@ pub fn buffer_size_bytes(ty: ElementType, element_count: u64) -> u64 {
 ///
 /// // 2^62 float32 elements need 2^64 bytes, which uint64 cannot express.
 /// assert_eq!(buffer_size_bytes_checked(ElementType::Float32, 1u128 << 62), None);
+///
+/// // Nor can uint128 hold 2^126 elements' worth of float32, and saying so is this
+/// // function's whole job: it must not overflow on the way to reporting an overflow.
+/// assert_eq!(buffer_size_bytes_checked(ElementType::Float32, 1u128 << 126), None);
+/// assert_eq!(buffer_size_bytes_checked(ElementType::Int4, u128::MAX), None);
 /// assert_eq!(buffer_size_bytes(ElementType::Float32, 1 << 62), u64::MAX);
 ///
 /// // The same element count in int4 needs 2^61 bytes, which it can.
 /// assert_eq!(buffer_size_bytes_checked(ElementType::Int4, 1u128 << 62), Some(1 << 61));
 /// ```
 pub fn buffer_size_bytes_checked(ty: ElementType, element_count: u128) -> Option<u64> {
-    buffer_size_bytes_u128(ty, element_count).try_into().ok()
+    buffer_size_bytes_u128(ty, element_count)?.try_into().ok()
 }
 
-/// The buffer-size formulas in `uint128`, where no input can overflow them.
+/// The buffer-size formulas in `uint128`, reporting `None` where even `uint128` cannot
+/// hold the result.
 ///
-/// `element_count` and `bit_width` are both bounded by their own types, so the widest
-/// product is below 2^96 and the two wrappers differ only in how they report a result
-/// above `u64::MAX`.
-fn buffer_size_bytes_u128(ty: ElementType, element_count: u128) -> u128 {
+/// Every operation is checked across the whole `u128` input domain. The count is not
+/// bounded by anything but its own type — a paged pool multiplies several `uint64`
+/// descriptor fields together before asking — so "the widest product fits" is not an
+/// argument available here, and an unchecked multiply would reintroduce, inside the
+/// function that reports overflow, exactly the overflow it exists to report.
+fn buffer_size_bytes_u128(ty: ElementType, element_count: u128) -> Option<u128> {
     let bits = u128::from(ty.bit_width());
     let n = element_count;
     // Extension types declare bit_width == 0 (sentinel); caller must use
     // ExtensionTypeDescriptor for buffer sizing — return 0 here.
     if bits == 0 {
-        return 0;
+        return Some(0);
     }
     if bits >= 8 {
         // Whole-byte type: exact multiplication, no rounding needed.
-        n * (bits / 8)
+        n.checked_mul(bits / 8)
     } else if bits == 6 {
         // 6-bit packing: 4 elements per 3 bytes (ceil(N/4)*3).
-        n.div_ceil(4) * 3
+        n.div_ceil(4).checked_mul(3)
     } else {
-        // Sub-byte power-of-two packing (bits ∈ {1, 2, 4}): ceil(N*bits/8).
-        (n * bits).div_ceil(8)
+        // Sub-byte power-of-two packing (bits ∈ {1, 2, 4}): ceil(N*bits/8), which is
+        // ceil(N / (8/bits)) — dividing first, so this branch cannot overflow at all.
+        Some(n.div_ceil(8 / bits))
     }
 }
 
@@ -377,5 +384,77 @@ mod tests {
         let n = 1u64 << 63;
         let expected = n / 8;
         assert_eq!(buffer_size_bytes(ElementType::Bool, n), expected);
+    }
+
+    // ── The checked path, over the whole uint128 domain ──────────────────────
+
+    /// The function that reports an overflow must not overflow on the way there. A count
+    /// is a `u128` because callers multiply several `uint64` fields before asking, so no
+    /// bound on the product is available inside.
+    #[test]
+    fn the_checked_size_survives_the_largest_count_of_every_width() {
+        for ty in [
+            ElementType::Float32,
+            ElementType::Int64,
+            ElementType::Float128,
+            ElementType::Uint8,
+            ElementType::Float6E2M3,
+            ElementType::Int4,
+            ElementType::Bool,
+        ] {
+            assert_eq!(
+                buffer_size_bytes_checked(ty, u128::MAX),
+                None,
+                "{ty:?} at u128::MAX"
+            );
+            assert!(buffer_size_bytes(ty, u64::MAX) > 0, "{ty:?} saturates");
+        }
+        // The case that panicked: 2^126 float32 elements need 2^128 bytes.
+        assert_eq!(
+            buffer_size_bytes_checked(ElementType::Float32, 1u128 << 126),
+            None
+        );
+    }
+
+    /// The exact boundary for each packing family: the largest count whose byte size a
+    /// `uint64` can name, and the first one it cannot.
+    #[test]
+    fn the_checked_size_pins_each_packing_familys_boundary() {
+        // Whole-byte: float32 is 4 bytes, so 2^62 - 1 elements fit and 2^62 do not.
+        assert_eq!(
+            buffer_size_bytes_checked(ElementType::Float32, (1u128 << 62) - 1),
+            Some(u64::MAX - 3)
+        );
+        assert_eq!(
+            buffer_size_bytes_checked(ElementType::Float32, 1u128 << 62),
+            None
+        );
+
+        // Sub-byte power of two: int4 is two per byte, so 2^65 - 2 elements are exactly
+        // u64::MAX bytes and one more element rounds past it.
+        assert_eq!(
+            buffer_size_bytes_checked(ElementType::Int4, (1u128 << 65) - 2),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            buffer_size_bytes_checked(ElementType::Int4, (1u128 << 65) - 1),
+            None
+        );
+
+        // Six-bit: four elements per three bytes.
+        let four_per_three = ((u64::MAX as u128) / 3) * 4;
+        assert!(buffer_size_bytes_checked(ElementType::Float6E2M3, four_per_three).is_some());
+        assert_eq!(
+            buffer_size_bytes_checked(ElementType::Float6E2M3, 1u128 << 126),
+            None
+        );
+
+        // An extension type's own sizing path takes the same domain.
+        let ext = crate::descriptor::ExtensionTypeDescriptor::new(
+            24, 1, false, true, 0, 0, 0, 0, false, false,
+        )
+        .unwrap();
+        assert_eq!(ext.buffer_size_bytes_checked(u128::MAX), None);
+        assert_eq!(ext.buffer_size_bytes_checked(4), Some(12));
     }
 }

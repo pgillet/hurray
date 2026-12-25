@@ -877,9 +877,21 @@ workspace share one version and are released together.
 
   Consequently a quantization section whose scheme tag this crate **knows** is now decoded
   at construction for every layout, not only the paged one, and a malformed or truncated
-  section is rejected there rather than stored. A **private** tag (`0xF0`–`0xFE`) is not
-  decoded and not rejected: `quantization.md` § Extension Schemes puts that payload out of
-  band, so no placement rule can be evaluated for it and its bytes travel unexamined.
+  section is rejected there rather than stored. A section too short to hold the fixed
+  4-byte header, and the permanently reserved `0x00` / `0xFF` tags, are rejected under
+  every layout — neither is an extension scheme under any reading. A tag this crate cannot
+  decode (unallocated, reserved, private) travels unexamined, **except** under a
+  block-paged layout, whose own compatibility rules could not be evaluated either: that
+  layout refuses it, as this crate has always done, pending
+  [#342](https://github.com/pgillet/hurray/issues/342).
+
+  The same seam now also applies the placement rules it had the buffer table for and never
+  called: a parameter index must name an entry that **exists**
+  (`Error::QuantizationBufferIndexOutOfRange`), must sit on the data buffer's device
+  (rule 4), and the quantized axis must be within the tensor's rank — which a scheme
+  descriptor cannot check for itself, since it does not know the shape. A CSR tensor with
+  three buffers and `scale_buffer_index = 3` used to construct and encode cleanly while
+  naming a buffer nobody supplied.
 
 - **`hurray-python`: a padded layout's buffer was sized by its logical element count**
   ([#340](https://github.com/pgillet/hurray/issues/340)). Tier 3 of the binding's layout
@@ -891,9 +903,33 @@ workspace share one version and are released together.
   logical `[2, 2]` is 12 — a read starting at byte 48. `hurray_core::LayoutDescriptor::buffer_element_count`
   already computed every one of these correctly and was simply not called; it is now.
 
+  An element's width is part of that extent. For an **extension** element type the generic
+  element-type table reports a `0` bit-width sentinel, so Tier 3 sized every such buffer at
+  zero bytes and waved an empty one through; the width lives in the extension section,
+  which `metadata.md` § Extension Type Section requires a reader to size from even when it
+  cannot interpret the type. The section now reaches the validator, and
+  `ExtensionTypeDescriptor::buffer_size_bytes_checked` gives it the same overflow
+  guarantees as the generic path.
+
+  Buffer sizes are now checked in **one** place. `hurray.Tensor` also compared the first
+  buffer against the logical element count, a weaker predicate over the same fact that
+  disagreed with the layout in both directions: too small for a padded layout, and too
+  large for a broadcast one, where a zero stride stores one element for many indices — so
+  a valid broadcast descriptor (`strides=[0]` over `[2]`, four bytes) was rejected outright.
+  That check is gone; the layout's own extent answers the question.
+
+  A layout can also point outside its buffer without being the wrong size: negative strides
+  are valid, but a layout reaching backwards needs a `byte_offset` past the reversed extent,
+  and this constructor places element `[0, …, 0]` at byte `0`. Such a layout is now
+  rejected rather than emitted — `strides=[-1]` over `[2]` put logical element 1 four bytes
+  *before* the buffer, which no buffer size could ever fix. A reversed axis of extent `1`
+  reaches nothing and is unaffected.
+
   An **empty** tensor's data buffer is also checked for equality rather than as a lower
   bound, which `data-model.md` § Empty Tensors requires: size `0`, and "no unused storage
-  that a layout does not itself require". The exception it names is the one case where that
+  that a layout does not itself require". Emptiness is read from the shape directly rather
+  than from an element count, which is a product: `[2^32, 2^32, 0]` is empty, and its
+  product overflows `uint64` before it reaches the zero. The exception it names is the one case where that
   number is not zero — a block-paged `page_pool` is a function of `num_pages` and
   `page_size` rather than of `shape[0]`, so it survives a batch holding no sequences and
   must then be satisfied exactly. `docs/impl/python-bindings.md` now scopes its own
@@ -902,14 +938,25 @@ workspace share one version and are released together.
 - **`hurray-python`: an overflowing size computation disabled the check it was making**
   ([#332](https://github.com/pgillet/hurray/issues/332), external review of PR #330 § 4.2).
   The per-buffer minimum was an `Option<u64>` in which `None` meant two different things —
-  *this layout states no size for this buffer*, which is legitimate for a COO index array
-  whose length is data, and *the arithmetic overflowed* — and the Tier 3 loop skipped both.
+  *this layout states no size for this buffer*, which is legitimate for a CSF interior
+  level whose length is data, and *the arithmetic overflowed* — and the Tier 3 loop skipped both.
   The more extreme the descriptor, the less it was validated: a block-paged pool of `2^61`
   pages × 8 slots received no size check at all, though its `uint4` requirement of `2^63`
   bytes is one a `uint64 byte_size` names comfortably. The minimum is now a four-way
   `Minimum` — unstated, a bound (`0` included, as a real requirement rather than an absent
   one), and *unsatisfiable*, for a requirement beyond `uint64` that no buffer table can
   ever declare — computed in `uint128` and narrowed once at the end.
+
+  Two more answers were being collapsed into "no minimum stated", and both are now their
+  own: a **dynamic** dimension, where the extent is not stated *yet* (the paged pool used
+  to multiply `DYNAMIC`'s `0xFFFF…FFFF` in as a concrete dimension and report a
+  requirement no buffer could meet), and an extent the implementation **cannot compute**,
+  where core's own addressing arithmetic overflows the width it is carried in. The second
+  is refused rather than skipped: strides `[2^62]` over a shape of `[3]` need `2^63 + 1`
+  bytes — three elements, and a requirement `uint64` names comfortably — which core cannot
+  reach through its `int64` offsets, and a 3-byte buffer used to satisfy it
+  ([#343](https://github.com/pgillet/hurray/issues/343) is the real fix; refusing is the
+  honest stopgap).
 
 - **`hurray_core::buffer_size_bytes` overflowed on whole-byte types**, having documented
   that it does not. The `bit_width >= 8` branch multiplied in `uint64` while the doc comment
@@ -921,7 +968,21 @@ workspace share one version and are released together.
   `buffer_size_bytes_checked` reports the overflow instead for callers that must tell
   "enormous" from "not representable" — the distinction `hurray-python`'s validator needs.
   It takes the count as `uint128`, because a count that overflowed a `uint64` intermediate
-  can still have a byte size `uint64` holds.
+  can still have a byte size `uint64` holds — and it is checked across that whole domain,
+  which it was not when first written: a `u128` count multiplied by a width overflows
+  `u128` too, so `2^126` `float32` elements panicked inside the function whose purpose is
+  to report that overflow. Every branch is now `checked_mul`, and the sub-byte branch
+  divides before it multiplies, where it cannot overflow at all.
+
+- **`hurray-python`: an impossible allocation size reached `Vec` instead of the caller**
+  ([#332](https://github.com/pgillet/hurray/issues/332)). `hurray.zeros` and its siblings
+  sized their buffer from `element_count().unwrap_or(0)` and the saturating helper, so a
+  shape whose product left `uint64` allocated **zero** bytes and built a tensor with an
+  empty buffer, and a byte size past `uint64` arrived at `Vec` as `usize::MAX`. All the
+  allocating constructors now resolve their size through one checked path that raises
+  `hurray.BufferError` for a count beyond `uint64`, a byte size beyond `uint64`, and a size
+  no `Vec` can hold. A size the machine merely does not have still aborts, which is
+  [#346](https://github.com/pgillet/hurray/issues/346).
 
 - **`hurray-transcode`: a per-block affine or NF4 tensor with a partial trailing block
   converts** ([#318](https://github.com/pgillet/hurray/issues/318)). The crate refused one

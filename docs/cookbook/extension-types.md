@@ -253,7 +253,7 @@ except hurray.InvalidDescriptorError as exc:
 try:
     hurray.Tensor(bytes(4), private, [4], extension_type=int24)
 except hurray.BufferError as exc:
-    assert "need at least 12 bytes" in str(exc)
+    assert "implies at least 12" in str(exc)
 ```
 
 ## What this does not buy you

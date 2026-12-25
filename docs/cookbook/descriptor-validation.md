@@ -119,6 +119,15 @@ fn main() {
         )
         .expect("valid handle")
     };
+    let scale_buffer = || {
+        BufferHandle::new(
+            3 * 4,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .expect("valid handle")
+    };
     let scales_at = |index| {
         QuantizationDescriptor::PerChannelAffine(
             PerChannelAffine::new_symmetric(0, index).expect("valid scheme"),
@@ -132,8 +141,10 @@ fn main() {
             ElementType::Int8,
             Shape::new(vec![3, 5]).expect("valid shape"),
             0,
+            // Three float32 scales for axis 0 of a [3, 5] tensor: the scale entry is
+            // exactly 12 bytes, which rule 3 requires.
             LayoutDescriptor::Csr(CsrLayout::new(4)),
-            vec![buffer(), buffer(), buffer(), buffer()],
+            vec![buffer(), buffer(), buffer(), scale_buffer()],
             Some(quantization),
             None,
             None,
@@ -181,8 +192,12 @@ except hurray.InvalidDescriptorError as e:
 The size a layout implies is **not** the tensor's element count. A tiled layout stores
 whole tiles including boundary padding; a Morton layout stores its whole `2^Σ morton_bits`
 cube; a strided layout stores the span its strides reach. Each of those is larger than the
-element count whenever a dimension does not fill its padding — and the gap is addressable,
-so checking the smaller number admits the very read this tier exists to prevent.
+element count whenever a dimension does not fill its padding.
+
+The padding itself is not the problem — most of those extra slots have no logical
+coordinate at all. The problem is that a *valid* logical coordinate can address a position
+beyond where the element count would put the end of the buffer, so checking the smaller
+number admits the very read this tier exists to prevent.
 
 A Morton `[3, 3]` tensor with two bits per dimension is the short version: logical index
 `[2, 2]` has Morton code 12, so a consumer reads it at byte 48 of what a nine-element
@@ -241,6 +256,36 @@ assert hurray.Tensor(bytes(128), hurray.float32, [3, 3]).shape == (3, 3)
 
 </div>
 
+## A stride vector must reach inside the buffer
+
+Size is not the only way a layout can point outside its storage. Negative strides are
+valid in the format, but a layout that reaches backwards needs a `byte_offset` that starts
+past the reversed extent — and `hurray.Tensor` places element `[0, …, 0]` at byte `0`. No
+amount of extra storage after the base fixes an address before it, which is why this is a
+check on the layout's lowest offset rather than on any buffer's length.
+
+```python
+import hurray
+
+# Strides [-1] over [2]: logical element 1 sits four bytes before the buffer.
+try:
+    hurray.Tensor(bytes(8), hurray.float32, [2], layout=hurray.StridedLayout([-1]))
+    raise AssertionError("expected a rejection")
+except hurray.InvalidDescriptorError as e:
+    assert "before the start of the buffer" in str(e)
+    print(e)
+
+# A reversed axis of extent 1 reaches nothing, and is accepted.
+assert hurray.Tensor(
+    bytes(4), hurray.float32, [1], layout=hurray.StridedLayout([-1])
+).shape == (1,)
+
+# A zero stride is the mirror image: two indices, one stored element, four bytes.
+assert hurray.Tensor(
+    bytes(4), hurray.float32, [2], layout=hurray.StridedLayout([0])
+).shape == (2,)
+```
+
 ## An empty tensor is sized exactly
 
 Slack is permitted everywhere except one place. An **empty** tensor — any dimension zero —
@@ -284,7 +329,7 @@ Three holes, each for a reason that is not an oversight:
 
 | Not checked | Why |
 |---|---|
-| A buffer whose length lives in the data — a COO index array, a CSF interior level, a block table whose length is `seq_ptr[num_seqs]` | The descriptor does not state it. A validator that guessed would be inventing a promise the producer never made. |
+| A buffer whose length lives in the data — a CSF interior level, a block table whose length is `seq_ptr[num_seqs]` | The descriptor does not state it. A validator that guessed would be inventing a promise the producer never made. (A COO index array is *not* one of these: `nnz × rank × 8` is stated, and is checked.) |
 | Any buffer of a private or unknown layout | Nothing in such a descriptor says how many buffers it needs or how large they are; only its definer knows. |
 | The payload of a private quantization scheme (`0xF0`–`0xFE`) | `quantization.md` § Extension Schemes puts that format out of band by design, so its parameter indices are not readable here. Its bytes travel unexamined rather than being rejected. |
 
@@ -292,6 +337,25 @@ A requirement that *is* stated but cannot be met is the opposite case, and it is
 rather than skipped: a block-paged pool of `2^61` pages × 8 slots needs `2^63` bytes in
 `int4` — a real number a `uint64 byte_size` holds — and more than `uint64` can name in
 `float32`, which is a descriptor no buffer table can ever satisfy.
+
+Between the two sits a third answer, and it is the one worth naming: **the layout states a
+size and this implementation cannot compute it.** Element offsets are carried in `int64`,
+so strides `[2^62]` over a shape of `[3]` reach an offset the arithmetic cannot represent —
+three logical elements, a requirement of `2^63 + 1` bytes that a `uint64 byte_size` could
+name perfectly well, and no way to get there from here. That is refused rather than
+accepted unchecked: a validator that cannot establish a bound has not established it, and
+saying so is the only honest answer available (issue #343).
+
+```python
+import hurray
+
+try:
+    hurray.Tensor(bytes(3), hurray.uint8, [3], layout=hurray.StridedLayout([1 << 62]))
+    raise AssertionError("expected a rejection")
+except hurray.BufferError as e:
+    assert "cannot compute" in str(e)
+    print(e)
+```
 
 ## See also
 

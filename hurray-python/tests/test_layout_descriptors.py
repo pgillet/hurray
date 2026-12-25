@@ -469,19 +469,41 @@ def test_a_requirement_beyond_uint64_is_rejected_as_unsatisfiable():
 
 
 def test_an_index_buffer_whose_length_is_data_is_still_skipped():
-    """A block table's length is seq_ptr[num_seqs]: not in the descriptor, not checked."""
+    """A block table's length is seq_ptr[num_seqs]: not in the descriptor, not checked.
+
+    The rest of the fixture is consistent so that only that one property is on trial:
+    two tokens in one sequence need one page of two slots, which is the single block-table
+    entry seq_ptr = [0, 1] names.
+    """
     layout = hurray.BlockPagedLayout(page_size=2, num_pages=2, paged_axis=0, num_seqs=1)
     t = hurray.Tensor(
         bytes(64),  # 2 pages x 2 slots x (2 x 2 per slot) x 4 bytes
         hurray.float32,
-        [4, 2, 2],
+        [2, 2, 2],
         layout=layout,
-        aux_buffers=[bytes(4), struct.pack("2I", 0, 1)],
+        aux_buffers=[struct.pack("I", 0), struct.pack("2I", 0, 1)],
     )
     assert t.layout.num_pages == 2
 
 
 # ── Tier 3: an empty tensor is sized exactly (issue #340) ─────────────────────
+
+
+def test_an_empty_tensor_is_detected_without_multiplying():
+    """[2^32, 2^32, 0] is empty, but its element count overflows before reaching the zero.
+
+    The exactness rule asks the shape whether any dimension is zero, so the four-byte
+    buffer is rejected rather than waved through as an unknown extent.
+    """
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(bytes(4), hurray.float32, [1 << 32, 1 << 32, 0])
+    assert "exactly 0 for an empty tensor" in str(exc.value)
+
+    assert hurray.Tensor(bytes(0), hurray.float32, [1 << 32, 1 << 32, 0]).shape == (
+        1 << 32,
+        1 << 32,
+        0,
+    )
 
 
 def test_an_empty_tensor_permits_no_unused_storage():
@@ -531,6 +553,151 @@ def test_an_empty_paged_batch_still_carries_its_whole_pool():
             aux_buffers=[bytes(0), struct.pack("I", 0)],
         )
     assert "exactly 64 for an empty tensor" in str(exc.value)
+
+
+# ── Sizing arithmetic must not fail open (issues #332, #343) ──────────────────
+
+
+def test_a_physical_extent_beyond_uint128_is_still_rejected():
+    """The checked helper must not overflow on the way to reporting an overflow.
+
+    2^62 pages x 4 slots x 2^31 x 2^31 is exactly 2^126 elements; multiplying that by
+    four bytes leaves uint128 itself, which used to panic (or, in a release build, wrap
+    to a minimum of zero and accept the four-byte pool).
+    """
+    layout = hurray.BlockPagedLayout(
+        page_size=4, num_pages=1 << 62, paged_axis=0, num_seqs=1
+    )
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(4),
+            hurray.float32,
+            [1, 1 << 31, 1 << 31],
+            layout=layout,
+            aux_buffers=[struct.pack("<Q", 0), struct.pack("<2Q", 0, 1)],
+        )
+    assert "uint64" in str(exc.value)
+
+
+def test_an_extent_the_implementation_cannot_compute_is_refused():
+    """Three logical elements, a representable requirement, and no way to compute it.
+
+    Strides [2^62] over [3] reach element offset 2^63, so the span is 2^63 + 1 bytes of
+    uint8 — nameable in a uint64 byte_size. Core carries element offsets in int64, where
+    that product overflows, and the answer to "the arithmetic failed" is a refusal, not
+    an accepted three-byte buffer (issue #343).
+    """
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(bytes(3), hurray.uint8, [3], layout=hurray.StridedLayout([1 << 62]))
+    assert "cannot compute" in str(exc.value)
+
+    # Same class, reached through a logical element count that overflows uint64.
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(bytes(4), hurray.float32, [1 << 32, 1 << 32])
+
+
+def test_a_zero_page_pool_states_a_real_requirement_of_zero():
+    """num_pages = 0 is a minimum of zero, which is a requirement and not an absence."""
+    layout = hurray.BlockPagedLayout(page_size=2, num_pages=0, paged_axis=0, num_seqs=0)
+    t = hurray.Tensor(
+        bytes(0),
+        hurray.float32,
+        [0, 2, 2],
+        layout=layout,
+        aux_buffers=[bytes(0), struct.pack("I", 0)],
+    )
+    assert t.layout.num_pages == 0
+
+
+# ── The storage width comes from the extension section (issue #340) ───────────
+
+
+def _int24():
+    return hurray.ExtensionType(bit_width=24, is_signed=True)
+
+
+def test_a_padded_extension_buffer_is_sized_by_the_section():
+    """A Morton cube of 16 slots at 3 bytes each is 48, not the 27 nine elements take."""
+    dtype = hurray.Dtype.from_tag(0xF2)
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.Tensor(
+            bytes(27),
+            dtype,
+            [3, 3],
+            extension_type=_int24(),
+            layout=hurray.MortonLayout(morton_bits=[2, 2]),
+        )
+    assert "at least 48" in str(exc.value)
+
+    t = hurray.Tensor(
+        bytes(48),
+        dtype,
+        [3, 3],
+        extension_type=_int24(),
+        layout=hurray.MortonLayout(morton_bits=[2, 2]),
+    )
+    assert t.shape == (3, 3)
+
+
+def test_an_empty_paged_extension_pool_is_sized_by_the_section():
+    """The exactness rule must use the real width too, or it rejects a correct pool."""
+    dtype = hurray.Dtype.from_tag(0xF2)
+    layout = hurray.BlockPagedLayout(page_size=2, num_pages=2, paged_axis=0, num_seqs=0)
+    t = hurray.Tensor(
+        bytes(48),  # 2 pages x 2 slots x (2 x 2 per slot) x 3 bytes
+        dtype,
+        [0, 2, 2],
+        extension_type=_int24(),
+        layout=layout,
+        aux_buffers=[b"", struct.pack("I", 0)],
+    )
+    assert t.shape == (0, 2, 2)
+
+    with pytest.raises(hurray.BufferError):
+        hurray.Tensor(
+            bytes(0),
+            dtype,
+            [0, 2, 2],
+            extension_type=_int24(),
+            layout=layout,
+            aux_buffers=[b"", struct.pack("I", 0)],
+        )
+
+
+# ── A stride vector must address the buffer it is given ───────────────────────
+
+
+def test_a_layout_reaching_before_the_buffer_is_rejected():
+    """Negative strides are valid in the format, but need a byte_offset to start from.
+
+    `hurray.Tensor` places element [0, ..., 0] at byte 0, so strides [-1] over [2] put
+    logical element 1 four bytes before the buffer however large the buffer is.
+    """
+    with pytest.raises(hurray.InvalidDescriptorError) as exc:
+        hurray.Tensor(bytes(8), hurray.float32, [2], layout=hurray.StridedLayout([-1]))
+    assert "before the start of the buffer" in str(exc.value)
+
+
+def test_a_reversed_axis_of_extent_one_reaches_nothing():
+    """A negative stride on a singleton axis is unobservable, and stays accepted."""
+    t = hurray.Tensor(bytes(4), hurray.float32, [1], layout=hurray.StridedLayout([-1]))
+    assert t.shape == (1,)
+
+
+def test_a_broadcast_tensor_is_sized_by_its_physical_extent():
+    """A zero stride stores one element for every index along its axis.
+
+    The element count says eight bytes; the layout stores four. Sizing by the element
+    count rejected a valid broadcast descriptor outright.
+    """
+    t = hurray.Tensor(bytes(4), hurray.float32, [2], layout=hurray.StridedLayout([0]))
+    assert t.shape == (2,)
+
+    # Partially broadcast: [3, 4] with strides [0, 1] spans four elements, not twelve.
+    t = hurray.Tensor(
+        bytes(16), hurray.float32, [3, 4], layout=hurray.StridedLayout([0, 1])
+    )
+    assert t.shape == (3, 4)
 
 
 # ── Composite authoring ───────────────────────────────────────────────────────

@@ -175,17 +175,43 @@ impl ExtensionTypeDescriptor {
     /// # Ok::<(), hurray_core::Error>(())
     /// ```
     pub fn buffer_size_bytes(&self, element_count: u64) -> u64 {
-        if self.bit_width >= 8 {
+        self.buffer_size_bytes_checked(u128::from(element_count))
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Returns the buffer size in bytes for `element_count` elements of this type, or
+    /// `None` when that size does not fit `uint64`.
+    ///
+    /// The checked counterpart of [`Self::buffer_size_bytes`], which saturates — and the
+    /// one a validator wants, for the same reason
+    /// [`buffer_size_bytes_checked`][crate::buffer_size_bytes_checked] exists: a
+    /// requirement beyond `uint64` is a descriptor no buffer table can satisfy, and
+    /// saying so beats returning a very large number. The count is a `uint128` because a
+    /// physical extent is a product of several `uint64` descriptor fields.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::descriptor::ExtensionTypeDescriptor;
+    ///
+    /// let ext = ExtensionTypeDescriptor::new(24, 1, false, true, 0, 0, 0, 0, false, false)?;
+    /// assert_eq!(ext.buffer_size_bytes_checked(10), Some(30));
+    ///
+    /// // 3 * 2^62 bytes still fits; 3 * 2^63 does not.
+    /// assert_eq!(ext.buffer_size_bytes_checked(1u128 << 62), Some(3 << 62));
+    /// assert_eq!(ext.buffer_size_bytes_checked(1u128 << 63), None);
+    /// # Ok::<(), hurray_core::Error>(())
+    /// ```
+    pub fn buffer_size_bytes_checked(&self, element_count: u128) -> Option<u64> {
+        let bytes = if self.bit_width >= 8 {
             // Whole-byte type: packing_factor is 1, so the width divides exactly.
-            // Saturating, like the generic `buffer_size_bytes`: a declared bit_width is a
-            // uint32, so the product leaves uint64 long before the element count does, and
-            // a wrapped size would understate a buffer requirement rather than fail it.
-            let bytes = u128::from(element_count) * u128::from(self.bit_width / 8);
-            bytes.try_into().unwrap_or(u64::MAX)
+            element_count.checked_mul(u128::from(self.bit_width / 8))?
         } else {
             // Sub-byte: the packing rule guarantees packing_factor elements per byte.
-            element_count.div_ceil(u64::from(self.packing_factor))
-        }
+            // Dividing first, so this branch cannot overflow.
+            element_count.div_ceil(u128::from(self.packing_factor))
+        };
+        bytes.try_into().ok()
     }
 
     /// Encodes this descriptor into `w` as an exact [`EXT_TYPE_BYTE_LEN`]-byte block.

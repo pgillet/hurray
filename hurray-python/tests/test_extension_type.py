@@ -197,8 +197,9 @@ def test_section_without_an_extension_dtype_is_rejected():
 
 
 def test_buffer_is_sized_from_the_section():
-    # Without the section this check computes 0 and waves an empty buffer through.
-    with pytest.raises(hurray.BufferError, match="need at least 12 bytes"):
+    # The section carries the width: without it the generic helper reports bit_width 0
+    # and every such buffer would be sized at zero bytes.
+    with pytest.raises(hurray.BufferError, match="implies at least 12"):
         hurray.Tensor(
             bytes(4), hurray.Dtype.from_tag(PRIVATE_TAG), [4], extension_type=_int24()
         )

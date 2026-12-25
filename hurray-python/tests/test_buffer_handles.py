@@ -291,3 +291,43 @@ def test_sync_mode_survives_a_stream_round_trip():
     (back,) = list(hurray.StreamReader(writer.getvalue()))
     assert back.buffer_handles[0].sync_mode == "producer_synced"
 
+
+
+# ── A size no buffer can have is an exception, not a panic ────────────────────
+
+
+def test_an_allocation_beyond_uint64_raises_rather_than_aborting():
+    """`zeros` and its siblings allocate, so they must answer for an impossible size.
+
+    2^62 float32 elements need 2^64 bytes. The saturating sizing helper reports
+    u64::MAX, which reached `Vec` as a capacity and aborted the interpreter; before it
+    saturated it wrapped to 0 and built a tensor with an empty buffer, which is worse.
+    """
+    for build in (
+        lambda: hurray.zeros([1 << 62], dtype=hurray.float32),
+        lambda: hurray.ones([1 << 62], dtype=hurray.float32),
+        lambda: hurray.empty([1 << 62], dtype=hurray.float32),
+        lambda: hurray.full([1 << 62], 1.0, dtype=hurray.float32),
+    ):
+        with pytest.raises(hurray.BufferError) as exc:
+            build()
+        assert "uint64" in str(exc.value) or "allocate" in str(exc.value)
+
+
+def test_an_element_count_beyond_uint64_raises_rather_than_allocating_nothing():
+    """A shape whose product overflows was read as zero elements and silently built."""
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.zeros([1 << 32, 1 << 32], dtype=hurray.uint8)
+    assert "2^64" in str(exc.value)
+
+
+def test_a_size_inside_uint64_but_past_what_a_vec_can_hold_raises():
+    """uint64 names 2^62 float16 elements as 2^63 bytes; no Vec holds that many.
+
+    This is the arithmetic boundary, checked before anything is requested from the
+    allocator. A size the machine merely does not have is a different thing — a genuine
+    allocation failure, which Rust answers by aborting (issue #346).
+    """
+    with pytest.raises(hurray.BufferError) as exc:
+        hurray.zeros([1 << 62], dtype=hurray.float16)
+    assert "allocate" in str(exc.value)
