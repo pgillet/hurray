@@ -143,9 +143,10 @@ fn layout_tag(handle: *mut HurrayDescriptor) -> u8 {
 fn main() {
     // ── A sparse descriptor: the case that motivated this ─────────────────────
     //
-    // 137 stored non-zeros in an 8×8 matrix. Without the nnz read, a consumer
+    // 37 stored non-zeros in an 8×8 matrix — fewer than its 64 coordinates, which a
+    // descriptor claiming more than that could not have. Without the nnz read, a consumer
     // knows the buffers exist but not how much of them is meaningful.
-    let bytes = encode(LayoutDescriptor::Csr(CsrLayout::new(137)), vec![8, 8], 3);
+    let bytes = encode(LayoutDescriptor::Csr(CsrLayout::new(37)), vec![8, 8], 3);
     let csr = decode(&bytes);
 
     println!("CSR descriptor");

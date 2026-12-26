@@ -884,7 +884,10 @@ mod tests {
         let layout = LayoutDescriptor::Composite(
             CompositeLayout::new(CompositionRule::Partition, 0).unwrap(),
         );
-        let head = TensorDescriptor::new(
+        // Rejected at construction now, not at composition: `TensorDescriptor::new` applies
+        // the layout's own rules against the shape, and a partition head requires a fully
+        // static one. Earlier is strictly better — the head never exists to be composed.
+        let err = TensorDescriptor::new(
             1,
             0,
             crate::ElementType::Float32,
@@ -897,9 +900,8 @@ mod tests {
             None,
             None,
         )
-        .unwrap();
-        let err = CompositeTensor::new(head, vec![]).unwrap_err();
-        assert!(matches!(err, Error::InvalidLayout(_)));
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
     }
 
     // ── Overlay ──────────────────────────────────────────────────────────────

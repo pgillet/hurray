@@ -116,9 +116,10 @@ fn destroy(handle: *mut HurrayDescriptor) {
 
 #[test]
 fn reads_csr_nnz() {
-    let bytes = encode(LayoutDescriptor::Csr(CsrLayout::new(137)), vec![8, 8], 3);
+    // 37 of the 8x8 shape's 64 coordinates: nnz must fit the shape it describes.
+    let bytes = encode(LayoutDescriptor::Csr(CsrLayout::new(37)), vec![8, 8], 3);
     let h = decode(&bytes);
-    assert_eq!(scalar(h, HURRAY_LAYOUT_FIELD_CSR_NNZ), 137);
+    assert_eq!(scalar(h, HURRAY_LAYOUT_FIELD_CSR_NNZ), 37);
     destroy(h);
 }
 

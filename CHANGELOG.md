@@ -946,6 +946,14 @@ workspace share one version and are released together.
   must then be satisfied exactly. `docs/impl/python-bindings.md` now scopes its own
   over-sized-buffers permission accordingly, which is the contradiction the issue surfaced.
 
+- **`hurray-core` never applied a layout's own rules at construction or decoding**.
+  `LayoutDescriptor::validate_against_shape` holds every rank and shape rule a layout
+  states, and neither `TensorDescriptor::new` nor `decode` had ever called it — so those
+  rules were enforced for a caller going through the Python binding and for nobody else. A
+  CSR descriptor of rank 3, or one claiming a stored entry at a coordinate that does not
+  exist, was accepted by core and by the wire decoder. Both paths now apply it, which is
+  also what makes the sparse bound below reachable from anywhere but Python.
+
 - **`hurray-core`: a sparse layout could declare more stored entries than the shape has
   coordinates** ([#347](https://github.com/pgillet/hurray/issues/347)). `nnz` counts stored
   entries, each occupying a logical coordinate, and `layouts/coo.md` § Storage Invariants
@@ -959,6 +967,11 @@ workspace share one version and are released together.
   `float32` view backed by no bytes at all, which a DLPack consumer would read. Three of
   `hurray-core`'s own tests asserted that `nnz = u64::MAX` over a 100×100 shape was
   structurally valid; they now assert the bound that makes it impossible.
+
+  A shape that is both empty and dynamic is covered too: `element_count` reports `None` for
+  any shape carrying a dynamic dimension, so the coordinate bound alone would have skipped
+  `[0, None]` — and an unresolved dimension cannot add a coordinate to a shape that has
+  none. Emptiness is asked separately, and first.
 
 - **`hurray-python`: an overflowing size computation disabled the check it was making**
   ([#332](https://github.com/pgillet/hurray/issues/332), external review of PR #330 § 4.2).
@@ -1020,11 +1033,16 @@ workspace share one version and are released together.
   for sizing a buffer, since a buffer declaring `u64::MAX` compares equal to a saturated
   requirement that was really larger.
 
-- **`hurray-core`: `Shape::element_count` depended on dimension order**. `[2^32, 2^32, 0]`
-  is empty and its count is `0`, but multiplying left to right overflowed `uint64` before
-  reaching the zero and returned `None` — so `Tensor.size` reported "unknown" for a
-  statically empty tensor, and the new allocation guard rejected `hurray.zeros` of a shape
-  needing no allocation. A zero dimension is now answered before the product is taken.
+- **`hurray-core`: emptiness was answered after arithmetic that emptiness makes
+  unnecessary**, in three places, each of which made the answer depend on where the zero
+  dimension sat. `Shape::element_count` multiplied left to right, so `[2^32, 2^32, 0]`
+  overflowed before reaching the zero and returned `None` — `Tensor.size` then reported
+  "unknown" for a statically empty tensor, and the allocation guard rejected `hurray.zeros`
+  of a shape needing no allocation at all. `element_offset_span` and `buffer_element_count`
+  computed strides first, and row-major strides are products of the *trailing* dimensions,
+  so `[0, 2^32, 2^32]` overflowed where the same dimensions with the zero last did not:
+  `hurray.Tensor(b"", float32, [0, 2^32, 2^32])` was refused while `hurray.zeros` of it
+  succeeded. All three ask first now. A zero dimension is now answered before the product is taken.
 
 - **`hurray-core`: a quantized axis could be a dynamic dimension**. Every axis-bearing
   scheme requires `shape[axis]` to be resolved, since the parameter count is a function of
