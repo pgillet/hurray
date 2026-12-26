@@ -235,8 +235,9 @@ pub fn build_capsule(
         .is_some_and(|v| v.is_empty() && ndim > 0);
     if is_unsupported_layout {
         return Err(UnsupportedError::new_err(
-            "tensor layout cannot be expressed as DLPack strides (e.g. tiled, Morton); \
-             use __hurray__ instead",
+            "this tensor cannot be expressed as DLPack strides — either the layout has no \
+             stride form (tiled, Morton, Hilbert, sparse) or a stride this shape implies \
+             is beyond the int64 DLPack carries them in; use __hurray__ instead",
         ));
     }
     let dl_strides: Option<Box<[i64]>> = strides_opt.map(|v| v.into_boxed_slice());
@@ -412,7 +413,19 @@ pub fn strides_for_layout(layout: &LayoutDescriptor, shape: &[u64]) -> Option<Ve
             }
             let mut strides = vec![1i64; ndim];
             for i in 1..ndim {
-                strides[i] = strides[i - 1] * (shape[i - 1] as i64);
+                // Checked: DLPack carries strides as int64, and a shape like
+                // [2^32, 2^32, 0] implies 2^64 for its last axis. Unrepresentable is
+                // reported through the same sentinel as an inexpressible layout, because
+                // it is the same answer — these strides cannot be put in a DLPack tensor —
+                // and inventing a representable number instead would describe a layout the
+                // producer never declared.
+                let Some(next) = i64::try_from(shape[i - 1])
+                    .ok()
+                    .and_then(|dim| strides[i - 1].checked_mul(dim))
+                else {
+                    return Some(Vec::new());
+                };
+                strides[i] = next;
             }
             Some(strides)
         }

@@ -840,15 +840,42 @@ def test_nnz_cannot_exceed_the_coordinates_the_shape_offers():
         )
     assert "coordinate" in str(exc.value)
 
-    # One entry per coordinate is the boundary, and it is valid.
+    # One entry per coordinate is the boundary, and it is valid — with the four
+    # coordinates of a 2x2 tensor, not eight ascending integers three of which are
+    # outside it. A positive control should not lean on coordinate contents going
+    # unchecked.
     t = hurray.Tensor(
         struct.pack("4f", *range(4)),
         hurray.float32,
         [2, 2],
         layout=hurray.CooLayout(nnz=4),
-        aux_buffers=[struct.pack("<8Q", *range(8))],
+        aux_buffers=[struct.pack("<8Q", 0, 0, 0, 1, 1, 0, 1, 1)],
     )
     assert t.nnz == 4
+
+
+# ── An empty tensor is empty whatever its tiling (#289 does not reach it) ─────
+
+
+def test_an_empty_tile_grid_needs_no_storage_whatever_its_strides():
+    """A strided tile grid over an empty tensor has no tiles to place.
+
+    The unresolved question in #289 is where *non-empty* tiles sit; it does not reach a
+    grid with none, so the extent is zero and the descriptor is valid. Sizing must not
+    depend on the tiling subtype for a tensor that addresses nothing.
+    """
+    for strides in ([-1, 1], [4, 1], [1, 1]):
+        layout = hurray.TiledLayout([1, 1], outer_layout="strided", outer_strides=strides)
+        t = hurray.Tensor(b"", hurray.float32, [0, 2], layout=layout)
+        assert t.size == 0 and t.shape == (0, 2)
+
+        # Still exactly zero: an empty tensor permits no unused storage.
+        with pytest.raises(hurray.BufferError):
+            hurray.Tensor(bytes(16), hurray.float32, [0, 2], layout=layout)
+
+    # A strided *inner* layout, the other half of the same question.
+    inner = hurray.TiledLayout([1, 1], inner_layout="strided", inner_strides=[1, 1])
+    assert hurray.Tensor(b"", hurray.float32, [0, 2], layout=inner).size == 0
 
 
 # ── An extent the spec does not state is not a smaller extent (#289, #291) ────
@@ -887,6 +914,74 @@ def test_an_ordinary_tiled_layout_is_undisturbed():
     assert t.shape == (6, 8)
     with pytest.raises(hurray.BufferError):
         hurray.Tensor(bytes(192), hurray.float32, [6, 8], layout=hurray.TiledLayout([4, 5]))
+
+
+# ── A component view must have an established extent ──────────────────────────
+
+
+def test_a_pointer_array_needs_its_dimension_resolved():
+    """row_ptr holds one entry per row plus one, so an unresolved row count has no shape.
+
+    DYNAMIC is u64::MAX on the wire, so the addition wrapped to zero in a release build
+    and panicked in a debug one — handing back a zero-length view of a buffer that is
+    supposed to describe the rows of the tensor.
+    """
+    csr = hurray.Tensor(
+        b"",
+        hurray.float32,
+        [None, 2],
+        layout=hurray.CsrLayout(nnz=0),
+        aux_buffers=[b"", struct.pack("<2Q", 0, 0)],
+    )
+    with pytest.raises(hurray.InvalidDescriptorError) as exc:
+        csr.row_ptr
+    assert "still dynamic" in str(exc.value)
+
+    csc = hurray.Tensor(
+        b"",
+        hurray.float32,
+        [2, None],
+        layout=hurray.CscLayout(nnz=0),
+        aux_buffers=[b"", struct.pack("<2Q", 0, 0)],
+    )
+    with pytest.raises(hurray.InvalidDescriptorError):
+        csc.col_ptr
+
+    # Resolved, the same accessor works: three entries for two rows.
+    resolved = hurray.Tensor(
+        b"",
+        hurray.float32,
+        [2, 2],
+        layout=hurray.CsrLayout(nnz=0),
+        aux_buffers=[b"", struct.pack("<3Q", 0, 0, 0)],
+    )
+    assert resolved.row_ptr.shape == (3,)
+
+
+def test_an_undersized_csf_component_is_rejected():
+    """CSF states three of its 2*rank+1 sizes, and each is a negative control."""
+    rank3 = [2, 2, 2]
+    ok = [
+        struct.pack("2f", 1.0, 2.0),  # values: nnz = 2
+        struct.pack("<2Q", 0, 2),  # pos_0: always two entries
+        struct.pack("<Q", 0),  # crd_0
+        struct.pack("<Q", 0),  # pos_1
+        struct.pack("<Q", 0),  # crd_1
+        struct.pack("<Q", 0),  # pos_2
+        struct.pack("<2Q", 0, 1),  # crd_2 (leaf): one entry per stored value
+    ]
+    layout = hurray.CsfLayout(nnz=2, mode_order=[0, 1, 2])
+    t = hurray.Tensor(ok[0], hurray.float32, rank3, layout=layout, aux_buffers=ok[1:])
+    assert t.layout.nnz == 2
+
+    # Each stated size, one byte short of what the descriptor requires.
+    for index, short in ((0, struct.pack("f", 1.0)), (1, struct.pack("<Q", 0)), (6, struct.pack("<Q", 0))):
+        buffers = list(ok)
+        buffers[index] = short
+        with pytest.raises(hurray.BufferError):
+            hurray.Tensor(
+                buffers[0], hurray.float32, rank3, layout=layout, aux_buffers=buffers[1:]
+            )
 
 
 # ── Composite authoring ───────────────────────────────────────────────────────

@@ -429,33 +429,6 @@ impl LayoutDescriptor {
     /// let u = LayoutDescriptor::Unknown(UnknownLayout::new(0x0C, vec![]).unwrap());
     /// assert_eq!(u.buffer_count(), None);
     /// ```
-    /// The number of stored entries a sparse layout declares, or `None` for a layout that
-    /// stores every coordinate.
-    ///
-    /// This is the layout descriptor's `nnz` — the **stored** count, which `memory-layout.md`
-    /// § Stored Entries and `nnz` makes authoritative for sizing and addressing, and which a
-    /// stored zero still counts towards. It is not the statistics section's `nnz`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use hurray_core::layout::{CooLayout, LayoutDescriptor};
-    ///
-    /// let coo = LayoutDescriptor::Coo(CooLayout::new(4, false));
-    /// assert_eq!(coo.declared_stored_entries(), Some(4));
-    /// assert_eq!(LayoutDescriptor::RowMajor.declared_stored_entries(), None);
-    /// ```
-    #[inline]
-    pub fn declared_stored_entries(&self) -> Option<u64> {
-        match self {
-            Self::Coo(l) => Some(l.nnz),
-            Self::Csr(l) => Some(l.nnz),
-            Self::Csc(l) => Some(l.nnz),
-            Self::Csf(l) => Some(l.nnz),
-            _ => None,
-        }
-    }
-
     #[inline]
     pub fn buffer_count(&self) -> Option<NonZeroU8> {
         match self {
@@ -492,6 +465,34 @@ impl LayoutDescriptor {
 
             // Private and unknown: buffer requirements are not known statically.
             Self::PrivateExtension(_) | Self::Unknown(_) => None,
+        }
+    }
+
+    /// The number of stored entries this layout declares, or `None` for a layout that
+    /// declares no such count — which is every layout but the four sparse ones: the dense
+    /// and curve layouts, block-paged, composite, private and unknown alike.
+    ///
+    /// This is the layout descriptor's `nnz` — the **stored** count, which `memory-layout.md`
+    /// § Stored Entries and `nnz` makes authoritative for sizing and addressing, and which a
+    /// stored zero still counts towards. It is not the statistics section's `nnz`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::layout::{CooLayout, LayoutDescriptor};
+    ///
+    /// let coo = LayoutDescriptor::Coo(CooLayout::new(4, false));
+    /// assert_eq!(coo.declared_stored_entries(), Some(4));
+    /// assert_eq!(LayoutDescriptor::RowMajor.declared_stored_entries(), None);
+    /// ```
+    #[inline]
+    pub fn declared_stored_entries(&self) -> Option<u64> {
+        match self {
+            Self::Coo(l) => Some(l.nnz),
+            Self::Csr(l) => Some(l.nnz),
+            Self::Csc(l) => Some(l.nnz),
+            Self::Csf(l) => Some(l.nnz),
+            _ => None,
         }
     }
 
@@ -1009,9 +1010,26 @@ impl LayoutDescriptor {
     /// ```
     pub fn element_offset_span(&self, shape: &Shape) -> crate::Result<Option<(i64, i64)>> {
         let dims = shape.dims();
-        // Before the strides, not after: an empty tensor spans nothing, and for a
-        // row-major [0, 2^32, 2^32] the stride products overflow on the way to that
-        // answer — making it depend on where the zero dimension happens to sit.
+        // Structure first, arithmetic second, and emptiness in between. A stride vector of
+        // the wrong rank is malformed whether or not the tensor is empty, so the shortcut
+        // below must not be reachable without this check; but the *products* of an empty
+        // shape's dimensions are arithmetic the answer does not need, and for a row-major
+        // [0, 2^32, 2^32] they overflow — which made the answer depend on where the zero
+        // dimension happened to sit.
+        if let Self::Strided(s) = self {
+            if s.strides.len() != dims.len() {
+                return Err(Error::IndexRankMismatch {
+                    index_rank: s.strides.len(),
+                    shape_rank: dims.len(),
+                });
+            }
+        } else if !matches!(self, Self::RowMajor | Self::ColMajor) {
+            // Not an affine layout: no stride form to span, empty or not.
+            return Ok(None);
+        }
+        if let Some(dim) = dims.iter().position(|&d| d == crate::DYNAMIC) {
+            return Err(Error::DynamicDimInIndexing { dim: dim as u32 });
+        }
         if dims.contains(&0) {
             return Ok(Some((0, 0)));
         }
@@ -1229,12 +1247,15 @@ impl LayoutDescriptor {
         let dims = shape.dims();
         match self {
             Self::RowMajor | Self::ColMajor | Self::Strided(_) => {
-                if dims.contains(&0) {
-                    return Ok(Some(0));
-                }
+                // The span validates structure before it short-circuits on emptiness, so
+                // a malformed stride rank is still an error here and an empty shape still
+                // avoids the arithmetic it does not need: it spans (0, 0).
                 let Some((min, max)) = self.element_offset_span(shape)? else {
                     return Ok(None);
                 };
+                if dims.contains(&0) {
+                    return Ok(Some(0));
+                }
                 // Inclusive span, so the count is one more than the difference. A
                 // broadcast axis contributes nothing to it, which is why a broadcast
                 // tensor's buffer is smaller than its element count.

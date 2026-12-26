@@ -88,6 +88,46 @@ pub struct Tensor {
     pub device_py: Py<Device>,
 }
 
+/// The shape of a component view holding `count` elements.
+///
+/// `count` comes from a descriptor field — `nnz`, a byte size — and `DYNAMIC` is
+/// `u64::MAX`, so a concrete count of `u64::MAX` would build a shape whose dimension reads
+/// as *unresolved* rather than as itself. The two are different claims and a view must not
+/// confuse them, so the collision is refused with the reason it actually has.
+fn component_shape(dims: Vec<u64>, field: &str) -> PyResult<Shape> {
+    if dims.contains(&DYNAMIC) {
+        return Err(InvalidDescriptorError::new_err(format!(
+            "{field} declares {} elements, which collides with the dynamic-dimension \
+             sentinel and cannot be the extent of a view",
+            DYNAMIC
+        )));
+    }
+    Shape::new(dims).map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))
+}
+
+/// The shape of a CSR/CSC pointer array: one entry per slice along `dim`, plus one.
+///
+/// Both inputs come from a descriptor, and both can make the arithmetic meaningless: an
+/// unresolved dimension is the `DYNAMIC` sentinel (`u64::MAX`), which `+ 1` wraps to zero
+/// in a release build and panics in a debug one — and `data-model.md` § Dynamic Dimensions
+/// forbids computing a buffer size from one in any case. A resolved dimension at the very
+/// top of the range cannot have a pointer array either, since the count does not fit.
+fn pointer_array_shape(dim: u64, field: &str, slices: &str) -> PyResult<Shape> {
+    if dim == DYNAMIC {
+        return Err(InvalidDescriptorError::new_err(format!(
+            "{field} needs one entry per {slices} plus one, and this tensor's {slices} \
+             dimension is still dynamic; resolve the shape before asking for it"
+        )));
+    }
+    let entries = dim.checked_add(1).ok_or_else(|| {
+        InvalidDescriptorError::new_err(format!(
+            "{field} would need {dim} + 1 entries, which no uint64 count can name"
+        ))
+    })?;
+    Shape::new(vec![entries])
+        .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))
+}
+
 #[pymethods]
 impl Tensor {
     // ── Constructor ───────────────────────────────────────────────────────────
@@ -574,8 +614,7 @@ impl Tensor {
                 other => return Err(no_such_attribute("values", layout_name(other))),
             }
         };
-        let shape = Shape::new(vec![nnz])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
+        let shape = component_shape(vec![nnz], "values")?;
         Self::component_view(slf, 0, shape, element_type)
     }
 
@@ -599,8 +638,7 @@ impl Tensor {
                 other => return Err(no_such_attribute("indices", layout_name(other))),
             }
         };
-        let shape = Shape::new(vec![nnz, rank])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
+        let shape = component_shape(vec![nnz, rank], "indices")?;
         Self::uint64_component_view(slf, 1, shape)
     }
 
@@ -624,8 +662,7 @@ impl Tensor {
                 other => return Err(no_such_attribute("col_indices", layout_name(other))),
             }
         };
-        let shape = Shape::new(vec![nnz])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
+        let shape = component_shape(vec![nnz], "an index array")?;
         Self::uint64_component_view(slf, 1, shape)
     }
 
@@ -655,9 +692,7 @@ impl Tensor {
                 other => return Err(no_such_attribute("row_ptr", layout_name(other))),
             }
         };
-        let shape = Shape::new(vec![nrows + 1])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
-        Self::uint64_component_view(slf, 2, shape)
+        Self::uint64_component_view(slf, 2, pointer_array_shape(nrows, "row_ptr", "rows")?)
     }
 
     /// A 1-D `uint8` view over the buffer at descriptor index `index`.
@@ -705,8 +740,7 @@ impl Tensor {
                 })?
                 .byte_size()
         };
-        let shape = Shape::new(vec![byte_size])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
+        let shape = component_shape(vec![byte_size], "this buffer")?;
         Self::component_view(slf, index, shape, hurray_core::ElementType::Uint8)
     }
 
@@ -730,8 +764,7 @@ impl Tensor {
                 other => return Err(no_such_attribute("row_indices", layout_name(other))),
             }
         };
-        let shape = Shape::new(vec![nnz])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
+        let shape = component_shape(vec![nnz], "an index array")?;
         Self::uint64_component_view(slf, 1, shape)
     }
 
@@ -761,9 +794,7 @@ impl Tensor {
                 other => return Err(no_such_attribute("col_ptr", layout_name(other))),
             }
         };
-        let shape = Shape::new(vec![ncols + 1])
-            .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))?;
-        Self::uint64_component_view(slf, 2, shape)
+        Self::uint64_component_view(slf, 2, pointer_array_shape(ncols, "col_ptr", "columns")?)
     }
 
     /// The quantization scheme, or `None` if the tensor is not quantized.
@@ -1679,16 +1710,27 @@ impl Tensor {
         // same fail-open shape this PR exists to remove, and it had been written into the
         // defensive check itself.
         //
-        // Defensive is the right word: no caller can reach either case today, because the
-        // parent descriptor's own rules already bound every component this constructs — a
-        // sparse values buffer is sized from `nnz`, and a `nnz` whose byte size leaves
-        // uint64 is refused before the parent exists. The guard is here for the next
-        // caller, which is exactly why it must not be the one that fails open.
+        // Not hypothetical, either: `hurray.Tensor` validates buffer sizes before building
+        // a descriptor, but the stream and native-protocol paths construct one from a
+        // descriptor and borrowed buffers that arrived together, and a component view is
+        // then taken over whatever came with them. An earlier version of this comment
+        // claimed no caller could reach the guard; that was true only of the direct
+        // constructor.
+        //
+        // A dynamic dimension is not an exemption. The shape of a *view* is the extent its
+        // consumer will read, so an unresolved one means the extent is not established —
+        // the distinction this whole change exists to keep — and a view cannot be handed
+        // out against it. The parent descriptor may carry dynamic dimensions all it likes;
+        // materializing a component from one is where that has to stop.
+        if shape.has_dynamic() {
+            return Err(BufferError::new_err(format!(
+                "a view of shape {:?} has an unresolved dimension, so no borrowed length \
+                 can be shown to hold it; resolve the shape before taking a component view",
+                shape.dims(),
+            )));
+        }
         let required = match shape.element_count() {
             Some(count) => hurray_core::buffer_size_bytes_checked(element_type, u128::from(count)),
-            // An unresolved dimension: the shape is not yet a claim about any extent, and
-            // a view is built from the shape it is given.
-            None if shape.has_dynamic() => Some(0),
             None => None,
         };
         match required {
