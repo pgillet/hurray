@@ -772,6 +772,61 @@ mod tests {
         pyo3::Python::initialize();
     }
 
+    /// The conversion seam that does **not** run the direct constructor's buffer-size
+    /// validation: a descriptor and its buffers arrive together off the wire, and a
+    /// component view is then taken over whatever came with them.
+    ///
+    /// A COO descriptor claiming 2^62 stored entries is within its shape's coordinate
+    /// count, so core accepts it, and its values buffer would need 2^64 bytes — which no
+    /// `byte_size` can name. The borrowed-view guard is the thing standing between that
+    /// descriptor and a consumer reading a 2^62-element `float32` array out of nothing.
+    #[test]
+    fn a_component_view_of_a_streamed_descriptor_must_have_an_establishable_extent() {
+        use hurray_core::layout::CooLayout;
+
+        init();
+        pyo3::Python::attach(|py| {
+            let _m = crate::tensor::tests::build_module(py);
+            let handle = |bytes: u64| {
+                BufferHandle::new(
+                    bytes,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap()
+            };
+            let descriptor = TensorDescriptor::new(
+                1,
+                0,
+                ElementType::Float32,
+                Shape::new(vec![1 << 31, 1 << 31]).unwrap(),
+                0,
+                LayoutDescriptor::Coo(CooLayout::new(1 << 62, false)),
+                vec![handle(0), handle(0)],
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("2^62 entries fit 2^62 coordinates, so core accepts this descriptor");
+
+            let tensor = stream_tensor_to_py(
+                py,
+                descriptor,
+                vec![bytes::Bytes::new(), bytes::Bytes::new()],
+            )
+            .expect("the seam itself does not size buffers");
+
+            // Asking for the values is where the promise would be handed over.
+            let values = tensor.bind(py).getattr("values");
+            assert!(
+                values.is_err(),
+                "a 2^62-element view over zero bytes must not be handed out"
+            );
+        });
+    }
+
     fn buf(byte_size: u64) -> BufferHandle {
         buf_aligned(byte_size, MIN_BUFFER_ALIGNMENT)
     }

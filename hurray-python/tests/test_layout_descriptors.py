@@ -960,28 +960,38 @@ def test_a_pointer_array_needs_its_dimension_resolved():
 
 def test_an_undersized_csf_component_is_rejected():
     """CSF states three of its 2*rank+1 sizes, and each is a negative control."""
+    # A conforming tree for the coordinates (0, 0, 0) and (0, 0, 1): each pos array
+    # delimits the nodes of the level below it, and the leaf crd holds one entry per
+    # stored value (csf.md § Storage Invariants). A positive control has to be a real
+    # representation, not merely the right buffer lengths.
     rank3 = [2, 2, 2]
     ok = [
         struct.pack("2f", 1.0, 2.0),  # values: nnz = 2
-        struct.pack("<2Q", 0, 2),  # pos_0: always two entries
-        struct.pack("<Q", 0),  # crd_0
-        struct.pack("<Q", 0),  # pos_1
+        struct.pack("<2Q", 0, 1),  # pos_0: the root delimits one level-0 node
+        struct.pack("<Q", 0),  # crd_0: that node's coordinate
+        struct.pack("<2Q", 0, 1),  # pos_1: one node, delimiting one child
         struct.pack("<Q", 0),  # crd_1
-        struct.pack("<Q", 0),  # pos_2
+        struct.pack("<2Q", 0, 2),  # pos_2: one node, delimiting two leaves
         struct.pack("<2Q", 0, 1),  # crd_2 (leaf): one entry per stored value
     ]
     layout = hurray.CsfLayout(nnz=2, mode_order=[0, 1, 2])
     t = hurray.Tensor(ok[0], hurray.float32, rank3, layout=layout, aux_buffers=ok[1:])
     assert t.layout.nnz == 2
 
-    # Each stated size, one byte short of what the descriptor requires.
-    for index, short in ((0, struct.pack("f", 1.0)), (1, struct.pack("<Q", 0)), (6, struct.pack("<Q", 0))):
+    # Each of the three sizes the descriptor states, one entry short — and the message
+    # must name the component that is short, not merely raise.
+    for index, short, role in (
+        (0, struct.pack("f", 1.0), "values"),
+        (1, struct.pack("<Q", 0), "pos"),
+        (6, struct.pack("<Q", 0), "crd"),
+    ):
         buffers = list(ok)
         buffers[index] = short
-        with pytest.raises(hurray.BufferError):
+        with pytest.raises(hurray.BufferError) as exc:
             hurray.Tensor(
                 buffers[0], hurray.float32, rank3, layout=layout, aux_buffers=buffers[1:]
             )
+        assert f"buffer {index} ({role})" in str(exc.value)
 
 
 # ── Composite authoring ───────────────────────────────────────────────────────

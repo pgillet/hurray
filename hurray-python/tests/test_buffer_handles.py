@@ -444,3 +444,35 @@ def test_a_stride_beyond_int64_is_reported_not_wrapped():
 
     ok = hurray.Tensor(bytes(24), hurray.float32, [2, 3], layout=hurray.ColMajorLayout())
     assert np.from_dlpack(ok).shape == (2, 3)
+
+
+def test_a_dlpack_capsule_needs_a_concrete_representable_shape():
+    """DLPack reads every shape entry as a number of elements.
+
+    An unresolved dimension used to leave as -1 — which a consumer reads as an extent,
+    not as "ask later" — and a dimension above int64 would be narrowed. A descriptor may
+    state either; a data capsule cannot, and `__hurray__` carries it unchanged.
+    """
+    import numpy as np
+
+    with pytest.raises(hurray.UnsupportedError) as exc:
+        hurray.Tensor(b"", hurray.float32, [None]).__dlpack__()
+    assert "unresolved" in str(exc.value)
+
+    with pytest.raises(hurray.UnsupportedError):
+        hurray.Tensor(b"", hurray.float32, [2, None, 3]).__dlpack__()
+
+    # The native protocol still carries it.
+    dynamic = hurray.Tensor(b"", hurray.float32, [None])
+    assert hurray.from_hurray(dynamic).shape == (None,)
+
+    # Representable empty shapes export, in both layouts.
+    for layout in (None, hurray.ColMajorLayout()):
+        kwargs = {} if layout is None else {"layout": layout}
+        assert np.from_dlpack(hurray.Tensor(b"", hurray.float32, [0, 4], **kwargs)).shape == (0, 4)
+
+    # And an ordinary tensor is untouched.
+    assert np.from_dlpack(hurray.Tensor(bytes(24), hurray.float32, [2, 3])).tolist() == [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ]

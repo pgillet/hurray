@@ -128,8 +128,16 @@ Functions that allocate a buffer or validate one against the shape — `zeros`, 
 `hurray.InvalidDescriptorError`, naming the call and the offending index.
 
 A tensor with a dynamic dimension MUST NOT render its buffer as data in `repr` or `str`:
-the wire sentinel reaches NumPy as `-1`, which means "infer this extent", so an
-unresolved dimension would print as an empty tensor.
+there is no extent to render, and an unresolved dimension would otherwise print as an
+empty tensor.
+
+For the same reason a **data capsule** cannot carry one. `__dlpack__` MUST refuse a tensor
+with an unresolved dimension, and MUST refuse a concrete dimension or stride beyond the
+`int64` DLPack carries them in, with `hurray.UnsupportedError` — DLPack reads every shape
+entry as a number of elements and gives a negative one no meaning, so emitting `-1` for
+"ask later", or a narrowed `-2` for `2^64 - 2`, describes a tensor that does not exist. A
+*descriptor* may state either thing, and `__hurray__` carries it unchanged; that is the
+difference between declaring a shape and publishing an extent somebody will read.
 
 ### Tier 1 dtype interop correspondence
 
