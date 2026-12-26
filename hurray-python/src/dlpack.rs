@@ -452,6 +452,48 @@ pub fn strides_for_layout(layout: &LayoutDescriptor, shape: &[u64]) -> Option<Ve
 mod tests {
     use super::*;
 
+    /// A concrete dimension beyond `i64::MAX` cannot come from `hurray.Tensor`, whose
+    /// shape argument is an `i64` — it arrives from a stream, a file, or `hurray-core`
+    /// directly, which is a reason to test it from Rust rather than to leave it untested.
+    #[test]
+    fn a_dimension_beyond_int64_is_refused_whatever_the_layout() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let owner = pyo3::types::PyBytes::new(py, &[]).into_any().unbind();
+            let mut byte = 0u8;
+            let ptr = (&mut byte) as *mut u8 as *mut c_void;
+            let capsule = |shape: &[u64], layout: &LayoutDescriptor| {
+                build_capsule(
+                    py,
+                    owner.clone_ref(py),
+                    ptr,
+                    ElementType::Float32,
+                    shape,
+                    layout,
+                    1, // kDLCPU
+                    0,
+                )
+            };
+
+            // u64::MAX - 1 is a legal static dimension and is not the dynamic sentinel.
+            // Cast, it would have become -2 and described a shape the tensor never had.
+            for layout in [LayoutDescriptor::RowMajor, LayoutDescriptor::ColMajor] {
+                let err = capsule(&[0, u64::MAX - 1], &layout).unwrap_err();
+                pyo3::Python::attach(|py| {
+                    let message = err.value(py).to_string();
+                    assert!(message.contains("int64"), "{message}");
+                    assert!(message.contains("dimension 1"), "{message}");
+                });
+
+                // The boundary below it is representable, and must still export.
+                assert!(
+                    capsule(&[0, i64::MAX as u64], &layout).is_ok(),
+                    "i64::MAX is the largest dimension DLPack can carry",
+                );
+            }
+        });
+    }
+
     #[test]
     fn float32_maps_to_dlpack() {
         let dt = element_type_to_dlpack(ElementType::Float32).unwrap();

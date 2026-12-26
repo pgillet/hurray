@@ -818,12 +818,15 @@ mod tests {
             )
             .expect("the seam itself does not size buffers");
 
-            // Asking for the values is where the promise would be handed over.
-            let values = tensor.bind(py).getattr("values");
-            assert!(
-                values.is_err(),
-                "a 2^62-element view over zero bytes must not be handed out"
-            );
+            // Asking for the values is where the promise would be handed over, and the
+            // refusal must come from the extent check rather than from something
+            // incidental — so the message is asserted, not merely the failure.
+            let err = tensor
+                .bind(py)
+                .getattr("values")
+                .expect_err("a 2^62-element view over zero bytes must not be handed out");
+            let message = err.value(py).to_string();
+            assert!(message.contains("uint64"), "{message}");
         });
     }
 

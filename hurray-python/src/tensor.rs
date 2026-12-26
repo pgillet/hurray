@@ -1898,18 +1898,30 @@ pub(crate) mod tests {
                 )
             };
 
+            let refused = |shape: hurray_core::Shape, len: usize, why: &str| {
+                let err = view(shape, len).expect_err(why);
+                let kind = Python::attach(|py| err.get_type(py).name().unwrap().to_string());
+                assert_eq!(kind, "BufferError", "{why}: wrong exception type");
+            };
+
             // An unresolved dimension is not an extent a consumer can read.
             let dynamic = hurray_core::Shape::new(vec![hurray_core::DYNAMIC]).unwrap();
-            assert!(view(dynamic, 8).is_err(), "unresolved shape");
+            refused(dynamic, 8, "unresolved shape");
 
             // An element count whose byte requirement leaves uint64: 2^62 float32
             // elements need 2^64 bytes. Unestablished, not satisfied.
             let huge = hurray_core::Shape::new(vec![1u64 << 62]).unwrap();
-            assert!(view(huge, 8).is_err(), "byte requirement beyond uint64");
+            refused(huge, 8, "byte requirement beyond uint64");
+
+            // And the independent condition: an element *count* past uint64, which the
+            // byte-requirement branch never sees because the count never arrives. A
+            // regression turning this into zero would pass every case above.
+            let uncountable = hurray_core::Shape::new(vec![1u64 << 32, 1u64 << 32]).unwrap();
+            refused(uncountable, 8, "element count beyond uint64");
 
             // A representable requirement larger than the storage supplied.
             let three = hurray_core::Shape::new(vec![3]).unwrap();
-            assert!(view(three, 8).is_err(), "12 bytes needed, 8 supplied");
+            refused(three, 8, "12 bytes needed, 8 supplied");
 
             // And the case that must still work: exactly covered.
             let two = hurray_core::Shape::new(vec![2]).unwrap();
