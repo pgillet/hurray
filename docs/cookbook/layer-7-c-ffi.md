@@ -300,7 +300,7 @@ arrays:
 ```c
 #include "hurray.h"
 
-/* A scalar: 137 stored non-zeros in this CSR matrix. */
+/* A scalar: 37 stored non-zeros in this CSR matrix. */
 uint64_t nnz;
 HurrayStatus s = hurray_descriptor_field_u64(
     desc, HURRAY_LAYOUT_FIELD_CSR_NNZ, 0, &nnz);
@@ -380,7 +380,7 @@ let bytes = TensorDescriptor::new(
     ElementType::Float32,
     Shape::new(vec![8, 8]).unwrap(),
     0,
-    LayoutDescriptor::Csr(CsrLayout::new(137)),
+    LayoutDescriptor::Csr(CsrLayout::new(37)),
     buffers,
     None,
     None,
@@ -404,7 +404,7 @@ assert_eq!(
     },
     HURRAY_OK
 );
-assert_eq!(nnz, 137);
+assert_eq!(nnz, 37);
 
 assert_eq!(unsafe { hurray_descriptor_destroy(desc) }, HURRAY_OK);
 ```

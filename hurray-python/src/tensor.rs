@@ -1673,16 +1673,39 @@ impl Tensor {
         // over DLPack, over the native protocol — so a shape larger than the storage is a
         // promise a consumer reads out of bounds on. Checked here as well as wherever the
         // view is derived from, because here is where the pointer and the length meet.
-        if let Some(count) = shape.element_count() {
-            let needed = hurray_core::buffer_size_bytes_checked(element_type, u128::from(count));
-            if needed.is_some_and(|n| n > len as u64) {
+        // Fails closed. Both `None`s here mean "this cannot be established", not "this is
+        // fine": an element count past uint64 and a byte requirement past uint64 are each
+        // a requirement no borrowed length can be shown to satisfy. Accepting them is the
+        // same fail-open shape this PR exists to remove, and it had been written into the
+        // defensive check itself.
+        //
+        // Defensive is the right word: no caller can reach either case today, because the
+        // parent descriptor's own rules already bound every component this constructs — a
+        // sparse values buffer is sized from `nnz`, and a `nnz` whose byte size leaves
+        // uint64 is refused before the parent exists. The guard is here for the next
+        // caller, which is exactly why it must not be the one that fails open.
+        let required = match shape.element_count() {
+            Some(count) => hurray_core::buffer_size_bytes_checked(element_type, u128::from(count)),
+            // An unresolved dimension: the shape is not yet a claim about any extent, and
+            // a view is built from the shape it is given.
+            None if shape.has_dynamic() => Some(0),
+            None => None,
+        };
+        match required {
+            Some(needed) if needed <= len as u64 => {}
+            Some(needed) => {
                 return Err(BufferError::new_err(format!(
-                    "a view of shape {:?} over {} byte(s) of {} needs {} — the borrowed \
-                     storage is smaller than the shape declared over it",
+                    "a view of shape {:?} over {} byte(s) of {} needs {needed} — the borrowed storage is smaller than the shape declared over it",
                     shape.dims(),
                     len,
                     crate::dtype::element_type_name(element_type),
-                    needed.unwrap_or(u64::MAX),
+                )));
+            }
+            None => {
+                return Err(BufferError::new_err(format!(
+                    "a view of shape {:?} of {} needs more bytes than a uint64 can name, so no borrowed storage can be shown to hold it",
+                    shape.dims(),
+                    crate::dtype::element_type_name(element_type),
                 )));
             }
         }

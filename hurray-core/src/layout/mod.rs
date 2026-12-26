@@ -571,11 +571,24 @@ impl LayoutDescriptor {
         // so `nnz = 1` over an empty shape would be satisfied by an empty values buffer
         // and hand a consumer a one-element view of nothing.
         if let Some(nnz) = self.declared_stored_entries() {
-            if let Some(coordinates) = shape.element_count() {
-                if nnz > coordinates {
+            if nnz > 0 {
+                // A zero dimension settles it on its own: no coordinate exists to store
+                // anything at, and an unresolved dimension elsewhere cannot add one. Asked
+                // separately because `element_count` reports `None` for any shape carrying
+                // a dynamic dimension, which would skip the bound below.
+                if shape.is_empty_tensor() {
                     return Err(Error::InvalidLayout(format!(
-                        "layout declares {nnz} stored entries, but this shape has only                          {coordinates} coordinate(s) to store them at"
+                        "layout declares {nnz} stored entries, but this shape has a zero dimension \
+                         and so offers no coordinates at all"
                     )));
+                }
+                if let Some(coordinates) = shape.element_count() {
+                    if nnz > coordinates {
+                        return Err(Error::InvalidLayout(format!(
+                            "layout declares {nnz} stored entries, but this shape has only {coordinates} \
+                             coordinate(s) to store them at"
+                        )));
+                    }
                 }
             }
         }
@@ -995,13 +1008,16 @@ impl LayoutDescriptor {
     /// assert_eq!(broadcast.element_offset_span(&shape).unwrap(), Some((0, 3)));
     /// ```
     pub fn element_offset_span(&self, shape: &Shape) -> crate::Result<Option<(i64, i64)>> {
-        let Some(strides) = self.dense_element_strides(shape)? else {
-            return Ok(None);
-        };
         let dims = shape.dims();
+        // Before the strides, not after: an empty tensor spans nothing, and for a
+        // row-major [0, 2^32, 2^32] the stride products overflow on the way to that
+        // answer — making it depend on where the zero dimension happens to sit.
         if dims.contains(&0) {
             return Ok(Some((0, 0)));
         }
+        let Some(strides) = self.dense_element_strides(shape)? else {
+            return Ok(None);
+        };
         let mut min_offset: i64 = 0;
         let mut max_offset: i64 = 0;
         for (&stride, &dim) in strides.iter().zip(dims.iter()) {
@@ -1213,12 +1229,12 @@ impl LayoutDescriptor {
         let dims = shape.dims();
         match self {
             Self::RowMajor | Self::ColMajor | Self::Strided(_) => {
-                let Some((min, max)) = self.element_offset_span(shape)? else {
-                    return Ok(None);
-                };
                 if dims.contains(&0) {
                     return Ok(Some(0));
                 }
+                let Some((min, max)) = self.element_offset_span(shape)? else {
+                    return Ok(None);
+                };
                 // Inclusive span, so the count is one more than the difference. A
                 // broadcast axis contributes nothing to it, which is why a broadcast
                 // tensor's buffer is smaller than its element count.

@@ -338,6 +338,15 @@ impl TensorDescriptor {
             )));
         }
 
+        // The layout's own rules against this shape — rank constraints, index-length
+        // constraints, and the bound on a sparse layout's stored-entry count. Core had
+        // never called this from either construction path, so every one of those rules was
+        // enforced for a Python caller and for nobody else; a descriptor built here or
+        // decoded off the wire could claim a stored entry at a coordinate that does not
+        // exist, and a component view over it promises a consumer an element that is not
+        // there.
+        layout.validate_against_shape(&shape)?;
+
         // Invariant: the table holds at least the buffers the layout names. A minimum,
         // not an equality — quantization parameters occupy the entries above them.
         if let Some(required) = layout.buffer_count() {
@@ -467,7 +476,9 @@ impl TensorDescriptor {
                 // is a function of `shape[axis]`, so a dynamic one sizes nothing.
                 if shape.dims().get(axis as usize) == Some(&crate::DYNAMIC) {
                     return Err(Error::InvalidQuantization(format!(
-                        "quantized axis {axis} is a dynamic dimension; this scheme's                          parameter count is a function of shape[{axis}], which must be                          resolved before the descriptor is written"
+                        "quantized axis {axis} is a dynamic dimension; this scheme's parameter count is a \
+                         function of shape[{axis}], which must be resolved before the \
+                         descriptor is written"
                     )));
                 }
             }
@@ -942,6 +953,112 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidShape(_)));
+    }
+
+    // ── The layout's rules against the shape (issue #347) ─────────────────────
+
+    /// `TensorDescriptor::new` applies the layout's own shape rules. It had never called
+    /// `validate_against_shape`, so every one of them — rank constraints included — was
+    /// enforced for a caller that went through the Python binding and for nobody else.
+    #[test]
+    fn new_applies_the_layouts_rules_against_the_shape() {
+        use crate::layout::{CooLayout, CscLayout, CsfLayout, CsrLayout};
+
+        let sparse = |layout: LayoutDescriptor, dims: Vec<u64>| {
+            let buffers = layout.buffer_count().map_or(1, |n| n.get() as usize);
+            TensorDescriptor::new(
+                1,
+                0,
+                ElementType::Float32,
+                Shape::new(dims).unwrap(),
+                0,
+                layout,
+                vec![test_buf(); buffers],
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        // An empty shape offers no coordinate to store an entry at — for every sparse
+        // layout, and whether or not another dimension is still dynamic.
+        for empty in [vec![0u64, 2], vec![2, 0], vec![0, crate::DYNAMIC]] {
+            let err = sparse(
+                LayoutDescriptor::Coo(CooLayout::new(1, false)),
+                empty.clone(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+            assert!(sparse(LayoutDescriptor::Coo(CooLayout::new(0, false)), empty).is_ok());
+        }
+        for layout in [
+            LayoutDescriptor::Csr(CsrLayout::new(1)),
+            LayoutDescriptor::Csc(CscLayout::new(1)),
+        ] {
+            let err = sparse(layout, vec![0, 2]).unwrap_err();
+            assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+        }
+        let err = sparse(
+            LayoutDescriptor::Csf(CsfLayout::new(1, vec![0, 1, 2])),
+            vec![0, 2, 2],
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+
+        // And a rank rule, which is the same seam: CSR is rank 2.
+        let err = sparse(LayoutDescriptor::Csr(CsrLayout::new(0)), vec![2, 2, 2]).unwrap_err();
+        assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+    }
+
+    /// The same rules on the wire. A struct literal bypasses `new`, so a descriptor like
+    /// this can be encoded by a producer and must be refused when it is read back.
+    #[test]
+    fn decode_applies_the_layouts_rules_against_the_shape() {
+        use crate::layout::CooLayout;
+
+        let claims_one_over_nothing = TensorDescriptor {
+            version_major: 1,
+            version_minor: 0,
+            element_type: ElementType::Float32,
+            shape: Shape::new(vec![0, 2]).unwrap(),
+            byte_offset: 0,
+            layout: LayoutDescriptor::Coo(CooLayout::new(1, false)),
+            buffers: vec![test_buf(), test_buf()],
+            quantization: None,
+            shard: None,
+            statistics: None,
+            extension_type: None,
+            composite_member: None,
+        };
+        let err = TensorDescriptor::decode(&claims_one_over_nothing.encode().unwrap()).unwrap_err();
+        assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+    }
+
+    /// A statically empty tensor needs no addressing arithmetic to know it needs no bytes,
+    /// and asking afterwards made the answer depend on where the zero dimension sat.
+    #[test]
+    fn an_empty_tensor_is_sized_wherever_its_zero_dimension_sits() {
+        for dims in [
+            vec![0u64, 1 << 32, 1 << 32],
+            vec![1 << 32, 0, 1 << 32],
+            vec![1 << 32, 1 << 32, 0],
+        ] {
+            let shape = Shape::new(dims.clone()).unwrap();
+            assert_eq!(shape.element_count(), Some(0), "{dims:?}");
+            for layout in [LayoutDescriptor::RowMajor, LayoutDescriptor::ColMajor] {
+                assert_eq!(
+                    layout.buffer_element_count(&shape).unwrap(),
+                    Some(0),
+                    "{layout:?} over {dims:?}"
+                );
+                assert_eq!(
+                    layout.element_offset_span(&shape).unwrap(),
+                    Some((0, 0)),
+                    "{layout:?} over {dims:?}"
+                );
+            }
+        }
     }
 
     // ── Buffer table cardinality (issue #329) ─────────────────────────────────

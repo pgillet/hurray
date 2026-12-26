@@ -754,6 +754,44 @@ def test_a_broadcast_tensor_is_sized_by_its_physical_extent():
 # ── A sparse layout cannot store what the shape cannot hold (#347) ────────────
 
 
+def test_a_zero_dimension_sizes_an_empty_tensor_wherever_it_sits():
+    """Row-major strides are products of the trailing dimensions, so a leading zero used
+    to overflow on the way to an answer that needs no arithmetic: zero."""
+    for dims in ([0, 1 << 32, 1 << 32], [1 << 32, 0, 1 << 32], [1 << 32, 1 << 32, 0]):
+        for layout in (None, hurray.ColMajorLayout(), hurray.TiledLayout([1, 1, 1])):
+            kwargs = {} if layout is None else {"layout": layout}
+            t = hurray.Tensor(b"", hurray.float32, dims, **kwargs)
+            assert t.size == 0
+            assert t.shape == tuple(dims)
+
+        # And storage slack is still refused for all of them.
+        with pytest.raises(hurray.BufferError):
+            hurray.Tensor(bytes(16), hurray.float32, dims)
+
+
+def test_a_dynamic_dimension_beside_a_zero_is_still_empty():
+    """An unresolved dimension cannot add a coordinate to a shape that has none."""
+    with pytest.raises(hurray.InvalidDescriptorError) as exc:
+        hurray.Tensor(
+            struct.pack("f", 1.0),
+            hurray.float32,
+            [0, None],
+            layout=hurray.CooLayout(nnz=1),
+            aux_buffers=[struct.pack("<2Q", 0, 0)],
+        )
+    assert "no coordinates at all" in str(exc.value)
+
+    # Dynamic without a zero is a different thing: the bound is unknown, not violated.
+    t = hurray.Tensor(
+        struct.pack("f", 1.0),
+        hurray.float32,
+        [2, None],
+        layout=hurray.CooLayout(nnz=1),
+        aux_buffers=[struct.pack("<2Q", 0, 0)],
+    )
+    assert t.nnz == 1
+
+
 def test_an_empty_sparse_tensor_cannot_claim_a_stored_entry():
     """An empty tensor has no coordinates, so nnz MUST be 0 (ADR-007 decision 6).
 
@@ -771,7 +809,8 @@ def test_an_empty_sparse_tensor_cannot_claim_a_stored_entry():
         assert "stored entr" in str(exc.value)
 
         # A four-byte values buffer does not rescue it either: the shape, not the
-        # buffer, is what makes the claim impossible.
+        # buffer, is what makes the claim impossible — and this is the form no
+        # buffer-size rule could ever have caught.
         with pytest.raises(hurray.InvalidDescriptorError):
             hurray.Tensor(
                 struct.pack("f", 1.0),

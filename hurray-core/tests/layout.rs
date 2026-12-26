@@ -2107,7 +2107,8 @@ fn csf_codec_round_trip_rank5_reverse_permutation_nnz0() {
 /// Verified by encoding → decode → re-encode producing identical bytes (idempotent).
 #[test]
 fn csf_codec_idempotent_encode_decode_encode() {
-    let layout = LayoutDescriptor::Csf(CsfLayout::new(42, vec![0, 1, 2]));
+    // nnz fits the 2x3x4 shape csf_descriptor builds: 24 coordinates, 24 entries.
+    let layout = LayoutDescriptor::Csf(CsfLayout::new(24, vec![0, 1, 2]));
     let desc = csf_descriptor(layout);
     let enc1 = desc.encode().unwrap();
     let dec = TensorDescriptor::decode(&enc1).unwrap();
