@@ -124,8 +124,7 @@ fn pointer_array_shape(dim: u64, field: &str, slices: &str) -> PyResult<Shape> {
             "{field} would need {dim} + 1 entries, which no uint64 count can name"
         ))
     })?;
-    Shape::new(vec![entries])
-        .map_err(|e| InvalidDescriptorError::new_err(format!("invalid shape: {e}")))
+    component_shape(vec![entries], field)
 }
 
 #[pymethods]
@@ -1866,6 +1865,56 @@ pub(crate) mod tests {
     fn float32_buf_2x3() -> Vec<u8> {
         let floats: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         floats.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    /// The borrowed-view guard, exercised directly — the Python accessors that reach it
+    /// all reject earlier (a pointer array refuses an unresolved dimension; a values view
+    /// is bounded by the parent's own rules), so these branches have no Python reproducer.
+    /// The stream and native-protocol seams build descriptors that have not been through
+    /// Tier 3, which is what the guard is for.
+    #[test]
+    fn a_borrowed_view_must_have_an_established_extent() {
+        init();
+        Python::attach(|py| {
+            let _m = build_module(py);
+            let owner = PyBytes::new(py, &[0u8; 8]).into_any().unbind();
+            // 64-byte aligned, because a non-empty buffer handle declares at least that
+            // (ADR-037) and this test is about the extent, not the address.
+            #[repr(align(64))]
+            struct Aligned([u8; 8]);
+            let mut backing = Aligned([0u8; 8]);
+            let ptr = backing.0.as_mut_ptr();
+
+            let view = |shape: hurray_core::Shape, len: usize| {
+                Tensor::new_borrowed_view(
+                    py,
+                    ElementType::Float32,
+                    shape,
+                    DeviceTag::Cpu,
+                    MemoryClass::Standard,
+                    owner.clone_ref(py),
+                    ptr,
+                    len,
+                )
+            };
+
+            // An unresolved dimension is not an extent a consumer can read.
+            let dynamic = hurray_core::Shape::new(vec![hurray_core::DYNAMIC]).unwrap();
+            assert!(view(dynamic, 8).is_err(), "unresolved shape");
+
+            // An element count whose byte requirement leaves uint64: 2^62 float32
+            // elements need 2^64 bytes. Unestablished, not satisfied.
+            let huge = hurray_core::Shape::new(vec![1u64 << 62]).unwrap();
+            assert!(view(huge, 8).is_err(), "byte requirement beyond uint64");
+
+            // A representable requirement larger than the storage supplied.
+            let three = hurray_core::Shape::new(vec![3]).unwrap();
+            assert!(view(three, 8).is_err(), "12 bytes needed, 8 supplied");
+
+            // And the case that must still work: exactly covered.
+            let two = hurray_core::Shape::new(vec![2]).unwrap();
+            assert!(view(two, 8).is_ok(), "8 bytes for two float32");
+        });
     }
 
     #[test]

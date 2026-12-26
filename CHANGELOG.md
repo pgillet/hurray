@@ -1061,10 +1061,14 @@ workspace share one version and are released together.
   overflows for `k` near `i64::MAX` where the answer is simply an all-zero matrix; the
   diagonal's intersection with the matrix is now computed once in `i128`, which also stops
   the loop walking every row of a matrix whose diagonal misses it entirely. And DLPack
-  export multiplied column-major strides unchecked: `[2^32, 2^32, 0]` implies `2^64` for
-  its last axis, past the `int64` DLPack carries strides in, so the export now raises
-  `hurray.UnsupportedError` — the tensor is exportable through `__hurray__`, but that
-  strides array cannot be written down.
+  export narrowed both halves of its metadata unchecked. A column-major stride product can
+  leave `int64` — `[2^32, 2^32, 0]` implies `2^64` for its last axis — and so can a single
+  **dimension**, since Hurray carries extents as `uint64`: `2^64 - 2` became `-2`, and an
+  unresolved dimension was emitted as `-1` for "ask later", which DLPack has no convention
+  for and a consumer reads as an extent. All three now raise `hurray.UnsupportedError`. A
+  *descriptor* may state an unresolved or very large shape and `__hurray__` carries it
+  unchanged; a **data capsule** publishes an extent somebody will read, which is the
+  distinction `docs/impl/python-bindings.md` § Dynamic dimensions now states.
 
   A component view also refuses a shape with an unresolved dimension, and a count that
   collides with the `DYNAMIC` sentinel. The shape of a *view* is the extent its consumer

@@ -215,17 +215,30 @@ pub fn build_capsule(
         ))
     })?;
 
-    // 2. Build shape array (DYNAMIC = u64::MAX → -1 per DLPack convention).
-    let dl_shape: Box<[i64]> = shape
-        .iter()
-        .map(|&d| {
-            if d == hurray_core::DYNAMIC {
-                -1
-            } else {
-                d as i64
-            }
-        })
-        .collect();
+    // 2. Build the shape array. DLPack carries extents as int64 and gives a negative one
+    //    no meaning, so every dimension has to be one: an unresolved dimension used to
+    //    leave as -1 — which a consumer reads as an extent, not as "ask later" — and a
+    //    concrete dimension above i64::MAX was cast, turning 2^64 - 2 into -2 and handing
+    //    out a capsule describing a shape the tensor does not have. A descriptor may say
+    //    either of those things; a *data capsule* cannot, and the honest answer is that
+    //    this tensor is not exportable this way. `__hurray__` carries it unchanged.
+    let mut dl_shape: Vec<i64> = Vec::with_capacity(shape.len());
+    for (axis, &dim) in shape.iter().enumerate() {
+        if dim == hurray_core::DYNAMIC {
+            return Err(UnsupportedError::new_err(format!(
+                "dimension {axis} is unresolved, so this tensor has no extent to export: DLPack reads \
+                 every shape entry as a concrete number of elements. Resolve the shape, or \
+                 hand the descriptor over with __hurray__ instead"
+            )));
+        }
+        dl_shape.push(i64::try_from(dim).map_err(|_| {
+            UnsupportedError::new_err(format!(
+                "dimension {axis} is {dim}, which is beyond the int64 DLPack carries extents in; \
+                 use __hurray__ instead"
+            ))
+        })?);
+    }
+    let dl_shape: Box<[i64]> = dl_shape.into_boxed_slice();
     let ndim = dl_shape.len() as c_int;
 
     // 3. Compute strides (D3: None = NULL = C-contiguous).
