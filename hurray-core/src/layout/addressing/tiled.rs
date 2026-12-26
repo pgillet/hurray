@@ -307,13 +307,16 @@ pub(crate) fn table_of(entries: u64, axis: usize) -> Result<Vec<i64>> {
 ///
 /// [`Error::AddressOverflow`] — the tile count or the element total overflows `uint64`.
 pub(crate) fn buffer_elements(layout: &TiledLayout, dims: &[u64]) -> Result<Option<u64>> {
-    if !buffer_size_is_specified(layout) {
-        return Ok(None);
-    }
     // An empty tensor has no elements and so needs no storage, whatever the tiling: the
-    // tile grid of a zero extent is itself empty. (`data-model.md § Shape`.)
+    // tile grid of a zero extent is itself empty (`data-model.md § Shape`). Asked BEFORE
+    // the sizing question, because that question is about where non-empty tiles sit — a
+    // strided tile grid over an empty tensor has no tiles to place, so the extent is
+    // settled even though the specification does not size the non-empty case (#289).
     if dims.contains(&0) {
         return Ok(Some(0));
+    }
+    if !buffer_size_is_specified(layout) {
+        return Ok(None);
     }
     let mut total: u64 = 1;
     for (&dim, &tile) in dims.iter().zip(layout.tile_shape.iter()) {

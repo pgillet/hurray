@@ -382,3 +382,65 @@ def test_a_size_inside_uint64_but_past_what_a_vec_can_hold_raises():
     with pytest.raises(hurray.BufferError) as exc:
         hurray.zeros([1 << 62], dtype=hurray.float16)
     assert "allocate" in str(exc.value)
+
+
+# ── A diagonal that misses the matrix is still an answer ──────────────────────
+
+
+def test_an_out_of_range_eye_diagonal_is_an_all_zero_matrix():
+    """`i as i64 + k` overflowed for k near i64::MAX, where the answer is simply zeros.
+
+    It also walked every row to discover that the diagonal misses, so the bound is now
+    computed once in i128 and the loop visits only the rows that have an entry.
+    """
+    import numpy as np
+
+    for k in ((1 << 63) - 1, -(1 << 63), 1 << 40, -(1 << 40)):
+        t = hurray.eye(2, 2, k=k, dtype=hurray.float32)
+        assert np.from_dlpack(t).tolist() == [[0.0, 0.0], [0.0, 0.0]], f"k={k}"
+        assert hurray.eye(2, 2, k=k, dtype=hurray.dtype.bool).shape == (2, 2)
+
+    # The diagonals that do land are unchanged.
+    assert np.from_dlpack(hurray.eye(2, 2, k=1, dtype=hurray.float32)).tolist() == [
+        [0.0, 1.0],
+        [0.0, 0.0],
+    ]
+    assert np.from_dlpack(hurray.eye(2, 2, k=-1, dtype=hurray.float32)).tolist() == [
+        [0.0, 0.0],
+        [1.0, 0.0],
+    ]
+    assert np.from_dlpack(hurray.eye(3, dtype=hurray.float32)).tolist() == [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+
+
+def test_an_empty_eye_does_no_work_per_row():
+    """A matrix with no columns has no diagonal, however many rows it declares."""
+    assert hurray.eye(1 << 20, 0, dtype=hurray.float32).shape == (1 << 20, 0)
+    assert hurray.eye(0, 1 << 20, dtype=hurray.float32).shape == (0, 1 << 20)
+
+
+# ── A stride DLPack cannot carry is an exception, not a panic ──────────────────
+
+
+def test_a_stride_beyond_int64_is_reported_not_wrapped():
+    """Column-major strides are products of the leading dimensions.
+
+    [2^32, 2^32, 0] implies 2^64 for its last axis, which DLPack carries as int64. The
+    tensor itself is valid and empty; what cannot be expressed is its strides array.
+    """
+    t = hurray.Tensor(
+        b"", hurray.float32, [1 << 32, 1 << 32, 0], layout=hurray.ColMajorLayout()
+    )
+    assert t.size == 0
+    with pytest.raises(hurray.UnsupportedError) as exc:
+        t.__dlpack__()
+    assert "int64" in str(exc.value)
+
+    # An ordinary column-major tensor still exports.
+    import numpy as np
+
+    ok = hurray.Tensor(bytes(24), hurray.float32, [2, 3], layout=hurray.ColMajorLayout())
+    assert np.from_dlpack(ok).shape == (2, 3)

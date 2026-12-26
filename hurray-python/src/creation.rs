@@ -917,6 +917,28 @@ pub fn eye(
     make_owned_tensor(py, buf, et, s, dtag, mc)
 }
 
+/// The rows whose diagonal entry `k` actually lands inside an `n_rows` x `n_cols` matrix.
+///
+/// `i as i64 + k` is the obvious way to ask and the wrong one twice over: for `k` near
+/// `i64::MAX` the addition overflows — `hurray.eye(2, 2, k=i64::MAX)` panicked in a debug
+/// build where the answer is simply an all-zero matrix — and for a diagonal that misses
+/// the matrix entirely it still walks every row to discover that. Both are settled once,
+/// in `i128`, before any row is visited.
+fn eye_diagonal_rows(n_rows: u64, n_cols: u64, k: i64) -> std::ops::Range<u64> {
+    if n_rows == 0 || n_cols == 0 {
+        return 0..0;
+    }
+    // Row i holds a diagonal entry iff 0 <= i + k < n_cols, i.e. -k <= i < n_cols - k.
+    let k = i128::from(k);
+    let lo = (-k).max(0);
+    let hi = (i128::from(n_cols) - k).min(i128::from(n_rows));
+    if hi <= lo {
+        return 0..0;
+    }
+    // Both ends are now within [0, n_rows], so each fits u64.
+    (lo as u64)..(hi as u64)
+}
+
 /// Fill an eye buffer for non-Bool types.
 fn fill_eye(n_rows: u64, n_cols: u64, k: i64, et: ElementType) -> PyResult<Vec<u8>> {
     let n_elements = n_rows
@@ -926,13 +948,11 @@ fn fill_eye(n_rows: u64, n_cols: u64, k: i64, et: ElementType) -> PyResult<Vec<u
     let mut buf = vec![0u8; allocation_bytes(et, n_elements, "hurray.eye()")?];
     let one = one_bytes(et);
 
-    for i in 0..n_rows {
-        let j_raw = i as i64 + k;
-        if j_raw >= 0 && (j_raw as u64) < n_cols {
-            let j = j_raw as u64;
-            let byte_offset = (i * n_cols + j) as usize * elem_bytes;
-            buf[byte_offset..byte_offset + elem_bytes].copy_from_slice(one);
-        }
+    for i in eye_diagonal_rows(n_rows, n_cols, k) {
+        // In range by construction, so the column and the offset both fit.
+        let j = (i128::from(i) + i128::from(k)) as u64;
+        let byte_offset = (i * n_cols + j) as usize * elem_bytes;
+        buf[byte_offset..byte_offset + elem_bytes].copy_from_slice(one);
     }
     Ok(buf)
 }
@@ -945,15 +965,12 @@ fn fill_eye_bool(n_rows: u64, n_cols: u64, k: i64) -> PyResult<Vec<u8>> {
     let buf_size = allocation_bytes(ElementType::Bool, n_elements, "hurray.eye()")?;
     let mut buf = vec![0u8; buf_size];
 
-    for i in 0..n_rows {
-        let j_raw = i as i64 + k;
-        if j_raw >= 0 && (j_raw as u64) < n_cols {
-            let j = j_raw as u64;
-            let bit_idx = i * n_cols + j;
-            let byte_idx = (bit_idx / 8) as usize;
-            let bit_pos = (bit_idx % 8) as u8;
-            buf[byte_idx] |= 1u8 << bit_pos; // LSB-first
-        }
+    for i in eye_diagonal_rows(n_rows, n_cols, k) {
+        let j = (i128::from(i) + i128::from(k)) as u64;
+        let bit_idx = i * n_cols + j;
+        let byte_idx = (bit_idx / 8) as usize;
+        let bit_pos = (bit_idx % 8) as u8;
+        buf[byte_idx] |= 1u8 << bit_pos; // LSB-first
     }
     Ok(buf)
 }

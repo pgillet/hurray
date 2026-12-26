@@ -1042,7 +1042,34 @@ workspace share one version and are released together.
   computed strides first, and row-major strides are products of the *trailing* dimensions,
   so `[0, 2^32, 2^32]` overflowed where the same dimensions with the zero last did not:
   `hurray.Tensor(b"", float32, [0, 2^32, 2^32])` was refused while `hurray.zeros` of it
-  succeeded. All three ask first now. A zero dimension is now answered before the product is taken.
+  succeeded. A fourth: `addressing::tiled::buffer_elements` asked whether the spec sizes
+  the tiling before asking whether the tensor is empty, so an empty tensor's validity
+  depended on its tiling subtype — a strided tile grid over `[0, 2]` was refused, though a
+  grid with no tiles places none. All four ask first now.
+
+  Asking first must not skip the checks that are *not* arithmetic, which the first version
+  of this did: `element_offset_span` over an empty shape returned a span without looking at
+  the stride vector, so a strided layout of the wrong rank stopped being an
+  `IndexRankMismatch`. Structure is validated, then emptiness answered, then arithmetic
+  attempted — in that order, which is also the order of what each step costs. A zero dimension is now answered before the product is taken.
+
+- **`hurray-python`: three unchecked arithmetic paths behind public accessors**. `row_ptr`
+  and `col_ptr` compute `shape[axis] + 1` entries, and `DYNAMIC` is `u64::MAX`, so an
+  unresolved dimension wrapped to a zero-length view in a release build and panicked in a
+  debug one — `data-model.md` § Dynamic Dimensions forbids sizing a buffer from one at all,
+  and both accessors now say so. `eye`'s diagonal offset was `i as i64 + k`, which
+  overflows for `k` near `i64::MAX` where the answer is simply an all-zero matrix; the
+  diagonal's intersection with the matrix is now computed once in `i128`, which also stops
+  the loop walking every row of a matrix whose diagonal misses it entirely. And DLPack
+  export multiplied column-major strides unchecked: `[2^32, 2^32, 0]` implies `2^64` for
+  its last axis, past the `int64` DLPack carries strides in, so the export now raises
+  `hurray.UnsupportedError` — the tensor is exportable through `__hurray__`, but that
+  strides array cannot be written down.
+
+  A component view also refuses a shape with an unresolved dimension, and a count that
+  collides with the `DYNAMIC` sentinel. The shape of a *view* is the extent its consumer
+  will read, so "not yet known" is not a size it can be handed; the parent descriptor may
+  carry dynamic dimensions, and materializing a component from one is where that stops.
 
 - **`hurray-core`: a quantized axis could be a dynamic dimension**. Every axis-bearing
   scheme requires `shape[axis]` to be resolved, since the parameter count is a function of

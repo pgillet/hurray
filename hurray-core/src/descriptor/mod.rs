@@ -1035,6 +1035,37 @@ mod tests {
         assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
     }
 
+    /// The empty shortcut must not skip the structural checks that have nothing to do with
+    /// arithmetic. These helpers are public and callable without a validated descriptor.
+    #[test]
+    fn an_empty_shape_does_not_excuse_a_malformed_stride_rank() {
+        use crate::layout::StridedLayout;
+
+        let one_stride = LayoutDescriptor::Strided(StridedLayout::new(vec![1]));
+        let rank_two = Shape::new(vec![0, 2]).unwrap();
+        assert!(matches!(
+            one_stride.element_offset_span(&rank_two),
+            Err(Error::IndexRankMismatch {
+                index_rank: 1,
+                shape_rank: 2
+            })
+        ));
+        assert!(one_stride.buffer_element_count(&rank_two).is_err());
+
+        // A dynamic dimension is still an error for these helpers too, empty or not.
+        let dynamic_and_empty = Shape::new(vec![0, crate::DYNAMIC]).unwrap();
+        assert!(LayoutDescriptor::RowMajor
+            .element_offset_span(&dynamic_and_empty)
+            .is_err());
+
+        // And the matching rank over an empty shape still spans nothing.
+        let two_strides = LayoutDescriptor::Strided(StridedLayout::new(vec![2, 1]));
+        assert_eq!(
+            two_strides.element_offset_span(&rank_two).unwrap(),
+            Some((0, 0))
+        );
+    }
+
     /// A statically empty tensor needs no addressing arithmetic to know it needs no bytes,
     /// and asking afterwards made the answer depend on where the zero dimension sat.
     #[test]
@@ -1371,6 +1402,15 @@ mod tests {
             PerChannelAffine::new_symmetric(0, 1).unwrap(),
         )
         .encode_to_vec();
+        // Two float32 scales for the quantized axis of size 2: the scale entry is exactly
+        // eight bytes, which rule 3 requires of a positive control.
+        let scales = BufferHandle::new(
+            8,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap();
         let with_shape = |dims: Vec<u64>| {
             TensorDescriptor::new(
                 1,
@@ -1379,7 +1419,7 @@ mod tests {
                 Shape::new(dims).unwrap(),
                 0,
                 LayoutDescriptor::RowMajor,
-                vec![test_buf(); 2],
+                vec![test_buf(), scales],
                 Some(quant.clone()),
                 None,
                 None,
