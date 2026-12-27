@@ -15,6 +15,50 @@ workspace share one version and are released together.
 
 ### Added
 
+- **`hurray-transcode`: materialising a sparse tensor**
+  ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 § 14). A COO, CSR, CSC or
+  CSF tensor converts into any dense layout, composing with an element cast and a placement
+  in the same pass — so a pruned CSR matrix becomes a dense `float64` column-major tensor at
+  page alignment in one traversal.
+
+  This is the first conversion whose **traversal** differs rather than its leaf. A sparse
+  layout is not a function from index to address: it enumerates stored entries, each
+  carrying the index it belongs to, so the dense engine's loop over the output cover would
+  need a search per element. The entries are read in storage order and scattered at the
+  coordinate each carries, over a **fill** of the zero that every unstored coordinate
+  denotes (`memory-layout.md § Stored Entries and nnz`). The output is therefore a complete
+  dense tensor rather than a scatter over whatever the destination held, and
+  `RunReport::elements_written` reports the dense element count, each element once.
+
+  A stored zero is written like any other entry, which `nnz` counting **stored entries**
+  requires: a materialisation elides nothing, so a stored `-0.0` arrives as a negative zero
+  while the unstored coordinates are positive ones — two values `data-model.md` makes
+  distinct.
+
+  The index structures are the first bytes this crate reads that no descriptor describes,
+  and they are validated **as they are read**: a coordinate outside the shape
+  (`Error::SparseCoordinateOutOfBounds`), a duplicate (`Error::DuplicateSparseCoordinate`),
+  a COO list claiming an order it does not have (`Error::SparseEntriesOutOfOrder`), and a
+  pointer array or CSF tree contradicting the declared `nnz`
+  (`Error::SparseStructureInvalid`). Each says the input needs a repair rather than a
+  different target, and the check on every coordinate *before* an address is formed from it
+  is what keeps a scatter inside its destination whatever the index buffers hold. One family
+  of buffers cannot be sized at plan time at all — a CSF interior level's `pos` array is as
+  long as the level above it has nodes, a count living in another buffer — so those reads
+  are bounded one at a time and report `Error::SourceBufferTooSmall` during the run.
+
+  A duplicate coordinate in an **unsorted** COO list is deliberately not detected: finding
+  one there means a sort or a hash, while a sorted list, a CSR slice and a CSF parent's
+  siblings each give the check for the price of the comparison their own ordering needs.
+  `docs/impl/transcode-matrix.md` names the gap.
+
+  Refused rather than approximated: an extension-typed sparse tensor, whose zero no
+  consumer outside the type's owner knows
+  ([#348](https://github.com/pgillet/hurray/issues/348)); a quantized sparse tensor, whose
+  scheme selects parameters by a coordinate a sparse layout keeps in its index structures;
+  and a broadcast destination, whose soundness needs a survey over values most of which are
+  not stored. Dense → sparse and sparse → sparse remain deferred.
+
 - **`hurray-transcode`: quantization, for all five schemes**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 §§ 8, 9, 15). The
   direction back: a float tensor encoded as the quanta a scheme's parameters scale —
@@ -851,6 +895,16 @@ workspace share one version and are released together.
   `hurray-transcode`, optional and off by default. No API change.
 
 ### Fixed
+
+- **`hurray-transcode`: `RunReport::bytes_written` under-reported every cast into a
+  whole-byte destination by a factor of eight.** The cast, dequantization and quantization
+  loops computed the volume as `elements × width ÷ 8`, which is right for a packed
+  destination — whose width is a bit count — and divides a *byte* count by eight for every
+  other one: `float32` → `float16` over 16 elements reported 4 bytes written where it wrote
+  32. The element count was always right, and the destination sizes the plan publishes were
+  never affected. One `ElementWidth::volume_bytes` now decides the unit for all five run
+  loops, with a regression test asserting the report for both a whole-byte and a packed
+  destination.
 
 - **`hurray-core` accepted a buffer table shorter than its layout requires**
   ([#329](https://github.com/pgillet/hurray/issues/329)). `LayoutDescriptor::buffer_count()`
