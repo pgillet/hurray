@@ -50,17 +50,27 @@ fn encode(
     shard: Option<ShardDescriptor>,
     statistics: Option<Statistics>,
 ) -> Vec<u8> {
-    let buffers = (0..3)
-        .map(|_| {
-            BufferHandle::new(
-                4096,
-                MIN_BUFFER_ALIGNMENT,
-                DeviceTag::Cpu,
-                SyncMode::ProducerSynced,
-            )
-            .expect("buffer handle")
-        })
-        .collect();
+    // 512 × 256 int8 is 131072 bytes, which the data buffer must cover: a descriptor's
+    // buffer table is measured as well as counted. The two parameter buffers that follow
+    // are the scheme's, and 4096 bytes covers either.
+    let buffers = vec![BufferHandle::new(
+        512 * 256,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .expect("buffer handle")]
+    .into_iter()
+    .chain((0..2).map(|_| {
+        BufferHandle::new(
+            4096,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .expect("buffer handle")
+    }))
+    .collect();
 
     TensorDescriptor::new(
         1,

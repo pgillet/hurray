@@ -17,6 +17,7 @@
 //!
 //!     cargo run -p hurray-ffi --example layout_fields
 
+use hurray_core::layout::BufferMinimum;
 use hurray_core::layout::{CsrLayout, StridedLayout, TiledLayout};
 use hurray_core::{
     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode, TensorDescriptor,
@@ -38,10 +39,20 @@ use hurray_ffi::{
 /// A real consumer receives these bytes over a stream, a file, or a capsule; it
 /// never builds them.
 fn encode(layout: LayoutDescriptor, dims: Vec<u64>, buffer_count: usize) -> Vec<u8> {
+    let shape = Shape::new(dims).expect("shape");
+    // Each buffer is as large as the layout's own parameters imply: a descriptor's buffer
+    // table is measured as well as counted, so one constant no longer serves every layout
+    // (a CSR `col_indices` over 37 entries needs 296 bytes). A handle only declares a size,
+    // so nothing is allocated here.
+    let minimums = layout.buffer_minimums(&shape, ElementType::Float32, None, 0);
     let buffers = (0..buffer_count)
-        .map(|_| {
+        .map(|index| {
+            let bytes = match minimums.get(index) {
+                Some(BufferMinimum::AtLeast(n) | BufferMinimum::Exactly(n)) => (*n).max(256),
+                _ => 256,
+            };
             BufferHandle::new(
-                256,
+                bytes,
                 MIN_BUFFER_ALIGNMENT,
                 DeviceTag::Cpu,
                 SyncMode::ProducerSynced,
@@ -54,7 +65,7 @@ fn encode(layout: LayoutDescriptor, dims: Vec<u64>, buffer_count: usize) -> Vec<
         1,
         0,
         ElementType::Float32,
-        Shape::new(dims).expect("shape"),
+        shape,
         0,
         layout,
         buffers,
