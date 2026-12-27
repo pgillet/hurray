@@ -273,6 +273,63 @@ pub enum Error {
         layout_buffer_count: u8,
     },
 
+    /// A buffer is not the size its layout's own parameters imply.
+    ///
+    /// The companion to [`Error::BufferTableTooSmall`]: that one counts the entries, this
+    /// one measures them. A `CooLayout` declaring ten stored entries over a four-byte
+    /// `values` buffer encodes and decodes cleanly and hands its consumer an out-of-bounds
+    /// read, which is what makes the size part of the descriptor's promise rather than of
+    /// the producer's good intentions (issue #349).
+    ///
+    /// `needed` is a **lower** bound unless `exact` is set: alignment and padding slack
+    /// above it are legitimate. `exact` says the specification permits none — an empty
+    /// tensor's data buffer, which `data-model.md § Empty Tensors` sizes at zero unless the
+    /// layout defines a physical extent that survives logical emptiness.
+    #[error(
+        "buffer {index} ({role}) is {declared} bytes, but layout 0x{layout_tag:02X} \
+         requires {}{needed}", if *exact { "exactly " } else { "at least " }
+    )]
+    BufferTooSmall {
+        /// Index of the offending buffer in the table.
+        index: usize,
+        /// The specification's name for that buffer under this layout.
+        role: &'static str,
+        /// The layout tag whose requirement was not met.
+        layout_tag: u8,
+        /// Bytes the layout's parameters imply.
+        needed: u64,
+        /// Bytes the buffer handle declares.
+        declared: u64,
+        /// Whether the requirement admits no slack.
+        exact: bool,
+    },
+
+    /// A buffer's size is one the layout determines and this implementation cannot
+    /// establish, or cannot be satisfied at all.
+    ///
+    /// Two cases with one remedy — a different descriptor — and neither is a buffer that is
+    /// merely too small. **Unsatisfiable**: the requirement exceeds what a `uint64`
+    /// `byte_size` can name, so no buffer table can meet it; that is a property of the
+    /// descriptor rather than of the buffers supplied with it. **Indeterminate**: the
+    /// addressing arithmetic leaves the width it is carried in (issue #343), or the
+    /// specification states no extent for this descriptor while its addressing formula
+    /// still places elements (issues #289, #291). Refused rather than accepted unchecked:
+    /// the more extreme the descriptor, the less it would otherwise be validated.
+    #[error(
+        "buffer {index} ({role}) has a size layout 0x{layout_tag:02X} determines and that \
+         {reason}"
+    )]
+    BufferSizeNotEstablished {
+        /// Index of the offending buffer in the table.
+        index: usize,
+        /// The specification's name for that buffer under this layout.
+        role: &'static str,
+        /// The layout tag.
+        layout_tag: u8,
+        /// Which of the two cases, as the message should name it.
+        reason: &'static str,
+    },
+
     /// The buffer table holds fewer entries than the layout requires.
     ///
     /// Every layout with a statically known buffer count states it as a `MUST`

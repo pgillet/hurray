@@ -159,6 +159,7 @@ use crate::descriptor::composite_member::CompositeMemberDescriptor as CompositeM
 use crate::descriptor::ext_type::ExtensionTypeDescriptor as ExtDesc;
 use crate::descriptor::shard::ShardDescriptor as ShardDesc;
 use crate::descriptor::statistics::Statistics as Stats;
+use crate::layout::BufferMinimum;
 use crate::quantization::{
     param_buffer_indices, QuantizationDescriptor, QuantizationHeader, QuantizationSchemeTag,
 };
@@ -511,6 +512,87 @@ impl TensorDescriptor {
                     )));
                 }
             }
+        }
+
+        // Last, and deliberately: **structure, then emptiness, then arithmetic**. Every
+        // rule above is about what the descriptor *says* — a rank, a prohibition, a flag
+        // pairing — and a caller whose descriptor breaks one of those is better told that
+        // than told a byte count. A size is the arithmetic consequence of the structure,
+        // so it is checked once the structure is known to hold (the ordering #344's review
+        // settled, and the reason the block-paged sharding prohibition still reports
+        // itself rather than its pool size).
+        // Invariant: every buffer is the size the layout's own parameters imply. Core knew
+        // how many buffers a layout needs and not how large they must be, so a `CooLayout`
+        // declaring ten stored entries over a four-byte `values` buffer was valid here and
+        // invalid in `hurray-python`, which had the arithmetic (issue #349). A lower bound
+        // except where the specification permits no slack, which `BufferMinimum` is what
+        // distinguishes.
+        for (index, minimum) in layout
+            .buffer_minimums(&shape, element_type, extension_type.as_ref(), byte_offset)
+            .into_iter()
+            .enumerate()
+        {
+            let Some(handle) = buffers.get(index) else {
+                // Fewer buffers than the layout names is the check above, and for a layout
+                // with no stated count there is nothing to measure against.
+                break;
+            };
+            let declared = handle.byte_size();
+            let (needed, exact) = match minimum {
+                BufferMinimum::Unstated => continue,
+                BufferMinimum::AtLeast(needed) => (needed, false),
+                BufferMinimum::Exactly(needed) => (needed, true),
+                // A requirement that exceeds what a `uint64 byte_size` can name is a
+                // property of the **descriptor**: no buffer table can satisfy it, whatever
+                // the caller passes, so it is refused here.
+                BufferMinimum::Unsatisfiable => {
+                    return Err(Error::BufferSizeNotEstablished {
+                        index,
+                        role: layout.buffer_role(index),
+                        layout_tag: layout.tag(),
+                        reason: "exceeds what a uint64 byte_size can name, so no buffer \
+                                 table can satisfy this descriptor",
+                    })
+                }
+                // A requirement *this implementation* cannot compute is not evidence that
+                // the descriptor is wrong, and refusing it here would make core unable to
+                // represent a tensor the specification permits — a tiled layout with a
+                // strided tile grid is conforming, and only its buffer *size* is unstated
+                // (issues #289, #291, #343). Skipped, so that a consumer which never reads
+                // the data — the C field accessors, a descriptor inspector — still works
+                // with one. `hurray-python` refuses the same case, and the difference is
+                // the seam: that constructor is handing a caller a view over real memory,
+                // and an unchecked view is the thing it exists to prevent.
+                BufferMinimum::Indeterminate => continue,
+            };
+            if if exact {
+                declared != needed
+            } else {
+                declared < needed
+            } {
+                return Err(Error::BufferTooSmall {
+                    index,
+                    role: layout.buffer_role(index),
+                    layout_tag: layout.tag(),
+                    needed,
+                    declared,
+                    exact,
+                });
+            }
+        }
+
+        // Invariant: every sparse layout requires `byte_offset` to be 0 — its first element
+        // is reached through its index structures, so there is no element for an offset to
+        // point at, and honouring one would invent an addressing rule the format does not
+        // have (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size; issue #350). The same
+        // sentence appears in all four files; this is the one place it is enforced.
+        if layout.declared_stored_entries().is_some() && byte_offset != 0 {
+            return Err(Error::InvalidLayout(format!(
+                "layout 0x{:02X} requires byte_offset = 0, found {byte_offset}: a sparse \
+                 tensor's first element is reached through its index structures, not at a \
+                 fixed offset",
+                layout.tag(),
+            )));
         }
 
         Ok(Self {
@@ -964,8 +1046,19 @@ mod tests {
     fn new_applies_the_layouts_rules_against_the_shape() {
         use crate::layout::{CooLayout, CscLayout, CsfLayout, CsrLayout};
 
-        let sparse = |layout: LayoutDescriptor, dims: Vec<u64>| {
+        // The values buffer is given explicitly because an **empty** tensor's data buffer
+        // must be exactly 0 bytes (`data-model.md § Empty Tensors`, enforced since #349),
+        // while this test's subject is the shape rules rather than the sizes.
+        let sparse = |layout: LayoutDescriptor, dims: Vec<u64>, values_bytes: u64| {
             let buffers = layout.buffer_count().map_or(1, |n| n.get() as usize);
+            let mut table = vec![BufferHandle::new(
+                values_bytes,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced,
+            )
+            .unwrap()];
+            table.extend(std::iter::repeat_n(test_buf(), buffers.saturating_sub(1)));
             TensorDescriptor::new(
                 1,
                 0,
@@ -973,7 +1066,7 @@ mod tests {
                 Shape::new(dims).unwrap(),
                 0,
                 layout,
-                vec![test_buf(); buffers],
+                table,
                 None,
                 None,
                 None,
@@ -987,27 +1080,29 @@ mod tests {
             let err = sparse(
                 LayoutDescriptor::Coo(CooLayout::new(1, false)),
                 empty.clone(),
+                64,
             )
             .unwrap_err();
             assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
-            assert!(sparse(LayoutDescriptor::Coo(CooLayout::new(0, false)), empty).is_ok());
+            assert!(sparse(LayoutDescriptor::Coo(CooLayout::new(0, false)), empty, 0).is_ok());
         }
         for layout in [
             LayoutDescriptor::Csr(CsrLayout::new(1)),
             LayoutDescriptor::Csc(CscLayout::new(1)),
         ] {
-            let err = sparse(layout, vec![0, 2]).unwrap_err();
+            let err = sparse(layout, vec![0, 2], 64).unwrap_err();
             assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
         }
         let err = sparse(
             LayoutDescriptor::Csf(CsfLayout::new(1, vec![0, 1, 2])),
             vec![0, 2, 2],
+            64,
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
 
         // And a rank rule, which is the same seam: CSR is rank 2.
-        let err = sparse(LayoutDescriptor::Csr(CsrLayout::new(0)), vec![2, 2, 2]).unwrap_err();
+        let err = sparse(LayoutDescriptor::Csr(CsrLayout::new(0)), vec![2, 2, 2], 64).unwrap_err();
         assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
     }
 
@@ -1033,6 +1128,344 @@ mod tests {
         };
         let err = TensorDescriptor::decode(&claims_one_over_nothing.encode().unwrap()).unwrap_err();
         assert!(matches!(err, Error::InvalidLayout(_)), "{err:?}");
+    }
+
+    // ── The buffer table is measured as well as counted (issue #349) ──────────
+
+    /// Builds a descriptor with one buffer of `bytes`, for the size checks below.
+    fn sized(
+        ty: ElementType,
+        dims: Vec<u64>,
+        layout: LayoutDescriptor,
+        sizes: &[u64],
+        byte_offset: u64,
+    ) -> Result<TensorDescriptor> {
+        TensorDescriptor::new(
+            1,
+            0,
+            ty,
+            Shape::new(dims).unwrap(),
+            byte_offset,
+            layout,
+            sizes
+                .iter()
+                .map(|&bytes| {
+                    BufferHandle::new(
+                        bytes,
+                        MIN_BUFFER_ALIGNMENT,
+                        DeviceTag::Cpu,
+                        SyncMode::ProducerSynced,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// The gap issue #349 reports: `hurray-python` measured a sparse layout's buffers and
+    /// core did not, so the Rust API accepted a descriptor the binding rejected.
+    #[test]
+    fn new_rejects_a_buffer_smaller_than_its_layout_implies() {
+        use crate::layout::{CooLayout, CsrLayout};
+
+        // COO, 10 entries of float32: 40 bytes of values and 160 of index tuples.
+        let layout = LayoutDescriptor::Coo(CooLayout::new(10, true));
+        let err = sized(
+            ElementType::Float32,
+            vec![4, 4],
+            layout.clone(),
+            &[4, 160],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    index: 0,
+                    role: "values",
+                    needed: 40,
+                    declared: 4,
+                    exact: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // The index buffer is measured too, and named by its own role.
+        let err = sized(
+            ElementType::Float32,
+            vec![4, 4],
+            layout.clone(),
+            &[40, 8],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    index: 1,
+                    role: "indices",
+                    needed: 160,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Correctly sized, with slack: alignment and padding above a minimum are legitimate.
+        assert!(sized(ElementType::Float32, vec![4, 4], layout, &[64, 192], 0).is_ok());
+
+        // Not only sparse: a dense tensor's data buffer is the same promise.
+        let err = sized(
+            ElementType::Float32,
+            vec![3, 4],
+            LayoutDescriptor::RowMajor,
+            &[8],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    index: 0,
+                    role: "data",
+                    needed: 48,
+                    declared: 8,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // And a pointer array, whose length comes from the shape rather than from `nnz`.
+        let err = sized(
+            ElementType::Float32,
+            vec![4, 5],
+            LayoutDescriptor::Csr(CsrLayout::new(5)),
+            &[20, 40, 8],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    index: 2,
+                    role: "row_ptr",
+                    needed: 40,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// `data-model.md § Empty Tensors`: an empty tensor's data buffer is 0 bytes, and the
+    /// paragraph permits no unused storage a layout does not itself require.
+    #[test]
+    fn new_sizes_an_empty_tensors_data_buffer_exactly() {
+        use crate::layout::CooLayout;
+
+        let err = sized(
+            ElementType::Float32,
+            vec![0, 3],
+            LayoutDescriptor::RowMajor,
+            &[4],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    needed: 0,
+                    declared: 4,
+                    exact: true,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sized(
+            ElementType::Float32,
+            vec![0, 3],
+            LayoutDescriptor::RowMajor,
+            &[0],
+            0
+        )
+        .is_ok());
+
+        // A sparse one too, where `nnz` is 0 because no coordinate exists to store at.
+        let coo = LayoutDescriptor::Coo(CooLayout::new(0, true));
+        let err = sized(ElementType::Float32, vec![0, 3], coo.clone(), &[4, 0], 0).unwrap_err();
+        assert!(
+            matches!(err, Error::BufferTooSmall { exact: true, .. }),
+            "{err:?}"
+        );
+        assert!(sized(ElementType::Float32, vec![0, 3], coo, &[0, 0], 0).is_ok());
+
+        // At a **non-zero** `byte_offset` the exactness does not apply: § Empty Tensors and
+        // `metadata.md § byte_offset` do not agree there — the offset must be inside its
+        // buffer, which a zero-byte buffer cannot provide — so no exact requirement is
+        // stated and the lower bound of zero governs (issue #304).
+        assert!(sized(
+            ElementType::Float32,
+            vec![0, 3],
+            LayoutDescriptor::RowMajor,
+            &[64],
+            16
+        )
+        .is_ok());
+    }
+
+    /// Two answers that are not "too small", and they are treated differently on purpose.
+    #[test]
+    fn new_separates_an_unsatisfiable_requirement_from_an_unestablishable_one() {
+        use crate::layout::{CooLayout, InnerStrides, OuterStrides, TiledLayout};
+
+        // Unsatisfiable: 2^62 float32 entries need 2^64 bytes, which no `uint64 byte_size`
+        // can name — a property of the descriptor, so it is refused whatever is supplied.
+        let err = sized(
+            ElementType::Float32,
+            vec![1 << 31, 1 << 31],
+            LayoutDescriptor::Coo(CooLayout::new(1 << 62, false)),
+            &[0, 0],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BufferSizeNotEstablished { index: 0, .. }),
+            "{err:?}"
+        );
+
+        // Indeterminate: a tiled layout with a strided tile grid is a conforming descriptor
+        // whose buffer size the specification does not state (issues #289, #291). Core
+        // cannot check it and must not refuse it — a consumer reading only its fields, or
+        // inspecting it, has every right to hold one.
+        let strided_grid = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![2, 2],
+                0x03,
+                0x03,
+                Some(OuterStrides::new(vec![32, 4])),
+                Some(InnerStrides::new(vec![4, 1])),
+                None,
+            )
+            .unwrap(),
+        ));
+        assert!(sized(ElementType::Float32, vec![8, 8], strided_grid, &[64], 0).is_ok());
+    }
+
+    /// Issue #350: all four sparse layout files require `byte_offset = 0`, and core enforced
+    /// it for none of them — a non-zero one would have a consumer inventing an addressing
+    /// rule the format does not have.
+    #[test]
+    fn new_rejects_a_non_zero_byte_offset_on_a_sparse_layout() {
+        use crate::layout::{CooLayout, CscLayout, CsfLayout, CsrLayout};
+
+        let cases: Vec<(LayoutDescriptor, Vec<u64>, Vec<u64>)> = vec![
+            (
+                LayoutDescriptor::Coo(CooLayout::new(0, true)),
+                vec![2, 2],
+                vec![0, 0],
+            ),
+            (
+                LayoutDescriptor::Csr(CsrLayout::new(0)),
+                vec![2, 2],
+                vec![0, 0, 24],
+            ),
+            (
+                LayoutDescriptor::Csc(CscLayout::new(0)),
+                vec![2, 2],
+                vec![0, 0, 24],
+            ),
+            (
+                LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+                vec![2, 2, 2],
+                vec![0, 16, 0, 8, 0, 8, 0],
+            ),
+        ];
+        for (layout, dims, sizes) in cases {
+            let tag = layout.tag();
+            let err = sized(
+                ElementType::Float32,
+                dims.clone(),
+                layout.clone(),
+                &sizes,
+                8,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidLayout(message) if message.contains("byte_offset")),
+                "layout 0x{tag:02X}: {err:?}"
+            );
+            // The same descriptor at offset 0 is fine, so the refusal is about the offset.
+            assert!(
+                sized(ElementType::Float32, dims, layout, &sizes, 0).is_ok(),
+                "layout 0x{tag:02X} at offset 0"
+            );
+        }
+    }
+
+    /// The same two rules on the wire. A struct literal bypasses `new`, so a producer can
+    /// encode such a descriptor and a reader must refuse it.
+    #[test]
+    fn decode_applies_the_buffer_table_rules() {
+        use crate::layout::CooLayout;
+
+        let literal = |byte_offset: u64, values: u64| TensorDescriptor {
+            version_major: 1,
+            version_minor: 0,
+            element_type: ElementType::Float32,
+            shape: Shape::new(vec![4, 4]).unwrap(),
+            byte_offset,
+            layout: LayoutDescriptor::Coo(CooLayout::new(2, true)),
+            buffers: vec![
+                BufferHandle::new(
+                    values,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap(),
+                BufferHandle::new(
+                    32,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap(),
+            ],
+            quantization: None,
+            shard: None,
+            statistics: None,
+            extension_type: None,
+            composite_member: None,
+        };
+
+        let too_small = literal(0, 4).encode().unwrap();
+        assert!(
+            matches!(
+                TensorDescriptor::decode(&too_small).unwrap_err(),
+                Error::BufferTooSmall { .. }
+            ),
+            "a values buffer of 4 bytes for 2 float32 entries"
+        );
+        let offset = literal(8, 8).encode().unwrap();
+        assert!(
+            matches!(
+                TensorDescriptor::decode(&offset).unwrap_err(),
+                Error::InvalidLayout(_)
+            ),
+            "a sparse descriptor at byte_offset 8"
+        );
+        assert!(TensorDescriptor::decode(&literal(0, 8).encode().unwrap()).is_ok());
     }
 
     /// The empty shortcut must not skip the structural checks that have nothing to do with
@@ -1652,6 +2085,17 @@ mod tests {
         )
         .encode_to_vec();
         let shape = Shape::new(vec![6u64, 2, 8]).unwrap();
+        // The pool holds every page: 4 pages × 5 tokens × the non-paged dimensions (2 × 8)
+        // × 2 bytes per float16 = 640. Sized because the buffer table is now measured as
+        // well as counted (issue #349) — a 64-byte pool is a descriptor that promises its
+        // consumer an out-of-bounds read.
+        let pool = BufferHandle::new(
+            640,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap();
         let buf = BufferHandle::new(
             64,
             MIN_BUFFER_ALIGNMENT,
@@ -1675,7 +2119,7 @@ mod tests {
             shape,
             0,
             layout,
-            vec![buf; 4],
+            vec![pool, buf, buf, buf],
             Some(quant),
             None,
             None,

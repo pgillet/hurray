@@ -50,6 +50,7 @@
 //! what the descriptors promised; mutating them between plans cannot produce a write
 //! outside the destination, because the check is in the run and not in the plan.
 
+use hurray_core::layout::BufferMinimum;
 use hurray_core::{descriptor::TensorDescriptor, DeviceTag, ElementType, LayoutDescriptor};
 
 use crate::cast::{Cast, Gate, Refused};
@@ -231,7 +232,15 @@ impl Scatter {
             src_width,
             None,
         )?;
-        let required = buffer_requirements(&index, &dims, nnz, values.byte_extent())?;
+        // The sizes the layout's own parameters imply, from `hurray-core` — the one place
+        // that arithmetic lives since issue #349, so that this crate and the Python
+        // bindings cannot drift apart about what a descriptor promises.
+        let required = source.layout.buffer_minimums(
+            shape,
+            source.element_type,
+            source.extension_type.as_ref(),
+            source.byte_offset,
+        );
         // Every sparse layout states an exact `buffer_count` — 2 for COO, 3 for CSR and
         // CSC, 2·rank+1 for CSF — and `hurray-core` enforces only the minimum, so a
         // descriptor with a buffer nothing references reaches here (finding H351-06).
@@ -266,8 +275,12 @@ impl Scatter {
             }
             let declared = handle.byte_size();
             match needed {
-                Requirement::Unstated => {}
-                Requirement::AtLeast(needed) if declared < needed => {
+                // Not every requirement is a number: a CSF interior level's length is a
+                // node count living in another buffer, and a size this host cannot compute
+                // is not evidence that the descriptor is wrong. Both are bounded per read
+                // instead, by `read_index`.
+                BufferMinimum::Unstated | BufferMinimum::Indeterminate => {}
+                BufferMinimum::AtLeast(needed) if declared < needed => {
                     return Err(Error::SourceBufferTooSmall {
                         tensor: 0,
                         buffer,
@@ -277,7 +290,7 @@ impl Scatter {
                 }
                 // Not "too small": the specification permits no slack here, and naming the
                 // refusal after the wrong direction sends a caller looking for more bytes.
-                Requirement::Exactly(allowed) if declared > allowed => {
+                BufferMinimum::Exactly(allowed) if declared > allowed => {
                     return Err(Error::SourceBufferOversize {
                         tensor: 0,
                         buffer,
@@ -285,7 +298,7 @@ impl Scatter {
                         declared,
                     })
                 }
-                Requirement::Exactly(needed) if declared < needed => {
+                BufferMinimum::Exactly(needed) if declared < needed => {
                     return Err(Error::SourceBufferTooSmall {
                         tensor: 0,
                         buffer,
@@ -293,7 +306,19 @@ impl Scatter {
                         declared,
                     })
                 }
-                Requirement::AtLeast(_) | Requirement::Exactly(_) => {}
+                // No buffer table can satisfy this descriptor, whatever the caller passes,
+                // which is core's own judgement and carries core's own words.
+                BufferMinimum::Unsatisfiable => {
+                    return Err(hurray_core::Error::BufferSizeNotEstablished {
+                        index: buffer,
+                        role: source.layout.buffer_role(buffer),
+                        layout_tag: source.layout.tag(),
+                        reason: "exceeds what a uint64 byte_size can name, so no buffer \
+                                 table can satisfy this descriptor",
+                    }
+                    .into())
+                }
+                BufferMinimum::AtLeast(_) | BufferMinimum::Exactly(_) => {}
             }
         }
         let total = if dims.contains(&0) {
@@ -936,94 +961,6 @@ fn read_index(buffer: &[u8], at: u64, index: usize) -> Result<u64> {
             })?;
     // The slice is exactly 8 bytes long, so the conversion cannot fail.
     Ok(u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])))
-}
-
-/// What a sparse layout requires of one of its buffers.
-///
-/// Three arms rather than an `Option<u64>`, because "no requirement stated" and "a
-/// requirement of zero bytes exactly" are different answers and collapsing them is what let
-/// an empty tensor carry unused storage (finding H351-06). `hurray-python`'s descriptor
-/// validation keeps the same distinction with two further arms — an unsatisfiable
-/// requirement and an incomputable one — which do not arise here: this crate's arithmetic
-/// refuses an overflow rather than reporting it as a requirement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Requirement {
-    /// At least this many bytes. Slack above it is legitimate — alignment and padding.
-    AtLeast(u64),
-    /// Exactly this many bytes, slack included in the refusal.
-    Exactly(u64),
-    /// The descriptor does not determine this buffer's size: a CSF interior level, whose
-    /// length is a node count the buffers themselves carry. Those are the reads
-    /// [`read_index`] bounds one at a time.
-    Unstated,
-}
-
-/// The bytes each of a sparse layout's buffers must hold, in table order.
-///
-/// Computed here because neither `hurray-core` nor its decoder checks a sparse layout's
-/// per-buffer sizes — the same arithmetic lives in `hurray-python`'s descriptor validation
-/// and is to move into core (issue #349), which is where this will read it from instead.
-fn buffer_requirements(
-    index: &IndexStructure,
-    dims: &[u64],
-    nnz: u64,
-    values_bytes: u64,
-) -> Result<Vec<Requirement>> {
-    let indices = |count: u64| -> Result<Requirement> {
-        Ok(Requirement::AtLeast(
-            count
-                .checked_mul(INDEX_BYTES)
-                .ok_or(hurray_core::Error::AddressOverflow)?,
-        ))
-    };
-    // `data-model.md § Empty Tensors`: an empty tensor's data buffer is 0 bytes, and that
-    // paragraph "permits no unused storage that a layout does not itself require" — only a
-    // layout-defined physical extent displaces it, which no sparse layout has. So the
-    // values buffer is sized *exactly* here, where every other buffer is a lower bound.
-    // The index buffers are not the data buffer and keep their slack.
-    let values = if dims.contains(&0) {
-        Requirement::Exactly(values_bytes)
-    } else {
-        Requirement::AtLeast(values_bytes)
-    };
-    let mut requirements = vec![values];
-    match index {
-        IndexStructure::Coo { .. } => {
-            let tuples = nnz
-                .checked_mul(dims.len() as u64)
-                .ok_or(hurray_core::Error::AddressOverflow)?;
-            requirements.push(indices(tuples)?);
-        }
-        IndexStructure::Compressed { compressed, .. } => {
-            requirements.push(indices(nnz)?);
-            requirements.push(indices(
-                dims[*compressed]
-                    .checked_add(1)
-                    .ok_or(hurray_core::Error::AddressOverflow)?,
-            )?);
-        }
-        IndexStructure::Csf { mode_order } => {
-            let levels = mode_order.len();
-            for level in 0..levels {
-                // `pos_0` is always two entries, and every interior level's length is a
-                // node count living in the buffer above it; the leaf `crd` holds one entry
-                // per stored entry. For an **empty** tree every interior `pos_L` is `[0]`
-                // (`csf.md § Storage Invariants`), which is one entry rather than unstated
-                // — and whose single value the enumeration then checks.
-                requirements.push(match level {
-                    0 => indices(2)?,
-                    _ if nnz == 0 => indices(1)?,
-                    _ => Requirement::Unstated,
-                });
-                requirements.push(if level + 1 == levels {
-                    indices(nnz)?
-                } else {
-                    Requirement::Unstated
-                });
-            }
-        }
-    }
-    Ok(requirements)
 }
 
 /// Whether `ty` has a zero, and whether its encoding is all-zero bits.

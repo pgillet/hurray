@@ -669,8 +669,30 @@ fn a_recursive_tiling_whose_tiles_divide_is_converted() {
 #[test]
 fn a_tiled_source_buffer_must_hold_its_padding() {
     let layout = tiled(vec![2, 2], 0x01, 0x01);
-    // 25 elements, declared with 25 bytes where 36 are required.
-    let source = descriptor(&[5, 5], layout, 25, ElementType::Uint8);
+    // 25 elements, declared with 25 bytes where 36 are required — a 3×3 grid of 2×2 tiles.
+    // `TensorDescriptor::new` refuses that descriptor since issue #349, so the plan's own
+    // bound is reached through a struct literal: a producer that bypassed the constructor,
+    // or a descriptor decoded by an older version, must still be refused here.
+    let source = TensorDescriptor {
+        version_major: 1,
+        version_minor: 0,
+        element_type: ElementType::Uint8,
+        shape: Shape::new(vec![5, 5]).unwrap(),
+        byte_offset: 0,
+        layout,
+        buffers: vec![BufferHandle::new(
+            25,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()],
+        quantization: None,
+        shard: None,
+        statistics: None,
+        extension_type: None,
+        composite_member: None,
+    };
     let err = plan(&source, &Target::layout(LayoutDescriptor::RowMajor)).unwrap_err();
     let message = err.to_string();
     assert!(

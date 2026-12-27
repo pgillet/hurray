@@ -363,10 +363,13 @@ use hurray_ffi::{
     HurrayDescriptor, HURRAY_OK,
 };
 
+// 37 stored entries over an 8x8 matrix: values 37x4 = 148, col_indices 37x8 = 296,
+// row_ptr (8+1)x8 = 72. A descriptor's buffer table is measured as well as counted, so
+// 256 bytes each would be refused for col_indices.
 let buffers = (0..3)
     .map(|_| {
         BufferHandle::new(
-            256,
+            512,
             MIN_BUFFER_ALIGNMENT,
             DeviceTag::Cpu,
             SyncMode::ProducerSynced,
@@ -519,10 +522,11 @@ use hurray_ffi::{
     hurray_descriptor_decode, HurrayDescriptor, HURRAY_ERR_FIELD_NOT_PRESENT, HURRAY_OK,
 };
 
+// 64 x 64 int8 is 4096 bytes, which the buffer must cover.
 let buffers = (0..1)
     .map(|_| {
         BufferHandle::new(
-            256,
+            4096,
             MIN_BUFFER_ALIGNMENT,
             DeviceTag::Cpu,
             SyncMode::ProducerSynced,

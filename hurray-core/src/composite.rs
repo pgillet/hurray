@@ -219,7 +219,8 @@ impl CompositeTensor {
 ///     None, None, None, None,
 /// ).unwrap();
 ///
-/// let buf = BufferHandle::new(4, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced).unwrap();
+/// // 5 × 5 float32 = 100 bytes: a buffer table is measured as well as counted (#349).
+/// let buf = BufferHandle::new(100, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced).unwrap();
 /// let member = TensorDescriptor::new(
 ///     1, 0, ElementType::Int8, Shape::new(vec![100u64]).unwrap(), 0,
 ///     LayoutDescriptor::RowMajor, vec![buf],
@@ -578,22 +579,27 @@ mod tests {
         .unwrap()
     }
 
-    /// A plain dense (row-major) member with an optional shard section. Uses a
-    /// fixed 64-byte buffer — the byte size is irrelevant to composite
-    /// validation, which only inspects shape/type/shard/flags.
+    /// A plain dense (row-major) member with an optional shard section.
+    ///
+    /// The buffer is sized from the shape through core's own rule. Composite validation
+    /// inspects only shape, type, shard and flags — but `TensorDescriptor::new` now checks
+    /// that every buffer is as large as its layout implies, so a fixture that under-sizes
+    /// one is rejected before the composite is ever built (issue #349).
     fn dense_member(
         ty: crate::ElementType,
         shape: Vec<u64>,
         shard: Option<ShardDescriptor>,
     ) -> TensorDescriptor {
+        let shape = Shape::new(shape).unwrap();
+        let bytes = crate::buffer_size_bytes(ty, shape.element_count().unwrap_or(0));
         TensorDescriptor::new(
             1,
             0,
             ty,
-            Shape::new(shape).unwrap(),
+            shape,
             0,
             LayoutDescriptor::RowMajor,
-            vec![buf(64)],
+            vec![buf(bytes)],
             None,
             shard,
             None,
