@@ -764,6 +764,17 @@ NOT be accepted as given, since it would encode and decode cleanly and hand the
 consumer an out-of-bounds read. Over-sized buffers MUST be permitted; alignment and
 padding slack are legitimate.
 
+The sizes themselves MUST come from the shared rule rather than being re-derived here:
+`hurray-core`'s `LayoutDescriptor::buffer_minimums` computes them, `TensorDescriptor::new`
+and `decode` enforce them, and this constructor consumes the same answer so that a
+descriptor cannot be valid in one language and invalid in another. What belongs to the
+binding is the *message*: this is the seam that knows what the caller passed, so it can name
+`aux_buffers` and the buffer's role. One case is deliberately stricter here than in core — a
+buffer whose extent the specification does not state (a strided tile grid, unequal
+`morton_bits`) is **refused** by this constructor, which is about to hand the caller a view
+over real memory, while core accepts such a descriptor because it is conforming and only its
+size is unstated.
+
 These tiers are the **only** place the constructor checks buffer sizes. A second check
 against the logical element count would be a weaker predicate over the same fact, and it
 disagrees with the layout in both directions: it is too small for a padded layout, whose

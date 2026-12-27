@@ -211,7 +211,9 @@ fn empty_tensor_produces_an_empty_buffer() {
     assert_eq!(convert(&r, &[]), Vec::<u8>::new());
 
     // The same, declared at a non-zero `byte_offset`: the span is empty while the base is
-    // not, so a byte extent must not be a span measured from the base.
+    // not, so a byte extent must not be a span measured from the base. The exact-size rule
+    // for an empty tensor's data buffer applies at offset 0 only, the two sections not
+    // agreeing beyond that (issue #304).
     let offset = descriptor(
         ElementType::Float32,
         vec![0, 4],
@@ -662,14 +664,54 @@ fn a_device_resident_source_is_refused() {
 
 #[test]
 fn a_source_buffer_too_small_for_its_own_layout_is_caught_at_plan_time() {
-    // 3×4 uint8 needs 12 bytes; the handle declares 8.
-    let source = descriptor(
-        ElementType::Uint8,
-        vec![3, 4],
-        LayoutDescriptor::RowMajor,
-        8,
-        0,
-    );
+    // 3×4 uint8 needs 12 bytes; the handle declares 8. `TensorDescriptor::new` refuses that
+    // descriptor outright now (issue #349) —
+    assert!(matches!(
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Uint8,
+            Shape::new(vec![3, 4]).unwrap(),
+            0,
+            LayoutDescriptor::RowMajor,
+            vec![BufferHandle::new(
+                8,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced
+            )
+            .unwrap()],
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(hurray_core::Error::BufferTooSmall { .. })
+    ));
+
+    // — and the plan refuses it too, which is what this test is about: a struct literal
+    // bypasses that constructor, so the geometry's own bound is still what stands between
+    // an under-sized buffer and the run loop.
+    let source = TensorDescriptor {
+        version_major: 1,
+        version_minor: 0,
+        element_type: ElementType::Uint8,
+        shape: Shape::new(vec![3, 4]).unwrap(),
+        byte_offset: 0,
+        layout: LayoutDescriptor::RowMajor,
+        buffers: vec![BufferHandle::new(
+            8,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()],
+        quantization: None,
+        shard: None,
+        statistics: None,
+        extension_type: None,
+        composite_member: None,
+    };
     assert!(matches!(
         plan(&source, &Target::layout(LayoutDescriptor::ColMajor)),
         Err(Error::SourceBufferTooSmall {

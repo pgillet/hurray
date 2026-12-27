@@ -926,6 +926,42 @@ workspace share one version and are released together.
 
 ### Fixed
 
+- **`hurray-core` now measures the buffer table it already counted**
+  ([#349](https://github.com/pgillet/hurray/issues/349),
+  [#350](https://github.com/pgillet/hurray/issues/350)). The arithmetic for "how large does
+  this layout's parameters say each of its buffers must be" lived in `hurray-python` alone,
+  so the Rust API accepted descriptors the binding rejected: a COO layout declaring ten
+  stored entries over a four-byte `values` buffer encoded and decoded cleanly and handed its
+  consumer an out-of-bounds read. It is now
+  `LayoutDescriptor::buffer_minimums`, with the five-way `BufferMinimum` the distinctions
+  need, enforced by `TensorDescriptor::new` and by `decode`, and consumed by the binding and
+  by `hurray-transcode` instead of being re-derived in each — which is what
+  `docs/impl/rust-reference.md` § 2 and ADR-044 § 2 required all along, and whose absence had
+  already produced one defect in the sparse pass's own requirements model.
+
+  Two answers are not "too small" and are treated differently, deliberately.
+  **Unsatisfiable** — a requirement beyond what a `uint64 byte_size` can name — is refused
+  everywhere: no buffer table can satisfy it, so it is a property of the descriptor.
+  **Indeterminate** — a size the specification states and this implementation cannot compute,
+  such as a strided tile grid's ([#289](https://github.com/pgillet/hurray/issues/289),
+  [#291](https://github.com/pgillet/hurray/issues/291)) — is refused by the *binding*, which
+  is about to hand out a view over real memory, and accepted by *core*, where refusing it
+  would make the Rust API unable to represent a conforming tensor at all.
+
+  Also enforced for the first time: every sparse layout requires `byte_offset = 0`
+  (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size), and core enforced it for none of
+  them. An empty tensor's data buffer is sized **exactly**, which `data-model.md § Empty
+  Tensors` requires — at `byte_offset = 0`, where that section and `metadata.md § byte_offset`
+  agree; the corner where they do not is [#304](https://github.com/pgillet/hurray/issues/304)
+  and states no exact requirement rather than being adjudicated here.
+
+  **This rejects descriptors earlier versions accepted**, which is the point: every one of
+  them promised a consumer bytes that were not there. Nine fixtures across the workspace were
+  under-sized and are corrected; the tests that deliberately construct a non-conforming
+  descriptor now build it as a struct literal, which is also the honest statement of what
+  those guards defend against — `TensorDescriptor`'s fields are public, so a validating
+  constructor is not a structural guarantee.
+
 - **`hurray-transcode`: `RunReport::bytes_written` under-reported every cast into a
   whole-byte destination by a factor of eight.** The cast, dequantization and quantization
   loops computed the volume as `elements × width ÷ 8`, which is right for a packed

@@ -64,8 +64,9 @@ fn sparse_descriptor(
 ///
 /// `TensorDescriptor`'s fields are public, so a validating constructor is not a structural
 /// guarantee: a producer that skipped it, or a decoder from another version, hands this
-/// crate exactly such a descriptor, and its own guards have to hold. Each test using this
-/// is about a guard at the transcode boundary rather than at the constructor's.
+/// crate exactly such a descriptor, and its own guards have to hold. Since issue #349 core
+/// validates a sparse layout's buffer table at construction, so several of the descriptors
+/// below cannot be built through it at all — the tests that care assert both ends.
 fn nonconforming(
     ty: ElementType,
     dims: Vec<u64>,
@@ -1021,7 +1022,7 @@ fn a_values_buffer_too_small_for_the_stored_count_is_refused_at_plan_time() {
     // `coo.md § Buffer Size` is what fixes it.
     let values = f32s(&[1.0, 2.0]);
     let indices = u64s(&[0, 0, 0, 1, 1, 0, 1, 1]);
-    let source = sparse_descriptor(
+    let source = nonconforming(
         ElementType::Float32,
         vec![2, 2],
         LayoutDescriptor::Coo(CooLayout::new(4, true)),
@@ -1042,7 +1043,7 @@ fn a_values_buffer_too_small_for_the_stored_count_is_refused_at_plan_time() {
 fn a_coo_index_buffer_too_small_for_the_stored_count_is_refused_at_plan_time() {
     let values = f32s(&[1.0, 2.0]);
     let indices = u64s(&[0, 0, 1]);
-    let source = sparse_descriptor(
+    let source = nonconforming(
         ElementType::Float32,
         vec![2, 2],
         LayoutDescriptor::Coo(CooLayout::new(2, true)),
@@ -1784,11 +1785,37 @@ fn an_empty_csf_tree_is_checked_against_its_own_rule() {
     let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
     assert_eq!(convert(&r, &buffers), vec![0u8; 4]);
 
-    // A missing interior pointer array is refused at plan time: for `nnz = 0` its length is
-    // not a node count living in another buffer, it is the one entry the rule states.
+    // A missing interior pointer array: for `nnz = 0` its length is not a node count living
+    // in another buffer, it is the one entry the rule states — so `hurray-core` refuses the
+    // descriptor outright, and the plan refuses a struct literal that skipped it.
     let buffers = tree(Vec::new(), u64s(&[0]));
     let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
-    let source = sparse_descriptor(
+    assert!(matches!(
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Float32,
+            Shape::new(vec![1, 1, 1]).unwrap(),
+            0,
+            LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+            borrowed
+                .iter()
+                .map(|b| BufferHandle::new(
+                    b.len() as u64,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced
+                )
+                .unwrap())
+                .collect(),
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(hurray_core::Error::BufferTooSmall { index: 3, .. })
+    ));
+    let source = nonconforming(
         ElementType::Float32,
         vec![1, 1, 1],
         LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
@@ -1857,7 +1884,7 @@ fn a_buffer_the_layout_does_not_name_is_refused() {
     ];
     for (layout, buffers, expected) in cases {
         let tag = layout.tag();
-        let source = sparse_descriptor(ElementType::Float32, vec![2, 2], layout, &buffers);
+        let source = nonconforming(ElementType::Float32, vec![2, 2], layout, &buffers);
         match plan_error(&source, &Target::layout(LayoutDescriptor::RowMajor)) {
             Error::InputBufferCount {
                 expected: e, found, ..
@@ -1875,7 +1902,7 @@ fn an_empty_tensors_values_buffer_is_sized_exactly() {
     // paragraph permits no unused storage a layout does not itself require. No sparse
     // layout defines such an extent.
     let values = f32s(&[1.0]);
-    let source = sparse_descriptor(
+    let source = nonconforming(
         ElementType::Float32,
         vec![0, 3],
         LayoutDescriptor::Coo(CooLayout::new(0, true)),

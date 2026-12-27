@@ -33,6 +33,7 @@
 
 pub mod addressing;
 pub mod block_paged;
+pub mod buffers;
 pub mod col_major;
 pub mod composite;
 pub mod coo;
@@ -49,6 +50,7 @@ pub mod unknown;
 
 pub use addressing::{byte_address_from_element_offset, ElementAddress};
 pub use block_paged::{BlockPagedLayout, BlockTableIndexType, KvRole};
+pub use buffers::BufferMinimum;
 pub use composite::{CombineOp, CompositeLayout, CompositionRule};
 pub use coo::CooLayout;
 pub use csc::CscLayout;

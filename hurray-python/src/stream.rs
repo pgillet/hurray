@@ -796,20 +796,26 @@ mod tests {
                 )
                 .unwrap()
             };
-            let descriptor = TensorDescriptor::new(
-                1,
-                0,
-                ElementType::Float32,
-                Shape::new(vec![1 << 31, 1 << 31]).unwrap(),
-                0,
-                LayoutDescriptor::Coo(CooLayout::new(1 << 62, false)),
-                vec![handle(0), handle(0)],
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("2^62 entries fit 2^62 coordinates, so core accepts this descriptor");
+            // A struct literal, deliberately: `TensorDescriptor::new` now refuses this
+            // descriptor — a `values` buffer for 2^62 `float32` entries needs more bytes
+            // than a `uint64 byte_size` can name, so no buffer table can satisfy it
+            // (issue #349). What this test is about is the *view* seam, which must refuse
+            // on its own rather than inheriting the constructor's check: a descriptor that
+            // reached this code without passing through it is exactly the case.
+            let descriptor = TensorDescriptor {
+                version_major: 1,
+                version_minor: 0,
+                element_type: ElementType::Float32,
+                shape: Shape::new(vec![1 << 31, 1 << 31]).unwrap(),
+                byte_offset: 0,
+                layout: LayoutDescriptor::Coo(CooLayout::new(1 << 62, false)),
+                buffers: vec![handle(0), handle(0)],
+                quantization: None,
+                shard: None,
+                statistics: None,
+                extension_type: None,
+                composite_member: None,
+            };
 
             let tensor = stream_tensor_to_py(
                 py,

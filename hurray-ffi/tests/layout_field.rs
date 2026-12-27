@@ -4,6 +4,7 @@
 //! decode it through `hurray_descriptor_decode`, then read fields back the way a
 //! C consumer would.
 
+use hurray_core::layout::BufferMinimum;
 use hurray_core::layout::{
     BlockPagedLayout, BlockTableIndexType, CombineOp, CompositeLayout, CompositionRule, CooLayout,
     CscLayout, CsfLayout, CsrLayout, HilbertLayout, InnerStrides, KvRole, MortonLayout,
@@ -21,11 +22,23 @@ use hurray_ffi::{
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn buffers(n: usize) -> Vec<BufferHandle> {
+/// A buffer table sized by the layout's own rule, for fixtures whose subject is reading a
+/// layout's *fields* rather than its sizes.
+///
+/// `TensorDescriptor::new` measures the table as well as counting it (issue #349), so one
+/// placeholder size no longer serves every layout: CSR's `col_indices` over 37 stored
+/// entries needs 296 bytes where 256 was the fixture's constant. A handle only declares a
+/// size, so this allocates nothing.
+fn buffers(layout: &LayoutDescriptor, shape: &Shape, n: usize) -> Vec<BufferHandle> {
+    let minimums = layout.buffer_minimums(shape, ElementType::Float32, None, 0);
     (0..n)
-        .map(|_| {
+        .map(|index| {
+            let size = match minimums.get(index) {
+                Some(BufferMinimum::AtLeast(bytes) | BufferMinimum::Exactly(bytes)) => *bytes,
+                _ => 256,
+            };
             BufferHandle::new(
-                256,
+                size.max(256),
                 MIN_BUFFER_ALIGNMENT,
                 DeviceTag::Cpu,
                 SyncMode::ProducerSynced,
@@ -37,14 +50,16 @@ fn buffers(n: usize) -> Vec<BufferHandle> {
 
 /// Encodes a descriptor with the given layout, shape and buffer count.
 fn encode(layout: LayoutDescriptor, dims: Vec<u64>, buffer_count: usize) -> Vec<u8> {
+    let shape = Shape::new(dims).expect("shape");
+    let table = buffers(&layout, &shape, buffer_count);
     let desc = TensorDescriptor::new(
         1,
         0,
         ElementType::Float32,
-        Shape::new(dims).expect("shape"),
+        shape,
         0,
         layout,
-        buffers(buffer_count),
+        table,
         None,
         None,
         None,

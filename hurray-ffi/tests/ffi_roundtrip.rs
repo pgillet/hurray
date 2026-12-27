@@ -97,8 +97,10 @@ fn encode_simple_descriptor() -> Vec<u8> {
 /// Encodes a rank-3 float32 descriptor for shape-roundtrip tests.
 fn encode_rank3_descriptor() -> Vec<u8> {
     let shape = Shape::new(vec![4u64, 5, 6]).unwrap();
+    // 4 × 5 × 6 float32 = 480 bytes. Sized because `TensorDescriptor::new` now measures the
+    // buffer table as well as counting it (issue #349).
     let buf = BufferHandle::new(
-        64,
+        480,
         MIN_BUFFER_ALIGNMENT,
         DeviceTag::Cpu,
         SyncMode::ProducerSynced,

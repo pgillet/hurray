@@ -389,11 +389,13 @@ fn an_empty_axis_that_is_also_broadcast_does_not_become_a_cover() {
         (&[3, 0], &[0, 1]),
     ];
     for (dims, strides) in cases {
+        // An empty tensor's data buffer is 0 bytes exactly, which `TensorDescriptor::new`
+        // now enforces (`data-model.md § Empty Tensors`, issue #349).
         let source = descriptor(
             ElementType::Uint8,
             dims.to_vec(),
             LayoutDescriptor::RowMajor,
-            64,
+            0,
             0,
         );
         let planned = plan(&source, &Target::layout(strided(strides.to_vec())))
@@ -789,7 +791,10 @@ fn a_stride_whose_byte_span_overflows_is_refused() {
         SyncMode::ProducerSynced,
     )
     .unwrap();
-    let source = TensorDescriptor::new(
+    // Core refuses the descriptor outright now: the span its strides imply exceeds what a
+    // `uint64 byte_size` can name, so no buffer table can satisfy it and that is a property
+    // of the descriptor rather than of the buffers (issue #349).
+    let refused = TensorDescriptor::new(
         1,
         0,
         ElementType::Float64,
@@ -801,8 +806,26 @@ fn a_stride_whose_byte_span_overflows_is_refused() {
         None,
         None,
         None,
-    )
-    .unwrap();
+    );
+    assert!(refused.is_err(), "{refused:?}");
+
+    // And the plan refuses it too, which is what this test is really about: a struct
+    // literal bypasses that constructor, so the geometry's own overflow proof is still
+    // what stands between an unrepresentable span and the run loop.
+    let source = TensorDescriptor {
+        version_major: 1,
+        version_minor: 0,
+        element_type: ElementType::Float64,
+        shape: Shape::new(vec![2, 2]).unwrap(),
+        byte_offset: 0,
+        layout: strided(vec![i64::MAX / 4, 1]),
+        buffers: vec![handle],
+        quantization: None,
+        shard: None,
+        statistics: None,
+        extension_type: None,
+        composite_member: None,
+    };
     assert!(plan(&source, &Target::layout(LayoutDescriptor::RowMajor)).is_err());
 }
 

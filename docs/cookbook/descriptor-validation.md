@@ -11,6 +11,14 @@ cleanly, still decodes cleanly, and hands the consumer an out-of-bounds read. Va
 at construction is the only place the lie can be caught, because afterwards it is
 indistinguishable from the truth.
 
+**Where the rules live.** The sizes a layout's parameters imply are computed in
+`hurray-core` — `LayoutDescriptor::buffer_minimums` — and enforced by
+`TensorDescriptor::new` and by `decode`, so every consumer gets the same answer whatever
+language it arrives in. They used to live in the Python bindings alone, which meant the
+Rust API accepted descriptors the binding rejected (issue #349). The binding still owns the
+*messages*: it is the seam that knows what the caller passed, so it can name `aux_buffers`
+and tell you what to do about it.
+
 ## The buffer table holds what the layout names
 
 Each layout states how many buffer-table entries it occupies: one for the dense and
@@ -361,17 +369,19 @@ Three holes, each for a reason that is not an oversight:
 | Not checked | Why |
 |---|---|
 | A buffer whose length lives in the data — a CSF interior level, a block table whose length is `seq_ptr[num_seqs]` | The descriptor does not state it. A validator that guessed would be inventing a promise the producer never made. (A COO index array is *not* one of these: `nnz × rank × 8` is stated, and is checked.) |
-| A buffer whose extent the **specification** does not state — a strided tile grid, unequal `morton_bits` | Nothing is accepted here either: the descriptor is **refused**. Its addressing formula still places elements, so a size cannot be waved through on the grounds that the extent is unclear (issues #289, #291). |
+| A buffer whose extent the **specification** does not state — a strided tile grid, unequal `morton_bits` | The two seams answer differently, on purpose. The **binding refuses** it: its constructor is about to hand you a view over real memory, and an unchecked view is the thing it exists to prevent. **Core accepts** it: such a descriptor is conforming, only its buffer size is unstated (issues #289, #291), and a consumer that reads its fields rather than its data — an inspector, the C accessors — has every right to hold one. Refusing it there would make the Rust API unable to represent a tensor the format defines. |
 | Any buffer of a private or unknown layout | Nothing in such a descriptor says how many buffers it needs or how large they are; only its definer knows. |
 | The payload of a private quantization scheme (`0xF0`–`0xFE`) | `quantization.md` § Extension Schemes puts that format out of band by design, so its parameter indices are not readable here. Its bytes travel unexamined rather than being rejected. |
 
-A requirement that *is* stated but cannot be met is the opposite case, and it is rejected
-rather than skipped: a block-paged pool of `2^61` pages × 8 slots needs `2^63` bytes in
+A requirement that *is* stated but cannot be met is the opposite case, and **both** seams
+reject it — core included, because no buffer table can ever satisfy it, which makes it a
+property of the descriptor rather than of the buffers supplied with it: a block-paged pool of `2^61` pages × 8 slots needs `2^63` bytes in
 `int4` — a real number a `uint64 byte_size` holds — and more than `uint64` can name in
 `float32`, which is a descriptor no buffer table can ever satisfy.
 
 Between the two sits a third answer, and it is the one worth naming: **the layout states a
-size and this implementation cannot compute it.** Element offsets are carried in `int64`,
+size and this implementation cannot compute it.** This is the case the table above splits
+between the two seams — the binding refuses, core skips — Element offsets are carried in `int64`,
 so strides `[2^62]` over a shape of `[3]` reach an offset the arithmetic cannot represent —
 three logical elements, a requirement of `2^63 + 1` bytes that a `uint64 byte_size` could
 name perfectly well, and no way to get there from here. That is refused rather than

@@ -12,12 +12,12 @@ use hurray_core::descriptor::TensorDescriptor;
 use hurray_core::{
     layout::{
         addressing::csf as csf_addressing, is_invalid_tag, is_private_tag, is_reserved_tag,
-        validate_layout_tag_strict, BlockPagedLayout, BlockTableIndexType, CooLayout, CscLayout,
-        CsfLayout, CsrLayout, HilbertLayout, InnerStrides, KvRole, LayoutDescriptor, MortonLayout,
-        OuterStrides, PrivateExtensionLayout, StridedLayout, TiledLayout, UnknownLayout,
-        MAX_TILED_DEPTH, PRIVATE_LAYOUT_TAG_MAX, PRIVATE_LAYOUT_TAG_MIN, TAG_BLOCK_PAGED,
-        TAG_COL_MAJOR, TAG_COO, TAG_CSC, TAG_CSF, TAG_CSR, TAG_HILBERT, TAG_MORTON, TAG_ROW_MAJOR,
-        TAG_STRIDED, TAG_TILED,
+        validate_layout_tag_strict, BlockPagedLayout, BlockTableIndexType, BufferMinimum,
+        CooLayout, CscLayout, CsfLayout, CsrLayout, HilbertLayout, InnerStrides, KvRole,
+        LayoutDescriptor, MortonLayout, OuterStrides, PrivateExtensionLayout, StridedLayout,
+        TiledLayout, UnknownLayout, MAX_TILED_DEPTH, PRIVATE_LAYOUT_TAG_MAX,
+        PRIVATE_LAYOUT_TAG_MIN, TAG_BLOCK_PAGED, TAG_COL_MAJOR, TAG_COO, TAG_CSC, TAG_CSF, TAG_CSR,
+        TAG_HILBERT, TAG_MORTON, TAG_ROW_MAJOR, TAG_STRIDED, TAG_TILED,
     },
     BufferHandle, DeviceTag, ElementType, Error, Shape, SyncMode, DYNAMIC, MIN_BUFFER_ALIGNMENT,
 };
@@ -1574,20 +1574,44 @@ fn block_paged_validate_rejects_page_size_zero() {
 
 // ── Block-paged: codec round-trip via TensorDescriptor encode/decode ──────────
 
+/// A buffer table sized by the layout's own rule, for a fixture whose subject is the codec
+/// rather than the sizes.
+///
+/// `TensorDescriptor::new` measures the table as well as counting it (issue #349), so a
+/// placeholder size no longer builds — and for a layout whose extent is deliberately
+/// enormous (a pool of 2^39 pages) no literal would. A handle only *declares* a byte size,
+/// so declaring what the layout implies allocates nothing. Where the layout states no size,
+/// 64 bytes stands in.
+fn table_for(
+    layout: &LayoutDescriptor,
+    shape: &Shape,
+    ty: ElementType,
+    count: usize,
+) -> Vec<BufferHandle> {
+    let minimums = layout.buffer_minimums(shape, ty, None, 0);
+    (0..count)
+        .map(|index| {
+            let size = match minimums.get(index) {
+                Some(BufferMinimum::AtLeast(n) | BufferMinimum::Exactly(n)) => *n,
+                _ => 64,
+            };
+            BufferHandle::new(
+                size,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
 /// Helper: build a minimal 3-buffer TensorDescriptor for a block-paged layout.
 fn block_paged_descriptor(layout: LayoutDescriptor) -> TensorDescriptor {
     // Shape: [total_tokens=8, num_heads=2, head_dim=8]
     let s = Shape::new(vec![8u64, 2, 8]).unwrap();
     // 3 buffers required: page_pool, block_table, seq_ptr.
-    let buf = |sz: u64| {
-        BufferHandle::new(
-            sz,
-            MIN_BUFFER_ALIGNMENT,
-            DeviceTag::Cpu,
-            SyncMode::ProducerSynced,
-        )
-        .unwrap()
-    };
+    let buffers = table_for(&layout, &s, ElementType::Float16, 3);
     TensorDescriptor::new(
         1,
         0,
@@ -1595,7 +1619,7 @@ fn block_paged_descriptor(layout: LayoutDescriptor) -> TensorDescriptor {
         s,
         0, // byte_offset must be 0 for block-paged (spec §byte_offset)
         layout,
-        vec![buf(320 * 2), buf(12), buf(12)], // 3 buffers
+        buffers,
         None,
         None,
         None,
@@ -2017,9 +2041,9 @@ fn csf_validate_accepts_reverse_permutation_2_1_0() {
 
 // Helper: construct a minimal TensorDescriptor for a CSF layout.
 /// CSF requires 2·rank+1 buffers (values + rank pos + rank crd).
-/// For testing codec, all buffers are identical zero-size placeholders
-/// (TensorDescriptor::new requires at least one buffer per the buffer table, and
-/// the buffer count must match what buffer_count() returns).
+/// For testing the codec: the table is sized by the layout's own rule (see `table_for`),
+/// since `TensorDescriptor::new` requires both the count `buffer_count()` states and the
+/// sizes the layout's parameters imply.
 fn csf_descriptor(layout: LayoutDescriptor) -> TensorDescriptor {
     let rank = match &layout {
         LayoutDescriptor::Csf(c) => c.mode_order.len(),
@@ -2028,15 +2052,7 @@ fn csf_descriptor(layout: LayoutDescriptor) -> TensorDescriptor {
     let buf_count = 2 * rank + 1;
     let dims: Vec<u64> = (0..rank).map(|i| i as u64 + 2).collect(); // [2, 3, 4, ...]
     let s = Shape::new(dims).unwrap();
-    let buf = || {
-        BufferHandle::new(
-            64,
-            MIN_BUFFER_ALIGNMENT,
-            DeviceTag::Cpu,
-            SyncMode::ProducerSynced,
-        )
-        .unwrap()
-    };
+    let buffers = table_for(&layout, &s, ElementType::Float32, buf_count);
     TensorDescriptor::new(
         1,
         0,
@@ -2044,7 +2060,7 @@ fn csf_descriptor(layout: LayoutDescriptor) -> TensorDescriptor {
         s,
         0, // byte_offset MUST be 0 for CSF (spec §csf.md §Buffer Size)
         layout,
-        (0..buf_count).map(|_| buf()).collect(),
+        buffers,
         None,
         None,
         None,
