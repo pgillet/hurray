@@ -1760,6 +1760,23 @@ fn an_empty_csf_tree_is_checked_against_its_own_rule() {
         Error::SourceBufferTooSmall { buffer: 3, .. }
     ));
 
+    // A root claiming children is refused too, which the leaf count alone does not catch:
+    // the descent would visit the node, find no leaf below it, and agree with `nnz = 0`.
+    let mut buffers = tree(u64s(&[0, 0]), u64s(&[0]));
+    buffers[1] = u64s(&[0, 1]);
+    buffers[2] = u64s(&[0]);
+    buffers[3] = u64s(&[0, 0]);
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![1, 1, 1],
+        LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+        &borrowed,
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    let message = run_error(&r, &buffers).to_string();
+    assert!(message.contains("pos_0 is [0, 1]"), "{message}");
+
     // A non-zero singleton is refused when it is read: it says the level has children the
     // root does not.
     let buffers = tree(u64s(&[0]), u64s(&[7]));

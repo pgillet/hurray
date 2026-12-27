@@ -500,6 +500,18 @@ impl Scatter {
                 // non-zero value says the level has children the root does not
                 // (finding H351-05).
                 if self.nnz == 0 {
+                    // `pos_0` MUST be `[0, 0]`: with no stored entries no level holds a
+                    // node, so a root claiming children is malformed even though the
+                    // descent below would visit them, find no leaf, and agree with `nnz`.
+                    let roots = read_index(src[1], 1, 1)?;
+                    if roots != 0 {
+                        return Err(Error::SparseStructureInvalid {
+                            reason: format!(
+                                "pos_0 is [0, {roots}] with no stored entries, and an empty \
+                                 tree requires [0, 0] (csf.md § Storage Invariants)"
+                            ),
+                        });
+                    }
                     for level in 1..mode_order.len() {
                         let buffer = 2 * level + 1;
                         let first = read_index(src[buffer], 0, buffer)?;
