@@ -25,6 +25,14 @@ logical value is zero — the integer `0` where the values are integers, `+0.0` 
 are floating-point, `(+0.0, +0.0)` for a complex element type. So the output is a complete
 dense tensor, not a scatter over whatever your allocation happened to hold.
 
+Note what that list does *not* cover. `float8_e8m0` is an exponent-only **scale** type whose
+value is `2^(bits - 127)`: it has no zero at all, and the `0x00` a fill would write is a
+reserved pattern `element-types.md § Float8 Variants` forbids as a data value. A sparse
+tensor of that type is refused rather than materialised into one a conforming reader would
+have to reject. An extension type is refused for the neighbouring reason — its zero is not
+knowable outside the owner of the type. Moving either between *dense* layouts stays
+supported: that writes no value the source did not hold.
+
 ```rust
 use hurray_core::descriptor::TensorDescriptor;
 use hurray_core::layout::CooLayout;
@@ -219,13 +227,31 @@ what keeps a scatter inside its destination whatever the index buffers hold.
 
 These say the input needs a repair, not that you asked for the wrong target. A run that
 hits one has already written the entries before it, so the destination is left
-*unspecified but initialised* — allocate again rather than reading what landed.
+**unspecified but initialised**: do not hand its contents on, and do not read them as
+output. The allocation itself stays usable, and so does the plan — repair the input and call
+`run` again on the same destinations, with no re-planning and no reallocation
+(ADR-044 § 13). The fill writes every element before any entry is scattered, so the second
+run's output is byte-identical to one that never failed.
 
-One gap is deliberate and worth knowing: a duplicate coordinate in an **unsorted** COO list
-is not detected. Finding one there means a sort or a hash — a pass whose cost grows with
-`nnz` and which the conversion does not otherwise need — while a sorted list, a CSR row and
-a CSF parent's siblings all give the check for the price of the comparison their own
-ordering already needs.
+If you need all-or-nothing instead, validate first:
+
+```text
+ready.validate_data(&[&[&values, &indices]])?;   // reads the index structures, writes nothing
+let mut out = AlignedDestination::for_destination(ready.destinations(0)[0])?;
+ready.run(&[&[&values, &indices]], &mut [&mut [out.as_mut_slice()]])?;
+```
+
+`validate_data` makes exactly the checks the run makes, so a structure it accepts is one the
+run will not refuse — and it touches no destination, so nothing is allocated until the input
+is known to be sound. The cost is one pass over the index structures, paid deliberately
+rather than charged to every run.
+
+Duplicates are refused whatever the ordering, and what that costs depends on the layout. A
+sorted COO list, a CSR row and a CSF parent's siblings each reveal a repeat through the
+comparison their own ordering already needs. An **unsorted** COO list reveals nothing by
+comparison, so the enumeration remembers: one `uint64` pair per entry, sorted at the end —
+`nnz × 16` bytes and an `O(nnz log nnz)` pass, proportional to the entries rather than to
+the output.
 
 ## What is refused, and why
 
@@ -233,6 +259,7 @@ ordering already needs.
 |---|---|
 | a **sparse** destination (dense → sparse, sparse → sparse) | deferred — the stored-entry count is in no descriptor, so the conversion must count first |
 | a **quantized** sparse tensor | deferred — a scheme's parameters are selected by the logical coordinate, and a sparse layout keeps coordinates in its index structures rather than in storage order |
+| a `float8_e8m0` sparse tensor | refused — that type has no zero, and the `0x00` a fill would write is a pattern no conforming reader may accept as data |
 | an **extension**-typed sparse tensor | refused — a materialisation has to write the zero an unstored coordinate denotes, and nothing outside a private type's owner knows what its zero is |
 | a **broadcast** destination (a zero stride) | deferred — what makes a collapse value-preserving is a survey over the repeated values, and for a sparse source that question is about the implicit zeros as much as about the entries |
 | a destination whose strides map two coordinates to one element | refused permanently — `AliasingTarget`, the same refusal a dense source gets |

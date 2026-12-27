@@ -780,12 +780,91 @@ fn a_coo_claiming_an_order_it_does_not_have_is_refused() {
 }
 
 #[test]
-fn an_unsorted_coo_with_a_duplicate_is_not_detected() {
-    // The gap `docs/impl/transcode-matrix.md` names: detecting a duplicate in an unordered
-    // list means a sort or a hash, a pass whose cost grows with `nnz` and which this
-    // conversion does not otherwise need. The entries are written in storage order, and
-    // the test asserts only that — not which of the two values survives, which is not a
-    // behaviour a nonconforming input gets a promise about.
+fn a_duplicate_in_an_unsorted_coo_is_refused_too() {
+    // ADR-044 § 13 puts a duplicated COO coordinate in the *invalid data* family — what a
+    // run raises rather than producing garbage — and `coo.md` constraint 2 forbids one
+    // whatever the ordering. An unsorted list cannot reveal a repeat by comparison with its
+    // neighbour, so the enumeration pays for a pass that can: the duplicates below are
+    // **not adjacent** in storage order, which is the case an adjacency check would miss.
+    let values = f32s(&[1.0, 2.0, 3.0]);
+    let indices = u64s(&[1, 1, 0, 0, 1, 1]);
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![2, 2],
+        LayoutDescriptor::Coo(CooLayout::new(3, false)),
+        &[&values, &indices],
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    assert!(
+        matches!(
+            run_error(&r, &[values, indices]),
+            // The later of the two in storage order.
+            Error::DuplicateSparseCoordinate { entry: 2 }
+        ),
+        "a non-adjacent duplicate in an unsorted list must be refused"
+    );
+}
+
+#[test]
+fn a_duplicate_is_refused_whatever_the_values_at_it() {
+    // Equal values make the ambiguity invisible in the output, and a stored zero makes it
+    // invisible to a numerical comparison. Neither is a reason to accept the input: the
+    // descriptor says two entries, and two entries at one coordinate have no defined
+    // logical value between them.
+    for (pair, name) in [
+        ([1.5f32, 1.5], "identical values"),
+        ([0.0, 0.0], "two stored zeros"),
+        ([0.0, -0.0], "a positive and a negative zero"),
+    ] {
+        let values = f32s(&pair);
+        let indices = u64s(&[1, 0, 1, 0]);
+        let source = sparse_descriptor(
+            ElementType::Float32,
+            vec![2, 2],
+            LayoutDescriptor::Coo(CooLayout::new(2, false)),
+            &[&values, &indices],
+        );
+        let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+        assert!(
+            matches!(
+                run_error(&r, &[values, indices]),
+                Error::DuplicateSparseCoordinate { entry: 1 }
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_valid_unsorted_coo_still_converts() {
+    // The detection must not cost a conforming list its conversion — including the
+    // single-entry and two-distinct-entry cases either side of the scratch allocation's
+    // threshold.
+    for nnz in [1u64, 2, 3] {
+        let all = [(0u64, 0u64, 7.0f32), (1, 1, 8.0), (0, 1, 9.0)];
+        let entries = &all[..nnz as usize];
+        let values = f32s(&entries.iter().map(|e| e.2).collect::<Vec<_>>());
+        let indices = u64s(&entries.iter().flat_map(|e| [e.0, e.1]).collect::<Vec<_>>());
+        let source = sparse_descriptor(
+            ElementType::Float32,
+            vec![2, 2],
+            LayoutDescriptor::Coo(CooLayout::new(nnz, false)),
+            &[&values, &indices],
+        );
+        let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+        let out = read_f32s(&convert(&r, &[values, indices]));
+        let mut expected = vec![0.0f32; 4];
+        for (row, column, value) in entries {
+            expected[(row * 2 + column) as usize] = *value;
+        }
+        assert_eq!(out, expected, "nnz = {nnz}");
+    }
+}
+
+#[test]
+fn a_duplicate_is_refused_on_the_survey_path_too() {
+    // A gated cast surveys the stored values, and that survey walks the same enumeration:
+    // a structural defect is refused there rather than being discovered later by the run.
     let values = f32s(&[1.0, 2.0]);
     let indices = u64s(&[1, 1, 1, 1]);
     let source = sparse_descriptor(
@@ -794,10 +873,19 @@ fn an_unsorted_coo_with_a_duplicate_is_not_detected() {
         LayoutDescriptor::Coo(CooLayout::new(2, false)),
         &[&values, &indices],
     );
-    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
-    let out = read_f32s(&convert(&r, &[values, indices]));
-    assert!(out[3] == 1.0 || out[3] == 2.0);
-    assert_eq!(&out[..3], &[0.0, 0.0, 0.0]);
+    let target =
+        Target::layout(LayoutDescriptor::RowMajor).with_element_type(ElementType::Float8E4M3);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("planning succeeds") else {
+        panic!("a target without an infinity is surveyed")
+    };
+    let buffers = [values, indices];
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    assert!(matches!(
+        survey
+            .survey(&[&borrowed])
+            .expect_err("the structure is invalid"),
+        Error::DuplicateSparseCoordinate { entry: 1 }
+    ));
 }
 
 #[test]
@@ -1317,4 +1405,606 @@ fn coo_csr_and_csc_of_one_tensor_materialise_identically() {
     );
     assert_eq!(from_csr, from_coo, "CSR against COO");
     assert_eq!(from_csc, from_coo, "CSC against COO");
+}
+
+// ── Validating without writing ────────────────────────────────────────────────
+
+#[test]
+fn structural_validation_runs_without_a_destination() {
+    // ADR-044 § 13's separate call: a caller that needs all-or-nothing validates first and
+    // allocates nothing until it has passed.
+    let (source, buffers) = csr_4x5();
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    r.validate_data(&[&borrowed]).expect("a conforming source");
+
+    // The same call refuses a malformed one, with the refusal the run would have raised —
+    // and no destination was passed, so nothing could have been written.
+    let (source, mut broken) = csr_4x5();
+    broken[1] = u64s(&[0, 3, 2, 1, 9]); // column 9 of a 5-column matrix
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    let borrowed: Vec<&[u8]> = broken.iter().map(|b| b.as_slice()).collect();
+    assert!(matches!(
+        r.validate_data(&[&borrowed])
+            .expect_err("column 9 is out of bounds"),
+        Error::SparseCoordinateOutOfBounds {
+            entry: 4,
+            dim: 1,
+            coordinate: 9,
+            extent: 5,
+        }
+    ));
+}
+
+#[test]
+fn a_dense_conversion_has_no_data_to_validate() {
+    // A no-op that succeeds, not a refusal: the dense engine's questions about the data are
+    // surveys, and `Planned::NeedsSurvey` is what makes a caller answer them.
+    let data: Vec<u8> = (0u8..12).collect();
+    let handle = BufferHandle::new(
+        12,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .unwrap();
+    let source = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Uint8,
+        Shape::new(vec![3, 4]).unwrap(),
+        0,
+        LayoutDescriptor::RowMajor,
+        vec![handle],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let r = ready(&source, &Target::layout(LayoutDescriptor::ColMajor));
+    r.validate_data(&[&[&data]]).expect("nothing to validate");
+}
+
+#[test]
+fn a_repaired_input_reruns_on_the_same_plan_and_destination() {
+    // ADR-044 § 13: after a failed run the destination's contents are unspecified, but the
+    // plan stays valid and the allocation stays usable — the caller repairs its input and
+    // runs again, without re-planning and without reallocating.
+    let (source, mut buffers) = coo_4x4();
+    let good = buffers[1].clone();
+    buffers[1] = u64s(&[0, 1, 2, 0, 3, 9]); // the third entry claims column 9
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    let mut out = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+    out.as_mut_slice().fill(0xFF);
+
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    assert!(r
+        .run(&[&borrowed], &mut [&mut [out.as_mut_slice()]])
+        .is_err());
+
+    // Repair the index buffer — same length, so the plan's expectations are unchanged —
+    // and run the *same* plan into the *same* destination.
+    buffers[1] = good;
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    r.run(&[&borrowed], &mut [&mut [out.as_mut_slice()]])
+        .expect("the plan is still valid");
+
+    // Byte-identical to a conversion that never failed: the fill overwrites whatever the
+    // failed run left, every element being written before any entry is scattered.
+    let (fresh, fresh_buffers) = coo_4x4();
+    let fresh = ready(&fresh, &Target::layout(LayoutDescriptor::RowMajor));
+    assert_eq!(out.as_slice(), &convert(&fresh, &fresh_buffers)[..]);
+}
+
+// ── Findings from the independent review of this pass ─────────────────────────
+
+/// H351-01: `float8_e8m0` has no zero. Its value is `2^(bits - 127)` over `[0x01, 0xFE]`
+/// and both `0x00` and `0xFF` are reserved patterns that `element-types.md § Float8
+/// Variants` forbids as data — so filling an unstored coordinate with a zero byte would
+/// produce a tensor a conforming reader MUST reject. A same-type conversion is a `Move`,
+/// which reaches no cast refusal, so the check has to be the materialisation's own.
+#[test]
+fn a_scale_typed_sparse_tensor_is_refused_because_it_has_no_zero() {
+    for (nnz, values, name) in [
+        (
+            1u64,
+            vec![0x7Fu8],
+            "one stored entry and one unstored coordinate",
+        ),
+        (0, Vec::new(), "no stored entries at all"),
+    ] {
+        let indices = u64s(&[0][..nnz as usize]);
+        let source = sparse_descriptor(
+            ElementType::Float8E8M0,
+            vec![2],
+            LayoutDescriptor::Coo(CooLayout::new(nnz, true)),
+            &[&values, &indices],
+        );
+        let message = plan_error(&source, &Target::layout(LayoutDescriptor::RowMajor)).to_string();
+        assert!(
+            message.contains("0x00 and 0xFF are reserved"),
+            "{name}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_dense_scale_typed_tensor_still_moves_between_layouts() {
+    // The refusal above is the materialisation's, not the type's: a dense conversion writes
+    // no value its source did not hold, so every encoding moves unchanged.
+    let data: Vec<u8> = vec![0x7F, 0x80, 0x01, 0xFE, 0x7E, 0x02];
+    let handle = BufferHandle::new(
+        6,
+        MIN_BUFFER_ALIGNMENT,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )
+    .unwrap();
+    let source = TensorDescriptor::new(
+        1,
+        0,
+        ElementType::Float8E8M0,
+        Shape::new(vec![2, 3]).unwrap(),
+        0,
+        LayoutDescriptor::RowMajor,
+        vec![handle],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let r = ready(&source, &Target::layout(LayoutDescriptor::ColMajor));
+    let mut out = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+    r.run(&[&[&data]], &mut [&mut [out.as_mut_slice()]])
+        .expect("a move needs no zero");
+    assert_eq!(out.as_slice(), &[0x7F, 0xFE, 0x80, 0x7E, 0x01, 0x02]);
+}
+
+/// One layout's all-empty buffer table: the layout, its handles, its bytes, and the shape
+/// it describes. A named struct rather than a tuple, which at four fields is where a tuple
+/// stops documenting itself.
+struct EmptyCase(LayoutDescriptor, Vec<BufferHandle>, Vec<Vec<u8>>, Vec<u64>);
+
+/// H351-03: `buffer-protocol.md § Empty Buffers` exempts a zero-length buffer from the
+/// 64-byte minimum, so an all-zero sparse tensor's buffers may declare alignment 1 — and
+/// its dense output is **not** empty. Carrying that exempt alignment into the destination
+/// published a handle `BufferHandle::new` refuses.
+#[test]
+fn an_all_zero_sparse_tensor_with_genuinely_empty_buffers_converts() {
+    let empty = || BufferHandle::empty(DeviceTag::Cpu);
+    let pointer = u64s(&[0, 0, 0]);
+    let pointer_handle = || {
+        BufferHandle::new(
+            24,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()
+    };
+    let cases: Vec<EmptyCase> = vec![
+        EmptyCase(
+            LayoutDescriptor::Coo(CooLayout::new(0, true)),
+            vec![empty(), empty()],
+            vec![Vec::new(), Vec::new()],
+            vec![2, 3],
+        ),
+        EmptyCase(
+            LayoutDescriptor::Csr(CsrLayout::new(0)),
+            vec![empty(), empty(), pointer_handle()],
+            vec![Vec::new(), Vec::new(), pointer.clone()],
+            vec![2, 3],
+        ),
+        EmptyCase(
+            LayoutDescriptor::Csc(CscLayout::new(0)),
+            vec![empty(), empty(), pointer_handle()],
+            vec![Vec::new(), Vec::new(), pointer.clone()],
+            vec![3, 2],
+        ),
+        EmptyCase(
+            LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+            vec![
+                empty(),
+                BufferHandle::new(
+                    16,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap(),
+                empty(),
+                BufferHandle::new(
+                    8,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap(),
+                empty(),
+                BufferHandle::new(
+                    8,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap(),
+                empty(),
+            ],
+            vec![
+                Vec::new(),
+                u64s(&[0, 0]),
+                Vec::new(),
+                u64s(&[0]),
+                Vec::new(),
+                u64s(&[0]),
+                Vec::new(),
+            ],
+            vec![2, 2, 2],
+        ),
+    ];
+    for EmptyCase(layout, handles, buffers, dims) in cases {
+        let tag = layout.tag();
+        let elements: u64 = dims.iter().product();
+        let source = TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Float32,
+            Shape::new(dims).unwrap(),
+            0,
+            layout,
+            handles,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+        let destination = r.destinations(0)[0];
+        assert_eq!(destination.byte_size, elements * 4, "layout 0x{tag:02X}");
+        assert_eq!(
+            destination.alignment, MIN_BUFFER_ALIGNMENT,
+            "layout 0x{tag:02X}: an empty buffer's exempt alignment must not become the \
+             destination's"
+        );
+        let out = convert(&r, &buffers);
+        assert_eq!(
+            out,
+            vec![0u8; (elements * 4) as usize],
+            "layout 0x{tag:02X}"
+        );
+    }
+}
+
+/// H351-04: the canonical strides of a shape with a zero extent carry a zero stride that is
+/// an artefact of the extent, not a broadcast — row-major over `[2, 0]` is `[0, 1]` — and
+/// reading one as a collapse refused an ordinary empty tensor.
+#[test]
+fn an_empty_tensor_is_not_a_broadcast_whatever_its_target() {
+    for dims in [vec![2u64, 0], vec![0, 3], vec![2, 0, 3]] {
+        let targets = [
+            LayoutDescriptor::RowMajor,
+            LayoutDescriptor::ColMajor,
+            LayoutDescriptor::Strided(StridedLayout::new(vec![1; dims.len()])),
+        ];
+        for target in targets {
+            let tag = target.tag();
+            let source = sparse_descriptor(
+                ElementType::Float32,
+                dims.clone(),
+                LayoutDescriptor::Coo(CooLayout::new(0, true)),
+                &[&[], &[]],
+            );
+            let r = ready(&source, &Target::layout(target));
+            assert_eq!(
+                r.destinations(0)[0].byte_size,
+                0,
+                "{dims:?} into layout 0x{tag:02X}"
+            );
+            assert!(convert(&r, &[Vec::new(), Vec::new()]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_real_broadcast_over_a_non_empty_tensor_is_still_refused() {
+    let (source, _) = coo_4x4();
+    let broadcast = LayoutDescriptor::Strided(StridedLayout::new(vec![0, 1]));
+    assert!(plan_error(&source, &Target::layout(broadcast))
+        .to_string()
+        .contains("broadcast"));
+}
+
+/// H351-05: an empty CSF tree is validated rather than traversed — the descent visits
+/// nothing, so a malformed interior level is never read. `csf.md § Storage Invariants`
+/// fixes every array for `nnz = 0`.
+#[test]
+fn an_empty_csf_tree_is_checked_against_its_own_rule() {
+    let tree = |pos1: Vec<u8>, pos2: Vec<u8>| {
+        vec![
+            Vec::new(),
+            u64s(&[0, 0]),
+            Vec::new(),
+            pos1,
+            Vec::new(),
+            pos2,
+            Vec::new(),
+        ]
+    };
+    // A conforming empty tree converts.
+    let buffers = tree(u64s(&[0]), u64s(&[0]));
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![1, 1, 1],
+        LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+        &borrowed,
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    assert_eq!(convert(&r, &buffers), vec![0u8; 4]);
+
+    // A missing interior pointer array is refused at plan time: for `nnz = 0` its length is
+    // not a node count living in another buffer, it is the one entry the rule states.
+    let buffers = tree(Vec::new(), u64s(&[0]));
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![1, 1, 1],
+        LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+        &borrowed,
+    );
+    assert!(matches!(
+        plan_error(&source, &Target::layout(LayoutDescriptor::RowMajor)),
+        Error::SourceBufferTooSmall { buffer: 3, .. }
+    ));
+
+    // A non-zero singleton is refused when it is read: it says the level has children the
+    // root does not.
+    let buffers = tree(u64s(&[0]), u64s(&[7]));
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![1, 1, 1],
+        LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+        &borrowed,
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    let message = run_error(&r, &buffers).to_string();
+    assert!(message.contains("pos_2[0] is 7"), "{message}");
+}
+
+/// H351-06: every sparse layout states an **exact** buffer count, and core enforces only
+/// the minimum — so a descriptor carrying a buffer nothing references reached the engine.
+#[test]
+fn a_buffer_the_layout_does_not_name_is_refused() {
+    let values = f32s(&[1.0]);
+    let indices = u64s(&[0, 0]);
+    let spare = vec![0u8; 64];
+    let cases: Vec<(LayoutDescriptor, Vec<&[u8]>, usize)> = vec![
+        (
+            LayoutDescriptor::Coo(CooLayout::new(1, true)),
+            vec![&values, &indices, &spare],
+            2,
+        ),
+        (
+            LayoutDescriptor::Csr(CsrLayout::new(1)),
+            vec![&values, &indices, &indices, &spare],
+            3,
+        ),
+        (
+            LayoutDescriptor::Csc(CscLayout::new(1)),
+            vec![&values, &indices, &indices, &spare],
+            3,
+        ),
+    ];
+    for (layout, buffers, expected) in cases {
+        let tag = layout.tag();
+        let source = sparse_descriptor(ElementType::Float32, vec![2, 2], layout, &buffers);
+        match plan_error(&source, &Target::layout(LayoutDescriptor::RowMajor)) {
+            Error::InputBufferCount {
+                expected: e, found, ..
+            } => {
+                assert_eq!((e, found), (expected, expected + 1), "layout 0x{tag:02X}");
+            }
+            other => panic!("layout 0x{tag:02X}: unexpected error: {other}"),
+        }
+    }
+}
+
+#[test]
+fn an_empty_tensors_values_buffer_is_sized_exactly() {
+    // `data-model.md § Empty Tensors`: an empty tensor's data buffer is 0 bytes, and that
+    // paragraph permits no unused storage a layout does not itself require. No sparse
+    // layout defines such an extent.
+    let values = f32s(&[1.0]);
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![0, 3],
+        LayoutDescriptor::Coo(CooLayout::new(0, true)),
+        &[&values, &[]],
+    );
+    match plan_error(&source, &Target::layout(LayoutDescriptor::RowMajor)) {
+        Error::SourceBufferTooSmall {
+            buffer,
+            needed,
+            declared,
+            ..
+        } => assert_eq!((buffer, needed, declared), (0, 0, 4)),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn a_non_empty_tensor_may_carry_slack_in_its_buffers() {
+    // The exactness above is the empty tensor's rule and nothing wider: alignment and
+    // padding slack in a conforming tensor's buffers stays legitimate.
+    let mut values = f32s(&[1.5, -0.5, 2.0]);
+    values.extend_from_slice(&[0u8; 52]);
+    let mut indices = u64s(&[0, 1, 2, 0, 3, 3]);
+    indices.extend_from_slice(&[0u8; 16]);
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![4, 4],
+        LayoutDescriptor::Coo(CooLayout::new(3, true)),
+        &[&values, &indices],
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    let out = read_f32s(&convert(&r, &[values, indices]));
+    assert_eq!(out[1], 1.5);
+    assert_eq!(out[8], -0.5);
+    assert_eq!(out[15], 2.0);
+}
+
+// ── Coverage the review asked for ─────────────────────────────────────────────
+
+#[test]
+fn a_six_bit_sparse_tensor_packs_both_sides_in_groups_of_four() {
+    // The 6-bit pair sizes its buffers in groups of four elements — three bytes per group —
+    // so both the source's values buffer and the destination have a partial final group,
+    // whose unused tail bits `element-types.md` requires to be zero. A move carries the
+    // encodings through exactly, so the assertions are raw bit patterns.
+    //
+    // Two entries, 0b000001 and 0b111111, at coordinates 1 and 4 of a 5-element tensor.
+    // Packed LSB-first: element 0 at bit 0, element 1 at bit 6, so the values buffer holds
+    // 0x01 | (0x3F << 6) across its first two bytes and pads to three.
+    let values = vec![0xC1, 0x0F, 0x00];
+    let indices = u64s(&[1, 4]);
+    let source = sparse_descriptor(
+        ElementType::Float6E2M3,
+        vec![5],
+        LayoutDescriptor::Coo(CooLayout::new(2, true)),
+        &[&values, &indices],
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    assert_eq!(
+        r.destinations(0)[0].byte_size,
+        6,
+        "5 elements is two groups of four, 3 bytes each"
+    );
+    let out = convert(&r, &[values, indices]);
+    // Element 1 occupies bits 6..12 — two bits in byte 0, four in byte 1 — and element 4
+    // bits 24..30, wholly inside byte 3. Everything else is a zero the fill wrote, the
+    // final group's unused bits 30..48 included.
+    assert_eq!(out, vec![0x40, 0x00, 0x00, 0x3F, 0x00, 0x00]);
+}
+
+#[test]
+fn a_tiled_destinations_padding_is_exactly_the_slots_no_index_reaches() {
+    // The same conversion as the padding test above, asserted position by position rather
+    // than by counting: a count passes even if the wrong twelve slots were left alone.
+    let values = f32s(&[7.0]);
+    let indices = u64s(&[2, 3]);
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![3, 4],
+        LayoutDescriptor::Coo(CooLayout::new(1, true)),
+        &[&values, &indices],
+    );
+    let tiled = LayoutDescriptor::Tiled(Box::new(
+        TiledLayout::new(vec![2, 3], 0x01, 0x01, None, None, None).unwrap(),
+    ));
+    let r = ready(&source, &Target::layout(tiled));
+    let out = convert(&r, &[values, indices]);
+    let words: Vec<u32> = out
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // Tile (ti, tj) owns slots 6·(2·ti + tj)…+6, and within a tile the order is row-major
+    // over [2, 3]: logical [i, j] lands at 6·(2·(i/2) + j/3) + 3·(i%2) + (j%3).
+    let slot = |i: usize, j: usize| 6 * (2 * (i / 2) + j / 3) + 3 * (i % 2) + (j % 3);
+    let mut reached = [false; 24];
+    for i in 0..3 {
+        for j in 0..4 {
+            reached[slot(i, j)] = true;
+        }
+    }
+    assert_eq!(reached.iter().filter(|r| **r).count(), 12);
+    for (position, reached) in reached.iter().enumerate() {
+        if *reached {
+            let expected = if position == slot(2, 3) { 7.0f32 } else { 0.0 };
+            assert_eq!(
+                f32::from_bits(words[position]),
+                expected,
+                "slot {position} belongs to an index"
+            );
+        } else {
+            assert_eq!(
+                words[position], 0xFFFF_FFFF,
+                "slot {position} belongs to no index and must be as allocated"
+            );
+        }
+    }
+}
+
+#[test]
+fn csf_structural_defects_are_caught_under_a_permuted_mode_order() {
+    // The descent reads `mode_order[level]` to decide which dimension a level's coordinates
+    // belong to, so a bounds check under a permutation is checking a different extent from
+    // the one the level's position would suggest. Shape [2, 3, 4] with mode_order
+    // [2, 0, 1]: level 0 holds dimension 2 (extent 4), level 2 holds dimension 1 (extent 3).
+    let tree = |crd0: Vec<u8>, pos1: Vec<u8>, crd1: Vec<u8>, pos2: Vec<u8>, crd2: Vec<u8>| {
+        vec![
+            f32s(&[1.0, 2.0]),
+            u64s(&[0, 2]),
+            crd0,
+            pos1,
+            crd1,
+            pos2,
+            crd2,
+        ]
+    };
+    let cases = [
+        (
+            tree(
+                u64s(&[0, 0]),
+                u64s(&[0, 1, 2]),
+                u64s(&[0, 1]),
+                u64s(&[0, 1, 2]),
+                u64s(&[0, 1]),
+            ),
+            "duplicate siblings at level 0",
+        ),
+        (
+            tree(
+                u64s(&[3, 1]),
+                u64s(&[0, 1, 2]),
+                u64s(&[0, 1]),
+                u64s(&[0, 1, 2]),
+                u64s(&[0, 1]),
+            ),
+            "descending siblings at level 0",
+        ),
+        (
+            tree(
+                u64s(&[0, 1]),
+                u64s(&[0, 1, 2]),
+                u64s(&[0, 1]),
+                u64s(&[0, 1, 2]),
+                u64s(&[0, 3]),
+            ),
+            "a level-2 coordinate outside dimension 1's extent of 3",
+        ),
+    ];
+    for (buffers, name) in cases {
+        let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+        let source = sparse_descriptor(
+            ElementType::Float32,
+            vec![2, 3, 4],
+            LayoutDescriptor::Csf(CsfLayout::new(2, vec![2, 0, 1])),
+            &borrowed,
+        );
+        let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+        let error = run_error(&r, &buffers);
+        assert!(
+            matches!(
+                error,
+                Error::DuplicateSparseCoordinate { .. }
+                    | Error::SparseEntriesOutOfOrder { .. }
+                    | Error::SparseCoordinateOutOfBounds { .. }
+            ),
+            "{name}: {error}"
+        );
+    }
 }

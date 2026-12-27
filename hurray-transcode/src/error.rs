@@ -629,11 +629,16 @@ pub enum Error {
     /// A sparse source stores two entries at one coordinate, which every sparse layout
     /// forbids (`coo.md` § Validity Constraints, `csr.md` § Storage Invariants).
     ///
-    /// Detected where the layout's own ordering gives it for the price of the comparison
-    /// the order needs; `docs/impl/transcode-matrix.md` names where it is not detected.
-    #[error("input tensor 0: stored entry {entry} repeats the coordinate of the entry before it")]
+    /// Detected for every sparse layout and every ordering: a list whose own order reveals
+    /// a repeat is checked by the comparison that order already needs, and an unsorted COO
+    /// list pays for a pass of its own (ADR-044 § 13 puts a duplicated coordinate in the
+    /// *invalid data* family, which a run raises rather than producing garbage).
+    #[error(
+        "input tensor 0: stored entry {entry} shares its coordinate with an earlier entry, \
+         and no sparse layout permits two entries at one coordinate"
+    )]
     DuplicateSparseCoordinate {
-        /// The second of the two entries sharing a coordinate.
+        /// The later of the two entries sharing a coordinate, in storage order.
         entry: u64,
     },
 
