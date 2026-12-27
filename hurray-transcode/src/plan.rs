@@ -1001,6 +1001,17 @@ impl Traversal {
         }
     }
 
+    /// Validates whatever this traversal reads that no descriptor describes.
+    ///
+    /// Nothing for the dense engine: every question it asks of the data is a survey, and
+    /// `Planned::NeedsSurvey` is what makes the caller answer it.
+    fn validate_data(&self, src: &[&[u8]]) -> Result<()> {
+        match self {
+            Self::Dense(_) => Ok(()),
+            Self::Materialise(scatter) => scatter.validate_structure(src),
+        }
+    }
+
     /// The dense engine, or `None` for a materialisation.
     ///
     /// Every caller of this is a quantization path, and a quantized sparse tensor is
@@ -1139,6 +1150,69 @@ impl ReadyPlan {
             return 1;
         }
         data_items
+    }
+
+    /// Validates the payload bytes this plan reads that no descriptor describes, writing
+    /// nothing and allocating nothing.
+    ///
+    /// A run is **not** all-or-nothing: a sparse source's index structures are data, so a
+    /// structural defect is discovered at the entry that carries it, with the entries
+    /// before it already written (ADR-044 § 13). A caller that needs all-or-nothing calls
+    /// this first — the cost is one pass over the index structures, paid deliberately
+    /// rather than charged to every run — and allocates its destination only once it has
+    /// passed.
+    ///
+    /// What it checks is what the run checks, by construction: one enumeration, one set of
+    /// rules. For a conversion with no such bytes — every dense one, whose questions about
+    /// the data are surveys instead — it is a no-op that succeeds.
+    ///
+    /// # Errors
+    ///
+    /// The *invalid data* family: [`Error::SparseCoordinateOutOfBounds`],
+    /// [`Error::DuplicateSparseCoordinate`], [`Error::SparseEntriesOutOfOrder`],
+    /// [`Error::SparseStructureInvalid`], and [`Error::SourceBufferTooSmall`] for a read
+    /// no descriptor could have bounded. Also the input-mismatch family, as [`ReadyPlan::run`]
+    /// raises it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use hurray_core::descriptor::TensorDescriptor;
+    /// # use hurray_core::layout::CooLayout;
+    /// # use hurray_core::{
+    /// #     BufferHandle, DeviceTag, ElementType, LayoutDescriptor, Shape, SyncMode,
+    /// #     MIN_BUFFER_ALIGNMENT,
+    /// # };
+    /// # use hurray_transcode::{plan, Planned, Target};
+    /// # fn main() -> hurray_transcode::Result<()> {
+    /// // A 2×2 COO tensor whose single entry claims column 7.
+    /// let values = 1.0f32.to_le_bytes().to_vec();
+    /// let indices: Vec<u8> = [0u64, 7].iter().flat_map(|v| v.to_le_bytes()).collect();
+    /// # let buffers = [&values, &indices]
+    /// #     .iter()
+    /// #     .map(|b| BufferHandle::new(
+    /// #         b.len() as u64, MIN_BUFFER_ALIGNMENT, DeviceTag::Cpu, SyncMode::ProducerSynced,
+    /// #     ))
+    /// #     .collect::<hurray_core::Result<Vec<_>>>()?;
+    /// # let source = TensorDescriptor::new(
+    /// #     1, 0, ElementType::Float32, Shape::new(vec![2, 2])?, 0,
+    /// #     LayoutDescriptor::Coo(CooLayout::new(1, true)), buffers,
+    /// #     None, None, None, None,
+    /// # )?;
+    /// let Planned::Ready(ready) = plan(&source, &Target::layout(LayoutDescriptor::RowMajor))?
+    /// else { unreachable!() };
+    ///
+    /// // Refused before anything is allocated, let alone written.
+    /// assert!(ready.validate_data(&[&[&values, &indices]]).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn validate_data(&self, inputs: &[TensorBuffers<'_>]) -> Result<()> {
+        let src = self.validate_inputs(inputs)?;
+        match self.work.as_ref() {
+            Some(traversal) => traversal.validate_data(src),
+            None => Ok(()),
+        }
     }
 
     /// Performs the conversion.
@@ -1834,23 +1908,35 @@ fn plan_materialisation(
     dst_width: ElementWidth,
 ) -> Result<Planned> {
     let shape = &source.shape;
-    // What an unstored coordinate denotes is stated per logical value family — an integer
-    // `0`, a floating-point `+0.0`, a complex `(+0.0, +0.0)` — and an extension type is in
-    // none of them: its values are opaque to everything but the owner of the type, so
-    // nothing here knows what its zero is. Refused rather than guessed at (issue #348).
-    if !sparse::zero_is_known(source.element_type) || !sparse::zero_is_known(target_type) {
-        return Err(Error::UnsupportedConversion {
-            from: format!(
-                "layout 0x{:02X} of element type {}",
-                source.layout.tag(),
-                source.element_type
-            ),
-            to: format!("a dense layout of element type {target_type}"),
-            reason: "materialising a sparse tensor writes the zero every unstored \
+    // A materialisation writes the zero every unstored coordinate denotes, so it is the
+    // one conversion that produces a value its source does not hold — and two element
+    // types have no such value to produce. `float8_e8m0` has no zero at all, its `0x00`
+    // being a reserved pattern `element-types.md § Float8 Variants` forbids as data; an
+    // extension type's zero is not knowable outside the owner of the type (#348). Checked
+    // on **both** ends, the cast being able to change which type the zero is written in.
+    for ty in [source.element_type, target_type] {
+        if !sparse::zero_is_known(ty) {
+            return Err(Error::UnsupportedConversion {
+                from: format!(
+                    "layout 0x{:02X} of element type {}",
+                    source.layout.tag(),
+                    source.element_type
+                ),
+                to: format!("a dense layout of element type {target_type}"),
+                reason: if matches!(ty, ElementType::Float8E8M0) {
+                    "materialising a sparse tensor writes the zero every unstored \
+                     coordinate denotes, and float8_e8m0 has none: it is an exponent-only \
+                     scale type whose value is 2^(bits - 127), and the patterns 0x00 and \
+                     0xFF are reserved — writing one would make the output a tensor a \
+                     conforming reader MUST reject (element-types.md § Float8 Variants)"
+                } else {
+                    "materialising a sparse tensor writes the zero every unstored \
                      coordinate denotes, and `memory-layout.md § Stored Entries and nnz` \
                      states that value for integers, floats and complex numbers — not for \
-                     an extension type, whose values only its owner can interpret",
-        });
+                     an extension type, whose values only its owner can interpret"
+                },
+            });
+        }
     }
     let target_side = layout_plan(target_layout, source, target_layout, dst_width)?;
     // A zero stride maps many coordinates onto one element. For a dense source that is a
@@ -1881,7 +1967,20 @@ fn plan_materialisation(
     )?;
     let dst_byte_size = dst_geometry.byte_extent();
     let dst_byte_offset = dst_geometry.byte_offset();
-    let alignment = target.alignment.unwrap_or(source.buffers[0].alignment());
+    // The requested alignment, or the values buffer's — floored at the format's minimum
+    // whenever the destination is non-empty. A sparse source is the one case where that
+    // floor is not already met: `buffer-protocol.md § Empty Buffers` exempts a zero-length
+    // buffer from the 64-byte minimum, and an all-zero sparse tensor has empty buffers and
+    // a *non-empty* dense output — so carrying the source's exempt alignment across would
+    // publish a destination `BufferHandle::new` refuses (finding H351-03). An empty
+    // destination keeps the exemption, since that is what the source declared.
+    let alignment = match target.alignment {
+        Some(requested) => requested,
+        None if dst_byte_size == 0 => source.buffers[0].alignment(),
+        None => source.buffers[0]
+            .alignment()
+            .max(hurray_core::MIN_BUFFER_ALIGNMENT),
+    };
     let out_handle = BufferHandle::new(
         dst_byte_size,
         alignment,

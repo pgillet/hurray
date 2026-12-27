@@ -20,14 +20,20 @@
 //! The order is load-bearing and cannot be reversed: the fill does not know which
 //! addresses the scatter will write, so zeroing afterwards would erase values.
 //!
-//! # What makes the zero one byte pattern
+//! # What makes the zero one byte pattern, and the two types it is not one for
 //!
-//! The fill writes zero **bytes**, not an encoded element, and that is not a shortcut: in
-//! this format every element type's zero is all-zero bits — an integer `0`, an IEEE 754
-//! `+0.0` at any width, `false`, and a complex `(+0.0, +0.0)` whose two components are
-//! each `+0.0`. A packed element is a zero bit field, which whole zero bytes also give.
-//! The one element type this is *not* known for is an extension type, whose values this
-//! crate cannot interpret — refused in [`Scatter::plan`] rather than assumed.
+//! The fill writes zero **bytes** rather than an encoded element, which holds for *most*
+//! of the format's element types and not for all of them: an integer's `0`, `false`, an
+//! IEEE-style `+0.0` at every width the format defines, and a complex `(+0.0, +0.0)` are
+//! each all-zero bits, and a packed element is then a zero bit field that whole zero bytes
+//! also give.
+//!
+//! Two types are excluded, and [`zero_is_known`] is where the question is answered once:
+//! an **extension** type, whose values this crate cannot interpret, and `float8_e8m0`,
+//! which has **no zero at all** — it is an exponent-only scale type, and the `0x00` a fill
+//! would write is a reserved pattern `element-types.md § Float8 Variants` forbids as a data
+//! value. Both are refused in [`Scatter::plan`]; neither restricts moving such a tensor
+//! between dense layouts, which writes no value its source did not hold.
 //!
 //! # The address proof, and why it is not the dense one
 //!
@@ -226,7 +232,20 @@ impl Scatter {
             None,
         )?;
         let required = buffer_requirements(&index, &dims, nnz, values.byte_extent())?;
-        for (buffer, needed) in required.iter().enumerate() {
+        // Every sparse layout states an exact `buffer_count` — 2 for COO, 3 for CSR and
+        // CSC, 2·rank+1 for CSF — and `hurray-core` enforces only the minimum, so a
+        // descriptor with a buffer nothing references reaches here (finding H351-06).
+        // Exact rather than "at least", which is also what the dense path requires of its
+        // single buffer; the extra entries a quantized tensor carries are not this
+        // conversion's case, a quantized sparse source being refused above.
+        if source.buffers.len() != required.len() {
+            return Err(Error::InputBufferCount {
+                tensor: 0,
+                expected: required.len(),
+                found: source.buffers.len(),
+            });
+        }
+        for (buffer, &needed) in required.iter().enumerate() {
             // `TensorDescriptor::new` rejects a table shorter than the layout's own
             // buffer count, so this is the bound that keeps the index honest rather than a
             // case a conforming descriptor reaches — and an error rather than an index,
@@ -245,15 +264,13 @@ impl Scatter {
                     device_tag: handle.device_tag(),
                 });
             }
-            if let Some(needed) = needed {
-                if *needed > handle.byte_size() {
-                    return Err(Error::SourceBufferTooSmall {
-                        tensor: 0,
-                        buffer,
-                        needed: *needed,
-                        declared: handle.byte_size(),
-                    });
-                }
+            if let Some(needed) = needed.refuse(handle.byte_size()) {
+                return Err(Error::SourceBufferTooSmall {
+                    tensor: 0,
+                    buffer,
+                    needed,
+                    declared: handle.byte_size(),
+                });
             }
         }
         let total = if dims.contains(&0) {
@@ -342,6 +359,18 @@ impl Scatter {
             }
             Ok(())
         })
+    }
+
+    /// Walks the index structures and validates them, writing nothing.
+    ///
+    /// ADR-044 § 13's separate call: a run discovers a structural defect at the entry that
+    /// carries it, mid-write, so a caller that needs all-or-nothing pays for this pass
+    /// first and allocates nothing until it has passed. The checks are exactly the ones the
+    /// run makes — one enumeration, one set of rules — so a structure this accepts is one
+    /// the run will not refuse.
+    pub(crate) fn validate_structure(&self, src: &[&[u8]]) -> Result<()> {
+        let mut coord = vec![0u64; self.dims.len()];
+        self.for_each_entry(src, &mut coord, &mut |_, _| Ok(()))
     }
 
     /// Performs the materialisation: the fill, then the scatter.
@@ -462,6 +491,29 @@ impl Scatter {
                 self.compressed_entries(src, coord, *compressed, *stored, f)
             }
             IndexStructure::Csf { mode_order } => {
+                // An **empty** tree is validated rather than merely traversed, because
+                // traversing it visits nothing: `pos_0` is `[0, 0]`, so the descent never
+                // reaches a level below the root and a malformed `pos_1` is never read.
+                // `csf.md § Storage Invariants` fixes every array for `nnz = 0` — each
+                // interior `pos_L` is `[0]` — and its first entry is the observable part:
+                // a buffer too short to hold one is refused by the read itself, and a
+                // non-zero value says the level has children the root does not
+                // (finding H351-05).
+                if self.nnz == 0 {
+                    for level in 1..mode_order.len() {
+                        let buffer = 2 * level + 1;
+                        let first = read_index(src[buffer], 0, buffer)?;
+                        if first != 0 {
+                            return Err(Error::SparseStructureInvalid {
+                                reason: format!(
+                                    "pos_{level}[0] is {first}, and an empty tree requires \
+                                     every interior pointer array to be [0] \
+                                     (csf.md § Storage Invariants)"
+                                ),
+                            });
+                        }
+                    }
+                }
                 let mut emitted = 0u64;
                 self.csf_level(src, coord, mode_order, 0, 0, &mut emitted, f)?;
                 // Invariant 3: the terminal `pos` entry of each level equals that level's
@@ -484,6 +536,14 @@ impl Scatter {
     }
 
     /// COO: one index tuple per entry, in buffer 1 (`coo.md` § Storage Order).
+    ///
+    /// Duplicate coordinates are forbidden whatever the ordering (`coo.md` constraint 2),
+    /// and ADR-044 § 13 puts a duplicated COO coordinate in the *invalid data* family —
+    /// what a run raises rather than producing garbage. A sorted list gives the check for
+    /// the price of the comparison its own order needs. An **unsorted** one does not, so it
+    /// is paid for: the flat index of every entry is collected and sorted, which costs
+    /// `nnz × 16` bytes and an `O(nnz log nnz)` pass. The cost is proportional to the
+    /// *entries* rather than to the output, and `docs/impl/transcode-matrix.md` states it.
     fn coo_entries<F>(
         &self,
         src: &[&[u8]],
@@ -497,19 +557,16 @@ impl Scatter {
         let indices = src[1];
         let rank = coord.len() as u64;
         let mut previous = vec![0u64; coord.len()];
+        let mut seen = self.duplicate_scratch(is_sorted)?;
         for entry in 0..self.nnz {
             for (dim, coordinate) in coord.iter_mut().enumerate() {
                 let at = entry * rank + dim as u64;
                 *coordinate = read_index(indices, at, 1)?;
                 self.check_in_bounds(entry, dim as u32, *coordinate)?;
             }
-            // Duplicate coordinates are forbidden whatever the ordering (constraint 2),
-            // but detecting one in an unordered list means a sort or a hash — a pass this
-            // conversion does not otherwise need, and one whose cost grows with `nnz`
-            // rather than with the output. An ordered list gives it for the price of the
-            // comparison the order itself needs, so that is where it is checked:
-            // `docs/impl/transcode-matrix.md` names the gap this leaves.
             if is_sorted && entry > 0 {
+                // A sorted list is *strictly* increasing (constraint 3), so the tie is the
+                // duplicate: one comparison answers both questions.
                 match (*coord).cmp(previous.as_slice()) {
                     std::cmp::Ordering::Greater => {}
                     std::cmp::Ordering::Equal => {
@@ -523,9 +580,62 @@ impl Scatter {
             } else if is_sorted {
                 previous.copy_from_slice(coord);
             }
+            if let Some(seen) = seen.as_mut() {
+                seen.push((self.flat_index(coord), entry));
+            }
             f(entry, coord)?;
         }
+        if let Some(mut seen) = seen {
+            // Sorted by coordinate, so a repeat is an adjacent pair. The *later* entry in
+            // storage order is the one named, which is what the sorted path reports too.
+            seen.sort_unstable();
+            if let Some(window) = seen.windows(2).find(|w| w[0].0 == w[1].0) {
+                return Err(Error::DuplicateSparseCoordinate {
+                    entry: window[0].1.max(window[1].1),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Room to remember every entry's coordinate, for the one enumeration whose own
+    /// ordering does not reveal a repeat.
+    ///
+    /// `None` for a sorted list, which needs none, and for a list too short to repeat
+    /// anything. The capacity is reserved up front because the number of entries is known:
+    /// an allocation that cannot be made is better discovered before the conversion starts
+    /// writing.
+    ///
+    /// **What it costs, measured against what the caller already holds.** Sixteen bytes per
+    /// entry, where the `indices` buffer this reads is `nnz × rank × 8` — so for rank 2 and
+    /// above the scratch is smaller than the index buffer already in memory, and at rank 1
+    /// it is twice it. That is the bound worth stating: the cost is proportional to the
+    /// entries, never to the index space, so a sparse tensor pays for its own entries and
+    /// not for the dense tensor it describes.
+    fn duplicate_scratch(&self, is_sorted: bool) -> Result<Option<Vec<(u64, u64)>>> {
+        if is_sorted || self.nnz < 2 {
+            return Ok(None);
+        }
+        let entries = usize::try_from(self.nnz).map_err(|_| Error::BeyondHostLimit {
+            what: "the stored-entry count",
+            value: i128::from(self.nnz),
+            limit: usize::MAX as i128,
+        })?;
+        Ok(Some(Vec::with_capacity(entries)))
+    }
+
+    /// The row-major position of `coord` in this tensor's index space.
+    ///
+    /// A coordinate compressed into one integer, so that a duplicate is an equality rather
+    /// than a tuple comparison. The arithmetic cannot overflow: every coordinate is inside
+    /// its own extent — `check_in_bounds` has run — so the result is below the element
+    /// count, which `Scatter::plan` has already proved fits a `uint64`.
+    #[inline]
+    fn flat_index(&self, coord: &[u64]) -> u64 {
+        coord
+            .iter()
+            .zip(self.dims.iter())
+            .fold(0u64, |flat, (&c, &extent)| flat * extent + c)
     }
 
     /// CSR and CSC: a pointer array over one axis, one stored coordinate per entry
@@ -722,29 +832,66 @@ fn read_index(buffer: &[u8], at: u64, index: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])))
 }
 
+/// What a sparse layout requires of one of its buffers.
+///
+/// Three arms rather than an `Option<u64>`, because "no requirement stated" and "a
+/// requirement of zero bytes exactly" are different answers and collapsing them is what let
+/// an empty tensor carry unused storage (finding H351-06). `hurray-python`'s descriptor
+/// validation keeps the same distinction with two further arms — an unsatisfiable
+/// requirement and an incomputable one — which do not arise here: this crate's arithmetic
+/// refuses an overflow rather than reporting it as a requirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Requirement {
+    /// At least this many bytes. Slack above it is legitimate — alignment and padding.
+    AtLeast(u64),
+    /// Exactly this many bytes, slack included in the refusal.
+    Exactly(u64),
+    /// The descriptor does not determine this buffer's size: a CSF interior level, whose
+    /// length is a node count the buffers themselves carry. Those are the reads
+    /// [`read_index`] bounds one at a time.
+    Unstated,
+}
+
+impl Requirement {
+    /// Whether `declared` satisfies this requirement, and what the refusal should name.
+    fn refuse(self, declared: u64) -> Option<u64> {
+        match self {
+            Self::AtLeast(needed) if declared < needed => Some(needed),
+            Self::Exactly(needed) if declared != needed => Some(needed),
+            _ => None,
+        }
+    }
+}
+
 /// The bytes each of a sparse layout's buffers must hold, in table order.
 ///
 /// Computed here because neither `hurray-core` nor its decoder checks a sparse layout's
 /// per-buffer sizes — the same arithmetic lives in `hurray-python`'s descriptor validation
 /// and is to move into core (issue #349), which is where this will read it from instead.
-///
-/// `None` where the descriptor does not determine the size: a CSF interior level, whose
-/// length is a count the buffers themselves carry. Those are the reads `read_index`
-/// bounds one at a time.
 fn buffer_requirements(
     index: &IndexStructure,
     dims: &[u64],
     nnz: u64,
     values_bytes: u64,
-) -> Result<Vec<Option<u64>>> {
-    let indices = |count: u64| -> Result<Option<u64>> {
-        Ok(Some(
+) -> Result<Vec<Requirement>> {
+    let indices = |count: u64| -> Result<Requirement> {
+        Ok(Requirement::AtLeast(
             count
                 .checked_mul(INDEX_BYTES)
                 .ok_or(hurray_core::Error::AddressOverflow)?,
         ))
     };
-    let mut requirements = vec![Some(values_bytes)];
+    // `data-model.md § Empty Tensors`: an empty tensor's data buffer is 0 bytes, and that
+    // paragraph "permits no unused storage that a layout does not itself require" — only a
+    // layout-defined physical extent displaces it, which no sparse layout has. So the
+    // values buffer is sized *exactly* here, where every other buffer is a lower bound.
+    // The index buffers are not the data buffer and keep their slack.
+    let values = if dims.contains(&0) {
+        Requirement::Exactly(values_bytes)
+    } else {
+        Requirement::AtLeast(values_bytes)
+    };
+    let mut requirements = vec![values];
     match index {
         IndexStructure::Coo { .. } => {
             let tuples = nnz
@@ -763,13 +910,20 @@ fn buffer_requirements(
         IndexStructure::Csf { mode_order } => {
             let levels = mode_order.len();
             for level in 0..levels {
-                // `pos_0` is always two entries, and every interior level's length is
-                // data; the leaf `crd` holds one entry per stored entry.
-                requirements.push(if level == 0 { indices(2)? } else { None });
+                // `pos_0` is always two entries, and every interior level's length is a
+                // node count living in the buffer above it; the leaf `crd` holds one entry
+                // per stored entry. For an **empty** tree every interior `pos_L` is `[0]`
+                // (`csf.md § Storage Invariants`), which is one entry rather than unstated
+                // — and whose single value the enumeration then checks.
+                requirements.push(match level {
+                    0 => indices(2)?,
+                    _ if nnz == 0 => indices(1)?,
+                    _ => Requirement::Unstated,
+                });
                 requirements.push(if level + 1 == levels {
                     indices(nnz)?
                 } else {
-                    None
+                    Requirement::Unstated
                 });
             }
         }
@@ -777,14 +931,59 @@ fn buffer_requirements(
     Ok(requirements)
 }
 
-/// Whether `ty` is an element type whose zero this crate knows.
+/// Whether `ty` has a zero, and whether its encoding is all-zero bits.
 ///
-/// Every element type the format names has an all-zero bit pattern for its zero. An
-/// **extension** type does not: its values are opaque to everything but its owner, so what
-/// an unstored coordinate denotes in one is not something this crate can write. Refused
-/// rather than guessed (issue filed against the specification).
+/// Both halves matter, and the match is exhaustive so that a new element type has to
+/// answer the question rather than inherit an answer. Two types do not qualify, for
+/// different reasons:
+///
+/// - **`float8_e8m0`** has no zero *at all*. It is an exponent-only scale type whose value
+///   is `2^(bits - 127)` over `[0x01, 0xFE]`, and the patterns `0x00` and `0xFF` are
+///   reserved: `element-types.md § Float8 Variants` forbids them as data values and
+///   requires a reader meeting one to treat the descriptor as invalid. Writing the fill's
+///   zero byte would manufacture exactly that pattern — which is why the specification also
+///   excludes this type from `bool` → float, the other conversion that has to produce a
+///   zero from nothing.
+/// - An **extension** type's values are opaque to everything but the owner of the type, so
+///   what its zero is, or whether it has one, is not something this crate can know
+///   ([#348](https://github.com/pgillet/hurray/issues/348)).
+///
+/// Every other type qualifies: an integer's `0` and `false` are all-zero bits by
+/// construction, and so is `+0.0` in every IEEE-style format the format defines —
+/// `float128` and the sub-byte floats included — as is a complex `(+0.0, +0.0)`, whose two
+/// components are each a zero.
+///
+/// Note what this does **not** restrict: moving such a tensor between *dense* layouts
+/// writes no value its source did not hold, and stays supported for every type.
 pub(crate) fn zero_is_known(ty: ElementType) -> bool {
-    !matches!(ty, ElementType::Extension(_))
+    match ty {
+        ElementType::Float16
+        | ElementType::BFloat16
+        | ElementType::Float32
+        | ElementType::Float64
+        | ElementType::Float128
+        | ElementType::Float8E4M3
+        | ElementType::Float8E5M2
+        | ElementType::Float4E2M1
+        | ElementType::Float6E2M3
+        | ElementType::Float6E3M2
+        | ElementType::Complex64
+        | ElementType::Complex128
+        | ElementType::Int8
+        | ElementType::Int16
+        | ElementType::Int32
+        | ElementType::Int64
+        | ElementType::Int4
+        | ElementType::Int2
+        | ElementType::Uint8
+        | ElementType::Uint16
+        | ElementType::Uint32
+        | ElementType::Uint64
+        | ElementType::Uint4
+        | ElementType::Uint2
+        | ElementType::Bool => true,
+        ElementType::Float8E8M0 | ElementType::Extension(_) => false,
+    }
 }
 
 /// Whether `shape` and `layout` describe a sparse tensor this engine enumerates.
@@ -799,11 +998,20 @@ pub(crate) fn is_sparse(layout: &LayoutDescriptor) -> bool {
 /// (ADR-044 § 14b). For a sparse source the question is not the dense one — most of those
 /// coordinates are not stored at all, so "the values repeat" is a statement about the
 /// zeros as much as about the entries — and `docs/impl/transcode-matrix.md` defers it.
-/// An axis of extent 1 is not a broadcast: nothing is repeated along it.
+/// An axis of extent 1 is not a broadcast: nothing is repeated along it, and neither is
+/// anything in a tensor with a zero extent, which has no logical coordinates at all.
 pub(crate) fn broadcast_axes(strides: Option<&Vec<i64>>, dims: &[u64]) -> Vec<u32> {
     let Some(strides) = strides else {
         return Vec::new();
     };
+    // An **empty** index space broadcasts nothing, and the canonical strides of a shape
+    // with a zero extent carry a zero stride that is an artefact of that extent rather
+    // than a broadcast: row-major over `[2, 0]` is `[0, 1]`. Reading one as a collapse
+    // refused an ordinary materialisation of a conforming empty tensor (finding H351-04).
+    // `Remap::collapsed_axes` has the same first line for the same reason.
+    if dims.contains(&0) {
+        return Vec::new();
+    }
     strides
         .iter()
         .enumerate()

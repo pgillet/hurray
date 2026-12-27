@@ -47,17 +47,36 @@ workspace share one version and are released together.
   long as the level above it has nodes, a count living in another buffer — so those reads
   are bounded one at a time and report `Error::SourceBufferTooSmall` during the run.
 
-  A duplicate coordinate in an **unsorted** COO list is deliberately not detected: finding
-  one there means a sort or a hash, while a sorted list, a CSR slice and a CSF parent's
-  siblings each give the check for the price of the comparison their own ordering needs.
-  `docs/impl/transcode-matrix.md` names the gap.
+  A duplicate coordinate is refused whatever the ordering, and what that costs depends on
+  the layout: a sorted COO list, a CSR slice and a CSF parent's siblings each reveal a
+  repeat through the comparison their own ordering already needs, while an unsorted COO
+  list is remembered — one `uint64` pair per entry, sorted at the end, which is `nnz × 16`
+  bytes and an `O(nnz log nnz)` pass, proportional to the entries rather than to the output.
 
-  Refused rather than approximated: an extension-typed sparse tensor, whose zero no
-  consumer outside the type's owner knows
-  ([#348](https://github.com/pgillet/hurray/issues/348)); a quantized sparse tensor, whose
-  scheme selects parameters by a coordinate a sparse layout keeps in its index structures;
-  and a broadcast destination, whose soundness needs a survey over values most of which are
-  not stored. Dense → sparse and sparse → sparse remain deferred.
+  A caller that needs **all-or-nothing** has `ReadyPlan::validate_data`, new with this
+  conversion: it makes exactly the checks the run makes, over the same enumeration, and
+  touches no destination — so an input can be rejected before anything is allocated. A run
+  is not all-or-nothing by design (ADR-044 § 13), and after a failed one the plan and the
+  destination allocation both stay usable: repair the input and run again, with no
+  re-planning and no reallocation.
+
+  Refused rather than approximated: a `float8_e8m0` sparse tensor, a type that has **no
+  zero** at all — it is an exponent-only scale whose `0x00` is a reserved pattern
+  `element-types.md § Float8 Variants` forbids as data, so a fill would produce a tensor no
+  conforming reader may accept; an extension-typed one, whose zero no consumer outside the
+  type's owner knows ([#348](https://github.com/pgillet/hurray/issues/348)); a quantized
+  sparse tensor, whose scheme selects parameters by a coordinate a sparse layout keeps in
+  its index structures; and a broadcast destination, whose soundness needs a survey over
+  values most of which are not stored. Moving a `float8_e8m0` or extension-typed tensor
+  between *dense* layouts stays supported — that writes no value its source did not hold.
+  Dense → sparse and sparse → sparse remain deferred.
+
+  Two descriptor-level checks ride along, both of them things `hurray-core` accepts and
+  should not ([#349](https://github.com/pgillet/hurray/issues/349),
+  [#350](https://github.com/pgillet/hurray/issues/350)): a sparse layout's **exact** buffer
+  count, where core enforces only the minimum, and a logically empty tensor's values buffer
+  sized exactly, which `data-model.md § Empty Tensors` requires and which a lower bound
+  cannot express.
 
 - **`hurray-transcode`: quantization, for all five schemes**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 §§ 8, 9, 15). The
