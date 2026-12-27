@@ -600,6 +600,69 @@ pub enum Error {
         slot: Option<u64>,
     },
 
+    /// A sparse source stores an entry at a coordinate outside its own shape.
+    ///
+    /// About the **input's conformance** rather than about whether the target fits, so the
+    /// remedy is a repair and not a different target — as it is for
+    /// [`Error::InvalidQuantizationParameter`], the other refusal over data no descriptor
+    /// check could have caught. The coordinate is also what every address of a
+    /// materialisation is formed from, which is why it is refused rather than clamped:
+    /// clamping would write a value at an index the source never claimed.
+    #[error(
+        "input tensor 0: stored entry {entry} has coordinate {coordinate} on dimension \
+         {dim}, whose extent is {extent}"
+    )]
+    SparseCoordinateOutOfBounds {
+        /// Where the offending coordinate was read: the stored entry's position in the
+        /// `values` buffer for COO, CSR, CSC and a CSF leaf — and, for a CSF *interior*
+        /// level, the node's position in that level's `crd` array, which is the closest
+        /// thing to an entry a node above the leaves has.
+        entry: u64,
+        /// The logical dimension whose extent the coordinate exceeds.
+        dim: u32,
+        /// The coordinate found.
+        coordinate: u64,
+        /// The extent it exceeds.
+        extent: u64,
+    },
+
+    /// A sparse source stores two entries at one coordinate, which every sparse layout
+    /// forbids (`coo.md` § Validity Constraints, `csr.md` § Storage Invariants).
+    ///
+    /// Detected where the layout's own ordering gives it for the price of the comparison
+    /// the order needs; `docs/impl/transcode-matrix.md` names where it is not detected.
+    #[error("input tensor 0: stored entry {entry} repeats the coordinate of the entry before it")]
+    DuplicateSparseCoordinate {
+        /// The second of the two entries sharing a coordinate.
+        entry: u64,
+    },
+
+    /// A sparse source's entries are not in the order its layout requires — a COO list
+    /// declaring `is_sorted`, or the coordinates within one compressed slice or one CSF
+    /// parent, each of which MUST increase strictly.
+    #[error(
+        "input tensor 0: stored entry {entry} is below the entry before it, and this \
+             layout requires increasing order"
+    )]
+    SparseEntriesOutOfOrder {
+        /// The out-of-order entry.
+        entry: u64,
+    },
+
+    /// A sparse source's index structure breaks a rule of its own layout that is not
+    /// about a single entry: a pointer array that does not start at zero, falls, or ends
+    /// somewhere other than the stored-entry count, or a tree that reaches a different
+    /// number of leaves than the descriptor declares.
+    ///
+    /// One variant with a built message rather than one per rule: each is a sentence about
+    /// a different array at a different position, and a caller's remedy — repair the
+    /// input — is the same for all of them.
+    #[error("input tensor 0 does not conform to its sparse layout: {reason}")]
+    SparseStructureInvalid {
+        /// Which rule was broken, and where.
+        reason: String,
+    },
+
     /// Everything `hurray-core` rejects: an invalid descriptor, an invalid layout for a
     /// shape, address arithmetic that overflows.
     #[error(transparent)]

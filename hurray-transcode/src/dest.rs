@@ -16,6 +16,15 @@ pub(crate) trait DestinationBytes {
     /// Copies `bytes` into the destination starting at `offset`.
     fn write_at(&mut self, offset: usize, bytes: &[u8]);
 
+    /// Writes `len` zero bytes starting at `offset`.
+    ///
+    /// A separate method rather than a [`DestinationBytes::write_at`] of a zero slice,
+    /// because the caller would have to own that slice: a sparse materialisation writes
+    /// the zero every unstored coordinate denotes over a run that can be the whole
+    /// destination, and allocating a buffer of zeros to copy from it would be an
+    /// allocation the size of the output.
+    fn fill_zero_at(&mut self, offset: usize, len: usize);
+
     /// Replaces the `mask` bits of the byte at `offset` with those of `bits`, leaving every
     /// other bit of that byte as it was.
     ///
@@ -35,6 +44,11 @@ impl DestinationBytes for &mut [u8] {
     #[inline]
     fn write_at(&mut self, offset: usize, bytes: &[u8]) {
         self[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+
+    #[inline]
+    fn fill_zero_at(&mut self, offset: usize, len: usize) {
+        self[offset..offset + len].fill(0);
     }
 
     #[inline]

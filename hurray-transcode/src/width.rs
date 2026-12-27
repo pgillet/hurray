@@ -94,6 +94,25 @@ impl ElementWidth {
         }
     }
 
+    /// The bytes `elements` of this width occupy as a **volume moved**, which is not what
+    /// a buffer of them has to be ([`ElementWidth::byte_span`]).
+    ///
+    /// The two differ for the 6-bit pair: one element is 1 byte of volume inside a 3-byte
+    /// packing group, and a report of what a run wrote is not a report of what its
+    /// destination had to allocate.
+    ///
+    /// It exists because the obvious expression is wrong in one of the two units. Scaling
+    /// the element count by [`ElementWidth::scale`] and dividing by 8 is right for a packed
+    /// type, whose scale is a bit count, and divides a *byte* count by 8 for a whole-byte
+    /// type — which is how `float32` → `float16` over 16 elements came to report 4 bytes
+    /// written where it wrote 32. One method, so the unit is decided once.
+    pub(crate) fn volume_bytes(self, elements: u64) -> u64 {
+        match self {
+            Self::Bytes(bytes) => elements.saturating_mul(bytes),
+            Self::Packed(width) => elements.saturating_mul(u64::from(width.bits())).div_ceil(8),
+        }
+    }
+
     /// The packed width, or `None` for a whole-byte element.
     pub(crate) fn packed(self) -> Option<SubByteWidth> {
         match self {
