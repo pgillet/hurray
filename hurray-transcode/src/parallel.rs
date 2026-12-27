@@ -100,6 +100,26 @@ impl DestinationBytes for SharedDestination {
     }
 
     #[inline]
+    fn fill_zero_at(&mut self, offset: usize, len: usize) {
+        // A hard check for the same reason as in `write_at`, and once per filled run.
+        let end = offset
+            .checked_add(len)
+            .expect("destination offset overflows usize");
+        assert!(
+            end <= self.len,
+            "destination overrun: {end} bytes into a {} byte destination",
+            self.len
+        );
+        // SAFETY: `offset + len <= self.len`, asserted immediately above, so the written
+        // range lies inside the allocation `self.ptr` came from, and that range belongs to
+        // exactly one work item (steps 1–3 in this module's documentation) — a sparse
+        // materialisation, the only path that fills, being a single item in its entirety.
+        unsafe {
+            std::ptr::write_bytes(self.ptr.add(offset), 0, len);
+        }
+    }
+
+    #[inline]
     fn patch_at(&mut self, offset: usize, mask: u8, bits: u8) {
         // A hard check for the same reason as in `write_at`, and once per element rather
         // than per byte: a packed write is the one path that reads the destination, so a

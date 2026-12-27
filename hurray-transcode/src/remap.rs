@@ -28,7 +28,7 @@
 //! lowest and highest byte a layout addresses in checked `int128`, and refuses the
 //! conversion unless all of them fit in `int64` *and* inside the largest slice this host
 //! can address. The
-//! argument the loop then relies on is recorded on [`Remap::address_of`].
+//! argument the loop then relies on is recorded on [`address_of`].
 //!
 //! # Maintenance: the proof is a standing obligation, not a one-time check
 //!
@@ -38,7 +38,7 @@
 //! the cost of breaking it is an out-of-bounds write through the raw pointer in
 //! `parallel.rs`. Three rules keep it:
 //!
-//! 1. **Every address comes from [`Remap::address_of`].** No open-coded
+//! 1. **Every address comes from [`address_of`].** No open-coded
 //!    `base + index × stride`: the bound in its doc comment is stated for that function's
 //!    arithmetic, and a copy of the arithmetic elsewhere is not covered by it.
 //! 2. **Every bulk copy stays inside one run of the cover.** A copy of `n` elements is in
@@ -175,7 +175,7 @@ impl Addressing {
     /// The offset of `idx` from the layout's base, in address units.
     ///
     /// Overflow is impossible for an index of the shape this addressing was built for:
-    /// see [`Remap::address_of`], which states the proof and is the only caller.
+    /// see [`address_of`], which states the proof and is the only caller.
     #[inline]
     fn offset(&self, idx: &[u64]) -> i64 {
         match self {
@@ -206,7 +206,7 @@ impl Addressing {
     /// Clamping is what makes the pair bound every **partial** sum and not just the total:
     /// `low` only ever accumulates terms at most 0 and `high` terms at least 0, so
     /// dropping any subset of axes from a sum keeps it inside `[low, high]`. That is the
-    /// property [`Remap::address_of`]'s proof rests on.
+    /// property [`address_of`]'s proof rests on.
     fn extremes(&self, dims: &[u64], scale: u64) -> Result<(i128, i128)> {
         let mut low: i128 = 0;
         let mut high: i128 = 0;
@@ -403,6 +403,22 @@ impl Geometry {
     /// The addressing this geometry walks.
     pub(crate) fn addressing(&self) -> &Addressing {
         &self.addressing
+    }
+
+    /// One element's width, and with it the unit every address in this geometry is in.
+    pub(crate) fn width(&self) -> ElementWidth {
+        self.width
+    }
+
+    /// How many consecutive indices from `start` on `axis` this layout stores
+    /// contiguously, capped at `limit`.
+    ///
+    /// One side only, unlike [`Remap::run_len`], which measures the run **both** sides
+    /// agree on. That is the right question for a fill, whose source is a constant: there
+    /// is no second side to outrun.
+    pub(crate) fn contiguous_run(&self, axis: usize, start: u64, limit: u64) -> u64 {
+        self.addressing
+            .unit_run(axis, start, limit, self.width.scale() as i64)
     }
 }
 
@@ -888,46 +904,7 @@ impl Remap {
         // Serially that silently overwrites a value the conversion promised to preserve;
         // in parallel the two writes can land in different work items, which is a data
         // race through a raw pointer.
-        // The two refusals are kept apart because they have different remedies: an
-        // aliasing target is refused forever, an unproved one only until the proof is
-        // stronger. `Distinctness` is exhaustive, so a new verdict would break this match
-        // rather than fall silently into the accepting arm.
-        let verdict = match &dst_strides {
-            Some(strides) => strides_provably_distinct(strides, &out_dims)?,
-            // The other three dense layouts are injective by construction, each for its
-            // own reason, and every reason is a precondition `plan` has already enforced:
-            //
-            // - **tiled** — tiles partition the index space (`floor` and `mod` of the same
-            //   tile shape), and `plan` accepts only the variants whose tiles occupy
-            //   disjoint `product(tile_shape)`-element slots, which is exactly what
-            //   `buffer_element_count` returning `Some` certifies. Within a tile the inner
-            //   order is dense, hence injective.
-            // - **Morton** — dimension `d` owns code bits `b × rank + d`, a disjoint set
-            //   per dimension, so distinct indices differ in some bit of the code. This
-            //   needs `shape[k] ≤ 2^morton_bits[k]`, which `validate_against_shape`
-            //   enforces in `plan`.
-            // - **Hilbert** — the curve is a bijection onto `2^(rank × order)` cells and
-            //   every dimension fills it.
-            //
-            // `the_non_affine_targets_address_every_index_distinctly` checks all three
-            // exhaustively, so this comment is an argument with a test behind it.
-            None => Distinctness::Distinct,
-        };
-        match verdict {
-            Distinctness::Distinct => {}
-            Distinctness::Aliases => {
-                return Err(Error::AliasingTarget {
-                    strides: dst_strides.unwrap_or_default(),
-                    dims: out_dims,
-                })
-            }
-            Distinctness::NotProven => {
-                return Err(Error::TargetNotProvablyDistinct {
-                    strides: dst_strides.unwrap_or_default(),
-                    dims: out_dims,
-                })
-            }
-        }
+        require_distinct(dst_strides.as_ref(), &out_dims)?;
 
         // An empty tensor has an empty cover: `total` is 0 and no item is generated.
         let total = if dims.contains(&0) {
@@ -1212,8 +1189,8 @@ impl Remap {
         self.decode(start, &mut idx);
         let mut elements = 0u64;
         for _ in start..end {
-            let src_bit = self.address_with(&src_walk, &self.src, &idx) as u64;
-            let dst_bit = self.address_with(&dst_walk, &self.dst, &idx) as u64;
+            let src_bit = address_with(&src_walk, &self.src, &idx) as u64;
+            let dst_bit = address_with(&dst_walk, &self.dst, &idx) as u64;
             packed::write(dst, dst_bit, width, packed::read(src, src_bit, width));
             self.advance(&mut idx, 1);
             elements += 1;
@@ -1224,20 +1201,14 @@ impl Remap {
         if items.end >= self.item_count {
             packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
         }
-        // The volume moved, `⌈elements × bits / 8⌉`, and **not** `ElementWidth::byte_span`:
-        // that is the buffer rule, which rounds up to whole packing groups, and a report of
-        // what a run moved is not a report of what its destination had to allocate. The two
-        // differ for the 6-bit pair — one element is 1 byte of volume inside a 3-byte
-        // group.
-        let bits = elements.saturating_mul(self.dst.width.scale());
-        RunReport::new(elements, bits.div_ceil(8))
+        RunReport::new(elements, self.dst.width.volume_bytes(elements))
     }
 
     /// The cast loop: one element at a time, read as a value and written back encoded.
     ///
     /// The fourth path (maintenance rule 3), and the only one whose leaf is arithmetic
     /// rather than a move. It keeps every obligation the others have — each address comes
-    /// from [`Remap::address_with`], and nothing spans a run — and adds none: a cast is
+    /// from [`address_with`], and nothing spans a run — and adds none: a cast is
     /// total once the plan's survey has passed, so this cannot fail part-way through a
     /// destination.
     fn cast_items<D: DestinationBytes, S: Walk, T: Walk>(
@@ -1258,8 +1229,8 @@ impl Remap {
         self.decode(start, &mut idx);
         let mut elements = 0u64;
         for _ in start..end {
-            let src_at = self.address_with(&src_walk, &self.src, &idx);
-            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            let src_at = address_with(&src_walk, &self.src, &idx);
+            let dst_at = address_with(&dst_walk, &self.dst, &idx);
             for component in 0..components {
                 let bits = from.read(src, src_at, component);
                 to.write(dst, dst_at, component, cast.convert(bits));
@@ -1273,15 +1244,14 @@ impl Remap {
         if self.dst.width.packed().is_some() && items.end >= self.item_count {
             packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
         }
-        let bits = elements.saturating_mul(self.dst.width.scale());
-        RunReport::new(elements, bits.div_ceil(8))
+        RunReport::new(elements, self.dst.width.volume_bytes(elements))
     }
 
     /// The dequantization loop: one element at a time, each a stored quantum read, scaled
     /// by its scheme's parameters, and written as a float.
     ///
     /// The fifth path (maintenance rule 3). It keeps every obligation the others have —
-    /// each address comes from [`Remap::address_with`], and nothing spans a run — and the
+    /// each address comes from [`address_with`], and nothing spans a run — and the
     /// parameter reads add one of their own, discharged before the loop rather than in it:
     /// `Dequant::validate_params` has bounded every parameter array against the buffers
     /// this run was handed (`ReadyPlan::validate_inputs`).
@@ -1302,8 +1272,8 @@ impl Remap {
         self.decode(start, &mut idx);
         let mut elements = 0u64;
         for _ in start..end {
-            let src_at = self.address_with(&src_walk, &self.src, &idx);
-            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            let src_at = address_with(&src_walk, &self.src, &idx);
+            let dst_at = address_with(&dst_walk, &self.dst, &idx);
             dequant.write(dst, dst_at, dequant.value(data, src, src_at, &idx));
             self.advance(&mut idx, 1);
             elements += 1;
@@ -1314,15 +1284,14 @@ impl Remap {
         if self.dst.width.packed().is_some() && items.end >= self.item_count {
             packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
         }
-        let bits = elements.saturating_mul(self.dst.width.scale());
-        RunReport::new(elements, bits.div_ceil(8))
+        RunReport::new(elements, self.dst.width.volume_bytes(elements))
     }
 
     /// The quantization loop: one element at a time, each read as a value, divided by the
     /// parameters its slot carries, and written as a quantum.
     ///
     /// The sixth path (maintenance rule 3). It keeps every obligation the others have —
-    /// each address comes from [`Remap::address_with`], and nothing spans a run — and the
+    /// each address comes from [`address_with`], and nothing spans a run — and the
     /// parameters add none of their own: they are carried **by value** in the plan rather
     /// than read from a buffer, so there is no array to bound and no input to validate.
     /// What it does add is a count: an element whose quantum left the storage range was
@@ -1344,8 +1313,8 @@ impl Remap {
         let mut elements = 0u64;
         let mut saturated = 0u64;
         for _ in start..end {
-            let src_at = self.address_with(&src_walk, &self.src, &idx);
-            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            let src_at = address_with(&src_walk, &self.src, &idx);
+            let dst_at = address_with(&dst_walk, &self.dst, &idx);
             let quantized = quant.quantize(quant.read(src, src_at), &idx);
             quant.write(dst, dst_at, quantized.bits);
             saturated += u64::from(quantized.saturated);
@@ -1359,8 +1328,7 @@ impl Remap {
         if self.dst.width.packed().is_some() && items.end >= self.item_count {
             packed::clear_tail(dst, self.dst.extent(), self.dst.padded_end());
         }
-        let bits = elements.saturating_mul(self.dst.width.scale());
-        RunReport::quantized(elements, bits.div_ceil(8), saturated)
+        RunReport::quantized(elements, self.dst.width.volume_bytes(elements), saturated)
     }
 
     /// What the data holds, per parameter slot, for a quantization whose parameters this
@@ -1383,7 +1351,7 @@ impl Remap {
         let mut idx = vec![0u64; self.out_dims.len()];
         for flat in 0..self.total {
             self.decode(flat, &mut idx);
-            let at = self.address_of(&self.src, &idx);
+            let at = address_of(&self.src, &idx);
             let slot = encoding.slot(&idx);
             debug_assert!(slot < slots, "a slot outside the scheme's parameter count");
             // The **narrowed** value, which is the one the arithmetic will divide: ADR-044
@@ -1431,8 +1399,8 @@ impl Remap {
         while remaining > 0 {
             // A run of `n` elements that is contiguous in both layouts is one copy.
             let n = self.run_len(&idx, remaining);
-            let src_at = self.address_with(&src_walk, &self.src, &idx);
-            let dst_at = self.address_with(&dst_walk, &self.dst, &idx);
+            let src_at = address_with(&src_walk, &self.src, &idx);
+            let dst_at = address_with(&dst_walk, &self.dst, &idx);
             let len = n as usize * eb;
             debug_assert!(
                 src_at + len <= self.src.extent as usize && src_at + len <= src.len(),
@@ -1447,7 +1415,7 @@ impl Remap {
             remaining -= n;
             elements += n;
         }
-        RunReport::new(elements, elements.saturating_mul(self.dst.width.scale()))
+        RunReport::new(elements, self.dst.width.volume_bytes(elements))
     }
 
     /// Establishes that the data repeats along every collapsed axis, which is what makes
@@ -1484,8 +1452,8 @@ impl Remap {
                     }
                 })
                 .collect();
-            let a = self.address_of(&self.src, &idx);
-            let b = self.address_of(&self.src, &kept);
+            let a = address_of(&self.src, &idx);
+            let b = address_of(&self.src, &kept);
             let data = src[0];
             // Compared as the storage the element occupies, in whichever unit the plan
             // addresses: a byte range, or the bit field itself. Comparing a packed
@@ -1560,7 +1528,7 @@ impl Remap {
         let mut idx = vec![0u64; self.out_dims.len()];
         for flat in 0..self.total {
             self.decode(flat, &mut idx);
-            let at = self.address_of(&self.src, &idx);
+            let at = address_of(&self.src, &idx);
             for component in 0..probe.components() {
                 let bits = match probe {
                     Probe::Stored(storage, _) => storage.read(data, at, component),
@@ -1594,51 +1562,6 @@ impl Remap {
         Ok(())
     }
 
-    /// The address of logical index `idx` in one of the two tensors, in the plan's unit.
-    ///
-    /// # Why plain `int64` arithmetic cannot overflow here
-    ///
-    /// [`Addressing::offset`] sums one term `t_k` per axis — a stride product, a table
-    /// entry, or, for Hilbert, a single term for the whole index. Each `t_k` lies in the
-    /// range [`Addressing::extremes`] reported for that axis, and `extremes` accumulated
-    /// those ranges into `low` and `high` **clamped past zero**: `low` holds only terms at
-    /// most `0`, `high` only terms at least `0`. [`geometry`] then refused the conversion
-    /// unless `base + low` and `base + high + scale` both fit in `[0, isize::MAX]` — in
-    /// whichever unit the plan addresses, which is what bounds a packed plan's span in
-    /// bits (see [`ADDRESSABLE_LIMIT`]).
-    ///
-    /// Because of the clamping, dropping any subset of terms keeps a sum inside
-    /// `[low, high]`. Every *partial* sum this function forms is such a subset, so the
-    /// running total stays in `[low, high]` and the result in
-    /// `[lowest, addressed_end) ⊆ [0, isize::MAX]`. No intermediate value can leave
-    /// `int64`, the result is non-negative, and the cast to `usize` is lossless on both
-    /// 32- and 64-bit hosts.
-    ///
-    /// The `idx[k] as i64` cast is lossless for the same reason: [`geometry`] refused the
-    /// conversion unless every `dims[k] - 1` fits in `int64`, and `idx[k]` never exceeds
-    /// it.
-    ///
-    /// The `debug_assert` is a check of that reasoning, not the reason it holds.
-    #[inline]
-    fn address_of(&self, geometry: &Geometry, idx: &[u64]) -> usize {
-        self.address_with(&AnyWalk(geometry.addressing()), geometry, idx)
-    }
-
-    /// [`Remap::address_of`] with the addressing form already chosen. **The** place an
-    /// address is formed: the proof above is stated for this arithmetic, and a copy
-    /// of it elsewhere would not be covered by it (maintenance rule 1).
-    #[inline]
-    fn address_with<W: Walk>(&self, walk: &W, geometry: &Geometry, idx: &[u64]) -> usize {
-        let address = geometry.base + walk.offset(idx);
-        debug_assert!(
-            address >= geometry.lowest as i64 && (address as u64) < geometry.addressed_end,
-            "address {address} outside the proved range [{}, {})",
-            geometry.lowest,
-            geometry.addressed_end
-        );
-        address as usize
-    }
-
     #[inline]
     fn decode(&self, flat: u64, idx: &mut [u64]) {
         decode_into(flat, &self.out_dims, idx);
@@ -1646,20 +1569,129 @@ impl Remap {
 
     #[inline]
     fn advance(&self, idx: &mut [u64], by: u64) {
-        if idx.is_empty() {
+        advance_index(idx, &self.out_dims, by);
+    }
+}
+
+/// Advances `idx` by `by` positions of the row-major enumeration of `dims`.
+///
+/// Shared with the sparse engine's fill, which walks the same enumeration over the same
+/// kind of index — one copy, so that "the next index" means one thing in this crate.
+#[inline]
+pub(crate) fn advance_index(idx: &mut [u64], dims: &[u64], by: u64) {
+    if idx.is_empty() {
+        return;
+    }
+    let mut k = idx.len() - 1;
+    idx[k] += by;
+    while idx[k] >= dims[k] {
+        idx[k] = 0;
+        if k == 0 {
             return;
         }
-        let mut k = idx.len() - 1;
-        idx[k] += by;
-        while idx[k] >= self.out_dims[k] {
-            idx[k] = 0;
-            if k == 0 {
-                return;
-            }
-            k -= 1;
-            idx[k] += 1;
+        k -= 1;
+        idx[k] += 1;
+    }
+}
+
+/// The address of logical index `idx` in one of the two tensors, in the plan's unit.
+///
+/// # Why plain `int64` arithmetic cannot overflow here
+///
+/// [`Addressing::offset`] sums one term `t_k` per axis — a stride product, a table
+/// entry, or, for Hilbert, a single term for the whole index. Each `t_k` lies in the
+/// range [`Addressing::extremes`] reported for that axis, and `extremes` accumulated
+/// those ranges into `low` and `high` **clamped past zero**: `low` holds only terms at
+/// most `0`, `high` only terms at least `0`. [`geometry`] then refused the conversion
+/// unless `base + low` and `base + high + scale` both fit in `[0, isize::MAX]` — in
+/// whichever unit the plan addresses, which is what bounds a packed plan's span in
+/// bits (see [`ADDRESSABLE_LIMIT`]).
+///
+/// Because of the clamping, dropping any subset of terms keeps a sum inside
+/// `[low, high]`. Every *partial* sum this function forms is such a subset, so the
+/// running total stays in `[low, high]` and the result in
+/// `[lowest, addressed_end) ⊆ [0, isize::MAX]`. No intermediate value can leave
+/// `int64`, the result is non-negative, and the cast to `usize` is lossless on both
+/// 32- and 64-bit hosts.
+///
+/// The `idx[k] as i64` cast is lossless for the same reason: [`geometry`] refused the
+/// conversion unless every `dims[k] - 1` fits in `int64`, and `idx[k]` never exceeds
+/// it.
+///
+/// The `debug_assert` is a check of that reasoning, not the reason it holds.
+#[inline]
+pub(crate) fn address_of(geometry: &Geometry, idx: &[u64]) -> usize {
+    address_with(&AnyWalk(geometry.addressing()), geometry, idx)
+}
+
+/// [`address_of`] with the addressing form already chosen. **The** place an
+/// address is formed: the proof above is stated for this arithmetic, and a copy
+/// of it elsewhere would not be covered by it (maintenance rule 1).
+#[inline]
+fn address_with<W: Walk>(walk: &W, geometry: &Geometry, idx: &[u64]) -> usize {
+    let address = geometry.base + walk.offset(idx);
+    debug_assert!(
+        address >= geometry.lowest as i64 && (address as u64) < geometry.addressed_end,
+        "address {address} outside the proved range [{}, {})",
+        geometry.lowest,
+        geometry.addressed_end
+    );
+    address as usize
+}
+
+/// Refuses a destination whose addressing does not place every index of `out_dims` at a
+/// distinct element.
+///
+/// The invariant both engines rest on, which is why it lives outside either: a target that
+/// maps two indices onto one element loses a value serially, and in parallel two work items
+/// can write one byte. Checked on the **cover** rather than on the shape, because a
+/// broadcast axis is collapsed to one element before this point — that axis aliases by
+/// design, and the survey is what makes it sound.
+///
+/// Without this check a target like `Strided([1, 1])` over shape `[2, 2]` is accepted: it
+/// has no zero stride, yet `[0, 1]` and `[1, 0]` address the same element.
+pub(crate) fn require_distinct(dst_strides: Option<&Vec<i64>>, out_dims: &[u64]) -> Result<()> {
+    // The two refusals are kept apart because they have different remedies: an
+    // aliasing target is refused forever, an unproved one only until the proof is
+    // stronger. `Distinctness` is exhaustive, so a new verdict would break this match
+    // rather than fall silently into the accepting arm.
+    let verdict = match dst_strides {
+        Some(strides) => strides_provably_distinct(strides, out_dims)?,
+        // The other three dense layouts are injective by construction, each for its
+        // own reason, and every reason is a precondition `plan` has already enforced:
+        //
+        // - **tiled** — tiles partition the index space (`floor` and `mod` of the same
+        //   tile shape), and `plan` accepts only the variants whose tiles occupy
+        //   disjoint `product(tile_shape)`-element slots, which is exactly what
+        //   `buffer_element_count` returning `Some` certifies. Within a tile the inner
+        //   order is dense, hence injective.
+        // - **Morton** — dimension `d` owns code bits `b × rank + d`, a disjoint set
+        //   per dimension, so distinct indices differ in some bit of the code. This
+        //   needs `shape[k] ≤ 2^morton_bits[k]`, which `validate_against_shape`
+        //   enforces in `plan`.
+        // - **Hilbert** — the curve is a bijection onto `2^(rank × order)` cells and
+        //   every dimension fills it.
+        //
+        // `the_non_affine_targets_address_every_index_distinctly` checks all three
+        // exhaustively, so this comment is an argument with a test behind it.
+        None => Distinctness::Distinct,
+    };
+    match verdict {
+        Distinctness::Distinct => {}
+        Distinctness::Aliases => {
+            return Err(Error::AliasingTarget {
+                strides: dst_strides.cloned().unwrap_or_default(),
+                dims: out_dims.to_vec(),
+            })
+        }
+        Distinctness::NotProven => {
+            return Err(Error::TargetNotProvablyDistinct {
+                strides: dst_strides.cloned().unwrap_or_default(),
+                dims: out_dims.to_vec(),
+            })
         }
     }
+    Ok(())
 }
 
 /// Whether two dequantized values are **one logical value**, which is what makes
@@ -1849,7 +1881,7 @@ mod tests {
         for flat in 0..remap.total {
             decode_into(flat, &remap.out_dims, &mut idx);
             for (name, geometry) in [("source", &remap.src), ("destination", &remap.dst)] {
-                let at = remap.address_of(geometry, &idx);
+                let at = address_of(geometry, &idx);
                 assert!(
                     at >= geometry.lowest as usize,
                     "{name} address {at} below the proved low bound {} at {idx:?}",
@@ -2173,7 +2205,7 @@ mod tests {
         let mut highest = 0usize;
         for flat in 0..remap.total {
             decode_into(flat, &remap.out_dims, &mut idx);
-            highest = highest.max(remap.address_of(&remap.dst, &idx));
+            highest = highest.max(address_of(&remap.dst, &idx));
         }
         assert_eq!(
             highest + remap.src.width.scale() as usize,

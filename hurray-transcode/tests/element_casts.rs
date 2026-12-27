@@ -1284,3 +1284,47 @@ fn an_extension_typed_tensor_moves_but_never_casts() {
         ElementType::Extension(0xF1)
     );
 }
+
+// ── What a run reports ────────────────────────────────────────────────────────
+
+/// `RunReport::bytes_written` is the volume the run actually wrote, and a cast is where
+/// that number used to be wrong: the two sides' element widths differ, and the destination
+/// width's unit is bytes for a whole-byte type and bits for a packed one. Scaling the
+/// element count and dividing by eight is right in one unit only — `float32` → `float16`
+/// over 16 elements reported 4 bytes where it wrote 32.
+#[test]
+fn a_casts_byte_report_is_the_volume_it_wrote() {
+    let source = tensor(ElementType::Float32, vec![4, 4]);
+    let bytes = vec![0u8; 64];
+
+    // A whole-byte destination: 16 `float16` elements are 32 bytes.
+    let Planned::Ready(ready) = plan(&source, &Target::element_type(ElementType::Float16)).unwrap()
+    else {
+        panic!("widening to float16 from float32 is gated on nothing here")
+    };
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    let report = ready
+        .run(&[&[&bytes]], &mut [&mut [out.as_mut_slice()]])
+        .unwrap();
+    assert_eq!(ready.destinations(0)[0].byte_size, 32);
+    assert_eq!(report.elements_written(), 16);
+    assert_eq!(report.bytes_written(), 32);
+
+    // A packed destination: 16 `float4_e2m1` elements are 8 bytes, two to a byte. Surveyed
+    // because that type has neither a NaN nor an infinity; all-zero data passes.
+    let Planned::NeedsSurvey(survey) =
+        plan(&source, &Target::element_type(ElementType::Float4E2M1)).unwrap()
+    else {
+        panic!("a target with no infinity is surveyed")
+    };
+    let ready = survey
+        .survey(&[&[&bytes]])
+        .expect("zeros are representable");
+    let mut out = AlignedDestination::for_destination(ready.destinations(0)[0]).unwrap();
+    let report = ready
+        .run(&[&[&bytes]], &mut [&mut [out.as_mut_slice()]])
+        .unwrap();
+    assert_eq!(ready.destinations(0)[0].byte_size, 8);
+    assert_eq!(report.elements_written(), 16);
+    assert_eq!(report.bytes_written(), 8);
+}

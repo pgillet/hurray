@@ -211,9 +211,31 @@
 //! `float8_e8m0` is refused as a data type — it is a power-of-two scale with no zero and
 //! no negative value — and `float128` for want of portable arithmetic.
 //!
-//! Everything else — the sparse families, quantizing a float tensor, the quantized-to-
-//! quantized promotions, sharding, composites, byte order and device staging — is in the
-//! crate's scope and not implemented yet. Each is refused by name rather than silently
+//! A **sparse** tensor — COO, CSR, CSC or CSF — is *materialised* into any of the dense
+//! layouts, and that conversion is the one whose traversal differs. A sparse layout is not
+//! a function from index to address: it enumerates stored entries, each carrying the index
+//! it belongs to, so walking the output cover and asking the source for each element would
+//! turn a conversion into a search per element. The entries are therefore read in storage
+//! order and scattered at the coordinate each carries, over a **fill** of the zero that
+//! every unstored coordinate denotes (`memory-layout.md § Stored Entries and nnz`). What
+//! comes out is a complete dense tensor rather than a scatter over whatever the
+//! destination held, and a stored zero is written like any other entry — a materialisation
+//! elides nothing, so a stored `-0.0` stays negative while the unstored coordinates are
+//! positive zeros.
+//!
+//! Its index structures are the first bytes this crate reads that no descriptor describes,
+//! and they are validated **as they are read**: a coordinate outside the shape, a
+//! duplicate, an order a COO descriptor claims and does not have, a pointer array or a CSF
+//! tree that contradicts the declared `nnz`. Each is *invalid data* rather than a refusal —
+//! the remedy is a repair — and the check on every coordinate is what keeps the scatter
+//! inside its destination whatever the index buffers hold. One family of buffers cannot be
+//! sized at plan time at all: a CSF interior level's `pos` array is as long as the level
+//! above it has nodes, a count living in another buffer, so those reads are bounded one at
+//! a time.
+//!
+//! Everything else — the sparse directions that *produce* a sparse tensor, the quantized-
+//! to-quantized promotions, sharding, composites, byte order and device staging — is in
+//! the crate's scope and not implemented yet. Each is refused by name rather than silently
 //! mishandled.
 //!
 //! ## Example
@@ -276,6 +298,7 @@ mod quant;
 mod remap;
 mod scheme;
 mod slots;
+mod sparse;
 mod width;
 
 pub use aligned::AlignedDestination;

@@ -16,8 +16,12 @@ use hurray_core::layout::addressing::HilbertCoder;
 
 use crate::cast::{Cast, Gate};
 use crate::dequant::Dequant;
+use crate::dest::DestinationBytes;
 use crate::quant::{Encoding, Parameters, QuantizationScheme};
-use crate::remap::{destination_geometry, source_geometry, Addressing, Remap, Work};
+use crate::remap::{
+    destination_geometry, require_distinct, source_geometry, Addressing, Remap, Work,
+};
+use crate::sparse::{self, Scatter};
 use crate::width::ElementWidth;
 use crate::{Error, Result};
 
@@ -896,20 +900,29 @@ impl SurveyPlan {
     pub fn survey(&self, inputs: &[TensorBuffers<'_>]) -> Result<ReadyPlan> {
         let src = self.plan.validate_inputs(inputs)?;
         let mut plan = self.plan.clone();
-        if let Some(remap) = &plan.work {
-            if let Work::Dequantize(dequant) = remap.work() {
-                dequant.validate_values(src)?;
+        match &plan.work {
+            Some(Traversal::Dense(remap)) => {
+                if let Work::Dequantize(dequant) = remap.work() {
+                    dequant.validate_values(src)?;
+                }
+                remap.verify_repetition(src)?;
+                // Before any derivation: a scale derived from data holding a NaN would not
+                // be a scale, and the refusal is about the values rather than about them.
+                remap.verify_representable(src)?;
             }
-            remap.verify_repetition(src)?;
-            // Before any derivation: a scale derived from data holding a NaN would not be
-            // a scale, and the refusal is about the values rather than about them.
-            remap.verify_representable(src)?;
+            // A materialisation has one question to answer and it is about the stored
+            // values: no parameters to validate, and no broadcast axis to establish
+            // repetition along, that target being refused at plan time.
+            Some(Traversal::Materialise(scatter)) => scatter.verify_representable(src)?,
+            None => {}
         }
         // The derivation, and with it the half of the output the descriptors could not
         // determine: the parameter values, the parameter buffers' contents, and — for
         // per-tensor affine, whose pair is a descriptor *field* — the output descriptor
         // itself.
-        if let (Some(encoding), Some(remap)) = (&self.derive, &plan.work) {
+        if let (Some(encoding), Some(remap)) =
+            (&self.derive, plan.work.as_ref().and_then(Traversal::dense))
+        {
             let values = remap.survey_ranges(src, encoding)?;
             plan.parameters = values.parameter_buffers();
             let quant = encoding.with(values);
@@ -917,9 +930,87 @@ impl SurveyPlan {
                 &plan.outputs[0],
                 quant.descriptor(1, 2)?,
             )?];
-            plan.work = Some(remap.clone().with_work(Work::Quantize(quant)));
+            plan.work = Some(Traversal::Dense(
+                remap.clone().with_work(Work::Quantize(quant)),
+            ));
         }
         Ok(plan)
+    }
+}
+
+/// How a conversion walks its tensors: the engine the plan selected.
+///
+/// Two arms, because a sparse layout is not a function from index to address and a loop
+/// over the output index space cannot read one (see [`crate::sparse`]). What they share is
+/// everything else — the element leaf, the geometries, the destinations a caller
+/// allocates — so the split is in the traversal and nowhere else.
+// A plan holds exactly one of these for its whole life, so boxing the larger arm would
+// add an allocation to every conversion to save 264 bytes of a structure that is not in
+// any hot path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub(crate) enum Traversal {
+    /// Both layouts are dense: one loop over the output cover.
+    Dense(Remap),
+    /// The source is sparse: the stored entries are enumerated and scattered into a dense
+    /// destination, over a fill of the zero every unstored coordinate denotes.
+    Materialise(Scatter),
+}
+
+impl Traversal {
+    /// Work items this conversion partitions into.
+    fn item_count(&self) -> usize {
+        match self {
+            Self::Dense(remap) => remap.item_count(),
+            Self::Materialise(scatter) => scatter.item_count(),
+        }
+    }
+
+    /// Runs work items `items`.
+    ///
+    /// Infallible for the dense engine, whose every refusal was settled at plan time or by
+    /// a survey; fallible for a materialisation, which reads index structures that no
+    /// descriptor describes and refuses a source that does not conform to its own layout.
+    fn run_items<D: DestinationBytes>(
+        &self,
+        src: &[&[u8]],
+        dst: &mut D,
+        items: Range<usize>,
+    ) -> Result<RunReport> {
+        match self {
+            Self::Dense(remap) => Ok(remap.run_items(src, dst, items)),
+            // One item, so the only range that runs is the one holding it — keyed on
+            // *containing* item 0 rather than on being non-empty, so that a caller driving
+            // a partition item by item writes this conversion once and a range beyond the
+            // partition writes nothing, which is what `run_range` promises of every
+            // out-of-range range.
+            Self::Materialise(scatter) => {
+                if !items.contains(&0) {
+                    return Ok(RunReport::default());
+                }
+                scatter.run(src, dst)
+            }
+        }
+    }
+
+    /// What a survey must establish about the data before this plan may run, if anything.
+    fn gate(&self) -> Option<crate::cast::Gate> {
+        match self {
+            Self::Dense(remap) => remap.gate(),
+            Self::Materialise(scatter) => scatter.gate(),
+        }
+    }
+
+    /// The dense engine, or `None` for a materialisation.
+    ///
+    /// Every caller of this is a quantization path, and a quantized sparse tensor is
+    /// refused at plan time — so `None` is "not that kind of conversion" rather than a
+    /// case left unhandled.
+    fn dense(&self) -> Option<&Remap> {
+        match self {
+            Self::Dense(remap) => Some(remap),
+            Self::Materialise(_) => None,
+        }
     }
 }
 
@@ -963,7 +1054,7 @@ pub struct ReadyPlan {
     /// body, which is what a target implying the same bytes as the source produces
     /// (ADR-044 § 5). Not an error, and not corollary 1 either — the request was for a
     /// representation the caller already has.
-    work: Option<Remap>,
+    work: Option<Traversal>,
     /// The bytes of each quantization-parameter buffer, in output buffer-table order
     /// after the data buffer.
     ///
@@ -1038,7 +1129,7 @@ impl ReadyPlan {
     /// many items (a broadcast reads one element once per repeat), which is why the
     /// invariant is stated over writes (ADR-044 § 6).
     pub fn work_item_count(&self) -> usize {
-        let data_items = self.work.as_ref().map_or(0, Remap::item_count);
+        let data_items = self.work.as_ref().map_or(0, Traversal::item_count);
         // A quantization's parameter buffers belong to work item 0, so that item has to
         // exist even where the *data* cover is empty: an empty tensor with a non-empty
         // channel axis declares scales, and a caller driving `0..work_item_count()` would
@@ -1082,11 +1173,11 @@ impl ReadyPlan {
         if items.contains(&0) {
             self.write_parameters(outputs);
         }
-        let (Some(mut dst), Some(remap)) = (self.data_destination(outputs), self.work.as_ref())
+        let (Some(mut dst), Some(traversal)) = (self.data_destination(outputs), self.work.as_ref())
         else {
             return Ok(RunReport::default());
         };
-        Ok(remap.run_items(src, &mut dst, items))
+        traversal.run_items(src, &mut dst, items)
     }
 
     /// Copies each quantization-parameter buffer into the destination the plan published
@@ -1150,7 +1241,12 @@ impl ReadyPlan {
         // parameter read inside the buffer it was handed. Whether those parameters are
         // *values the scheme permits* is a separate, more expensive question, and it is a
         // survey — see `Dequant::validate_values`.
-        if let Some(Work::Dequantize(dequant)) = self.work.as_ref().map(Remap::work) {
+        if let Some(Work::Dequantize(dequant)) = self
+            .work
+            .as_ref()
+            .and_then(Traversal::dense)
+            .map(Remap::work)
+        {
             dequant.validate_bounds(inputs[0])?;
         }
         Ok(inputs[0])
@@ -1319,10 +1415,14 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
                      business (ADR-044 § 14c)",
         });
     }
+    // A sparse layout keeps its index structures in buffers of their own, and how many is
+    // the layout's business — `Scatter::plan` validates each against the entries the
+    // descriptor declares.
+    let sparse_source = sparse::is_sparse(&source.layout);
     // A quantized tensor's buffer table carries its scheme's parameter buffers beside the
     // data, and how many is the scheme's business — `Dequant::plan` validates every index
     // against the table. Anything else is single-buffer in this version.
-    if !quantized && source.buffers.len() != 1 {
+    if !quantized && !sparse_source && source.buffers.len() != 1 {
         return Err(Error::UnsupportedConversion {
             from: format!("a {}-buffer tensor", source.buffers.len()),
             to: format!("layout 0x{:02X}", target_layout.tag()),
@@ -1397,6 +1497,18 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     // Both layouts must be valid for this shape before their strides mean anything.
     source.layout.validate_against_shape(shape)?;
     target_layout.validate_against_shape(shape)?;
+
+    if sparse_source {
+        return plan_materialisation(
+            source,
+            target,
+            target_layout,
+            target_type,
+            work,
+            src_width,
+            dst_width,
+        );
+    }
 
     let source_side = layout_plan(&source.layout, source, target_layout, src_width)?;
     let target_side = layout_plan(target_layout, source, target_layout, dst_width)?;
@@ -1595,7 +1707,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         outputs: vec![output],
         buffer_plans: vec![buffer_plans],
         destinations: vec![destinations],
-        work: Some(remap),
+        work: Some(Traversal::Dense(remap)),
         parameters,
     };
 
@@ -1606,6 +1718,7 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     let collapsed = ready
         .work
         .as_ref()
+        .and_then(Traversal::dense)
         .map(Remap::collapsed_axes)
         .unwrap_or_default();
     if !collapsed.is_empty() {
@@ -1620,7 +1733,12 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
         // Refused rather than repaired, and the refusal is keyed on whether the collapsed
         // axis actually moves the slot: a per-channel scheme collapsing some *other* axis
         // keeps every shared index in one slot and stays admissible.
-        if let Some(Work::Quantize(quant)) = ready.work.as_ref().map(Remap::work) {
+        if let Some(Work::Quantize(quant)) = ready
+            .work
+            .as_ref()
+            .and_then(Traversal::dense)
+            .map(Remap::work)
+        {
             if let Some(axis) = quant.slot_affecting(&collapsed) {
                 return Err(Error::UnsupportedConversion {
                     from: format!("element type {}", source.element_type),
@@ -1646,12 +1764,17 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
     }
     // Asked first, because it is the cheapest and because a scale that is not a scale
     // makes every other answer about the data meaningless.
-    if let Some(Work::Dequantize(dequant)) = ready.work.as_ref().map(Remap::work) {
+    if let Some(Work::Dequantize(dequant)) = ready
+        .work
+        .as_ref()
+        .and_then(Traversal::dense)
+        .map(Remap::work)
+    {
         if dequant.surveys_parameters() {
             questions.insert(0, SurveyQuestion::QuantizationParameters);
         }
     }
-    match ready.work.as_ref().and_then(Remap::gate) {
+    match ready.work.as_ref().and_then(Traversal::gate) {
         Some(Gate::NonFinite {
             nan,
             infinity,
@@ -1690,6 +1813,145 @@ struct LayoutSide {
     /// The layout's own buffer size in elements, padding included, or `None` when the
     /// layout stores exactly what it addresses.
     buffer_elements: Option<u64>,
+}
+
+/// Plans a sparse source's materialisation into a dense destination.
+///
+/// Split out of [`plan`] rather than folded into it, because almost nothing on the dense
+/// path applies: there is no source addressing to compare against the target's, so no
+/// alias to recognise; no source geometry, the values buffer being `nnz` elements rather
+/// than a tensor's span; and no broadcast collapse. What it does share is every decision
+/// after the engine — the destination's geometry and size, the output descriptor, the
+/// statistics rule, and the survey a gated cast needs.
+#[allow(clippy::too_many_arguments)]
+fn plan_materialisation(
+    source: &TensorDescriptor,
+    target: &Target,
+    target_layout: &LayoutDescriptor,
+    target_type: ElementType,
+    work: Work,
+    src_width: ElementWidth,
+    dst_width: ElementWidth,
+) -> Result<Planned> {
+    let shape = &source.shape;
+    // What an unstored coordinate denotes is stated per logical value family — an integer
+    // `0`, a floating-point `+0.0`, a complex `(+0.0, +0.0)` — and an extension type is in
+    // none of them: its values are opaque to everything but the owner of the type, so
+    // nothing here knows what its zero is. Refused rather than guessed at (issue #348).
+    if !sparse::zero_is_known(source.element_type) || !sparse::zero_is_known(target_type) {
+        return Err(Error::UnsupportedConversion {
+            from: format!(
+                "layout 0x{:02X} of element type {}",
+                source.layout.tag(),
+                source.element_type
+            ),
+            to: format!("a dense layout of element type {target_type}"),
+            reason: "materialising a sparse tensor writes the zero every unstored \
+                     coordinate denotes, and `memory-layout.md § Stored Entries and nnz` \
+                     states that value for integers, floats and complex numbers — not for \
+                     an extension type, whose values only its owner can interpret",
+        });
+    }
+    let target_side = layout_plan(target_layout, source, target_layout, dst_width)?;
+    // A zero stride maps many coordinates onto one element. For a dense source that is a
+    // collapse a survey can make sound, by establishing that the values repeat along the
+    // axis; for a sparse one most of those coordinates are not stored at all, so the
+    // question is about the zeros as much as about the entries, and the matrix defers it.
+    let broadcast = sparse::broadcast_axes(target_side.strides.as_ref(), shape.dims());
+    if let Some(axis) = broadcast.first() {
+        return Err(Error::UnsupportedConversion {
+            from: format!("layout 0x{:02X}", source.layout.tag()),
+            to: format!(
+                "layout 0x{:02X} broadcast along axis {axis}",
+                target_layout.tag()
+            ),
+            reason: "a broadcast destination stores one element for several coordinates, \
+                     and what makes that value-preserving is a survey establishing that \
+                     the data repeats along the axis — a question this version answers for \
+                     a dense source only",
+        });
+    }
+    require_distinct(target_side.strides.as_ref(), shape.dims())?;
+    let dst_geometry = destination_geometry(
+        shape.dims(),
+        target_side.addressing,
+        dst_width,
+        target_side.buffer_elements,
+        target.byte_offset,
+    )?;
+    let dst_byte_size = dst_geometry.byte_extent();
+    let dst_byte_offset = dst_geometry.byte_offset();
+    let alignment = target.alignment.unwrap_or(source.buffers[0].alignment());
+    let out_handle = BufferHandle::new(
+        dst_byte_size,
+        alignment,
+        DeviceTag::Cpu,
+        SyncMode::ProducerSynced,
+    )?;
+    // ADR-044 § 7, and the layout change is not what decides it: every statistic
+    // `metadata.md` carries is a property of the tensor's logical values, which a
+    // materialisation reproduces index for index — the statistics `nnz` counts non-zero
+    // logical values and the implicit zeros were never among them. So an exact
+    // materialisation carries the section through, and a lossy cast drops it, exactly as
+    // on the dense path.
+    let statistics = work.is_exact().then(|| source.statistics.clone()).flatten();
+    let scatter = Scatter::plan(source, dst_geometry, work, src_width)?;
+    let output = output_descriptor(
+        source,
+        target_layout,
+        target_type,
+        statistics,
+        vec![out_handle],
+        dst_byte_offset,
+        // A materialisation's output is a plain dense tensor: a quantized sparse source is
+        // refused in `Scatter::plan`, so there is no scheme to carry.
+        None,
+    )?;
+    let ready = ReadyPlan {
+        inputs: vec![source.clone()],
+        outputs: vec![output],
+        buffer_plans: vec![vec![BufferPlan::Produce {
+            byte_size: dst_byte_size,
+            alignment,
+        }]],
+        destinations: vec![vec![Destination {
+            buffer: 0,
+            byte_size: dst_byte_size,
+            alignment,
+        }]],
+        work: Some(Traversal::Materialise(scatter)),
+        parameters: Vec::new(),
+    };
+    // The one question a materialisation can have, and it is about the stored values: a
+    // cast into a target that has no infinity, or no room for an integer. The zeros need
+    // no gate of their own — every integer range contains zero and every float type this
+    // format has represents `+0.0` — so a gate the stored values pass is one the whole
+    // output passes.
+    let questions = match ready.work.as_ref().and_then(Traversal::gate) {
+        Some(Gate::NonFinite {
+            nan,
+            infinity,
+            carrier,
+            ..
+        }) => vec![SurveyQuestion::NonFiniteValues {
+            nan,
+            infinity,
+            carrier,
+        }],
+        Some(Gate::IntegerRange { min, max, .. }) => {
+            vec![SurveyQuestion::IntegerRange { min, max }]
+        }
+        None => Vec::new(),
+    };
+    if questions.is_empty() {
+        Ok(Planned::Ready(ready))
+    } else {
+        Ok(Planned::NeedsSurvey(SurveyPlan {
+            plan: ready,
+            derive: None,
+            questions,
+        }))
+    }
 }
 
 /// Resolves a layout's addressing and buffer size, or refuses the conversion naming the
@@ -1814,16 +2076,20 @@ impl ReadyPlan {
         let src = self.validate_inputs(inputs)?;
         self.validate_destinations(outputs)?;
         self.write_parameters(outputs);
-        let (Some(dst), Some(remap)) = (self.data_destination(outputs), self.work.as_ref()) else {
+        let (Some(dst), Some(traversal)) = (self.data_destination(outputs), self.work.as_ref())
+        else {
             return Ok(RunReport::default());
         };
         let shared = crate::parallel::SharedDestination::new(dst);
-        Ok((0..self.work_item_count())
+        let reports = (0..self.work_item_count())
             .into_par_iter()
             .map(|item| {
                 let mut writer = shared;
-                remap.run_items(src, &mut writer, item..item + 1)
+                traversal.run_items(src, &mut writer, item..item + 1)
             })
-            .reduce(RunReport::default, RunReport::combine))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(reports
+            .into_iter()
+            .fold(RunReport::default(), RunReport::combine))
     }
 }
