@@ -76,7 +76,18 @@ workspace share one version and are released together.
   [#350](https://github.com/pgillet/hurray/issues/350)): a sparse layout's **exact** buffer
   count, where core enforces only the minimum, and a logically empty tensor's values buffer
   sized exactly, which `data-model.md § Empty Tensors` requires and which a lower bound
-  cannot express.
+  cannot express. The count is checked **before** buffer 0 is read, so an empty buffer table
+  is an `Error::InputBufferCount` rather than a panic, and a buffer that is too *large* for
+  an exact requirement reports `Error::SourceBufferOversize` rather than being announced as
+  too small.
+
+  The duplicate-detection scratch is **host-bounded and fallibly reserved**: an entry count
+  that fits a `usize` says nothing about whether sixteen bytes per entry fit the allocator,
+  and `2^27` entries on a 32-bit host is 2 GiB against a ceiling of `isize::MAX`. The size is
+  computed in `uint128`, checked against the host, and reserved with `try_reserve_exact`, so
+  the three failures are three errors — `BeyondHostLimit` twice and `AllocationFailed` once —
+  and none of them a panic. It is reserved before the destination is filled, so a failure
+  that has nothing to do with the caller's data leaves the destination untouched.
 
 - **`hurray-transcode`: quantization, for all five schemes**
   ([#272](https://github.com/pgillet/hurray/issues/272), ADR-044 §§ 8, 9, 15). The

@@ -223,7 +223,13 @@ what keeps a scatter inside its destination whatever the index buffers hold.
 | a COO list claiming `is_sorted` and not being sorted | `SparseEntriesOutOfOrder` |
 | a pointer array that does not start at 0, falls, or ends somewhere other than `nnz` | `SparseStructureInvalid` |
 | a CSF tree reaching a different number of leaves than `nnz` | `SparseStructureInvalid` |
+| an empty CSF tree whose `pos_0` claims children, or whose interior `pos_L[0]` is not 0 | `SparseStructureInvalid` |
 | a buffer too small for the entries the descriptor declares | `SourceBufferTooSmall` |
+
+A buffer's **capacity** is not the length of the array stored in it: `csf.md` states array
+lengths for an empty tree precisely — `pos_0` is `[0, 0]`, each interior `pos_L` is `[0]` —
+and a buffer larger than those entries is carrying alignment or padding slack, which is
+legitimate and unexamined. Every entry the length names is read; nothing above it is.
 
 These say the input needs a repair, not that you asked for the wrong target. A run that
 hits one has already written the entries before it, so the destination is left

@@ -160,6 +160,29 @@ pub enum Error {
         declared: u64,
     },
 
+    /// A source buffer is **larger** than its layout permits, where the specification
+    /// permits no slack at all.
+    ///
+    /// The companion to [`Error::SourceBufferTooSmall`], and a separate variant rather than
+    /// a flag on it, because "too small" is false of this case and an error that misnames
+    /// what is wrong sends a caller looking in the wrong direction. One rule produces it:
+    /// `data-model.md § Empty Tensors` sizes an empty tensor's data buffer at exactly zero
+    /// bytes, permitting no unused storage a layout does not itself require.
+    #[error(
+        "input tensor {tensor} buffer {buffer}: the layout permits exactly {allowed} bytes \
+         but the buffer handle declares {declared}"
+    )]
+    SourceBufferOversize {
+        /// Index of the offending input tensor.
+        tensor: usize,
+        /// Index of the offending buffer within that tensor.
+        buffer: usize,
+        /// Bytes the layout permits, and requires.
+        allowed: u64,
+        /// Bytes the handle declares.
+        declared: u64,
+    },
+
     /// The number of output tensors handed to a run disagrees with the plan.
     #[error("output tensor count mismatch: the plan produces {expected}, got {found}")]
     OutputTensorCount {
