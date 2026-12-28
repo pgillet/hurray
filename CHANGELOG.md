@@ -967,9 +967,11 @@ workspace share one version and are released together.
 
   Four rules about the **anchor** are enforced now, each of them decidable on its own:
   a layout that addresses element `[0, …, 0]` there must have room for *that element* in
-  buffer 0 — a bound that holds whatever is or is not known about the layout's complete
-  extent, and the one that catches a `float32` tensor whose origin begins at byte 64 of a
-  64-byte buffer;
+  buffer 0 — through the format's own group-aware rule, so a six-bit element's origin needs
+  its whole three-byte group — which holds whatever is or is not known about the layout's
+  complete extent, and catches a `float32` tensor whose origin begins at byte 64 of a 64-byte
+  buffer. It applies only where the complete requirement is not a number, that being both the
+  stronger bound and the more useful message;
   `metadata.md § byte_offset` puts the offset within buffer 0 whatever the shape — so an
   unresolved dimension or an extent this implementation cannot compute no longer excuses an
   anchor already past the end — and `memory-layout.md § byte_offset` requires the offset to
