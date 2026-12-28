@@ -957,10 +957,21 @@ workspace share one version and are released together.
   would make the Rust API unable to represent a conforming tensor at all.
 
   A contiguous layout's element count is computed in `uint128` rather than through signed
-  offset arithmetic, so a shape of `[2^63 + 1]` reports **unsatisfiable** for `float32` — a
+  offset arithmetic — **after** asking whether the tensor is empty, because a checked fold
+  that meets a large dimension before the zero overflows and would report an *unsatisfiable*
+  requirement for a tensor needing no bytes, making a descriptor's validity depend on where
+  its zero sits — so a shape of `[2^63 + 1]` reports **unsatisfiable** for `float32` — a
   requirement of `2^65 + 4` bytes that no `uint64` can name — where routing it through
   `int64` offsets had reported "cannot establish" and been skipped. The same count in `int4`
   is a satisfiable `2^62 + 1` bytes, and is checked rather than waved through.
+
+  Three rules about the **anchor** are enforced now, each of them decidable on its own:
+  `metadata.md § byte_offset` puts the offset within buffer 0 whatever the shape — so an
+  unresolved dimension or an extent this implementation cannot compute no longer excuses an
+  anchor already past the end — and `memory-layout.md § byte_offset` requires the offset to
+  be zero for the **indirect** family as well as the sparse one, which keying the rule on a
+  stored-entry count had silently left out (`LayoutDescriptor::requires_zero_byte_offset` is
+  the question asked directly now).
 
   Also enforced for the first time: every sparse layout requires `byte_offset = 0`
   (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size), and core enforced it for none of

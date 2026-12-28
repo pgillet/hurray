@@ -519,6 +519,44 @@ impl LayoutDescriptor {
     /// assert!(!LayoutDescriptor::RowMajor.is_virtual());
     /// ```
     #[inline]
+    /// Whether this layout requires `byte_offset` to be `0`.
+    ///
+    /// Three families do, for one reason: none of them puts its first logical element at a
+    /// fixed offset into buffer 0, so the field has nothing to address.
+    /// `memory-layout.md § byte_offset` names all three —
+    ///
+    /// > For **sparse layouts** (COO, CSR, CSC, CSF, and future sparse tags) and
+    /// > **indirect layouts** (block-paged, and future indirect tags), the concept of a
+    /// > "first element at a fixed offset" does not apply […] For these tensors,
+    /// > `byte_offset` MUST be set to `0x0000000000000000`.
+    ///
+    /// — and says the same of the virtual layout, which has no data buffer at all.
+    ///
+    /// Asked as its own question rather than inferred from another: keying it on
+    /// [`LayoutDescriptor::declared_stored_entries`] covered the sparse four and silently
+    /// left block-paged out, a stored-entry count and an offset semantics being different
+    /// properties of a layout (finding H352-04).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hurray_core::layout::{CooLayout, LayoutDescriptor};
+    ///
+    /// assert!(LayoutDescriptor::Coo(CooLayout::new(0, true)).requires_zero_byte_offset());
+    /// assert!(!LayoutDescriptor::RowMajor.requires_zero_byte_offset());
+    /// ```
+    pub fn requires_zero_byte_offset(&self) -> bool {
+        matches!(
+            self,
+            Self::Coo(_)
+                | Self::Csr(_)
+                | Self::Csc(_)
+                | Self::Csf(_)
+                | Self::BlockPaged(_)
+                | Self::Composite(_)
+        )
+    }
+
     pub fn is_virtual(&self) -> bool {
         matches!(self, Self::Composite(_))
     }
