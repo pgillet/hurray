@@ -264,13 +264,36 @@ impl Scatter {
                     device_tag: handle.device_tag(),
                 });
             }
-            if let Some(needed) = needed.refuse(handle.byte_size()) {
-                return Err(Error::SourceBufferTooSmall {
-                    tensor: 0,
-                    buffer,
-                    needed,
-                    declared: handle.byte_size(),
-                });
+            let declared = handle.byte_size();
+            match needed {
+                Requirement::Unstated => {}
+                Requirement::AtLeast(needed) if declared < needed => {
+                    return Err(Error::SourceBufferTooSmall {
+                        tensor: 0,
+                        buffer,
+                        needed,
+                        declared,
+                    })
+                }
+                // Not "too small": the specification permits no slack here, and naming the
+                // refusal after the wrong direction sends a caller looking for more bytes.
+                Requirement::Exactly(allowed) if declared > allowed => {
+                    return Err(Error::SourceBufferOversize {
+                        tensor: 0,
+                        buffer,
+                        allowed,
+                        declared,
+                    })
+                }
+                Requirement::Exactly(needed) if declared < needed => {
+                    return Err(Error::SourceBufferTooSmall {
+                        tensor: 0,
+                        buffer,
+                        needed,
+                        declared,
+                    })
+                }
+                Requirement::AtLeast(_) | Requirement::Exactly(_) => {}
             }
         }
         let total = if dims.contains(&0) {
@@ -332,7 +355,8 @@ impl Scatter {
         let components = cast.components();
         let data = src[0];
         let mut coord = vec![0u64; self.dims.len()];
-        self.for_each_entry(src, &mut coord, &mut |entry, coord| {
+        let mut seen = self.duplicate_scratch()?;
+        self.for_each_entry(src, &mut coord, &mut seen, &mut |entry, coord| {
             let at = address_of(&self.values, &[entry]);
             for component in 0..components {
                 let Some(refused) = gate.refuse(storage.read(data, at, component)) else {
@@ -370,13 +394,18 @@ impl Scatter {
     /// the run will not refuse.
     pub(crate) fn validate_structure(&self, src: &[&[u8]]) -> Result<()> {
         let mut coord = vec![0u64; self.dims.len()];
-        self.for_each_entry(src, &mut coord, &mut |_, _| Ok(()))
+        let mut seen = self.duplicate_scratch()?;
+        self.for_each_entry(src, &mut coord, &mut seen, &mut |_, _| Ok(()))
     }
 
     /// Performs the materialisation: the fill, then the scatter.
     pub(crate) fn run<D: DestinationBytes>(&self, src: &[&[u8]], dst: &mut D) -> Result<RunReport> {
+        // Reserved **before** the fill: an allocation that cannot be made is better reported
+        // with the destination untouched, and a run that has already filled it leaves the
+        // caller an unspecified buffer for a failure that had nothing to do with its data.
+        let mut seen = self.duplicate_scratch()?;
         self.fill(dst);
-        self.scatter(src, dst)?;
+        self.scatter(src, dst, &mut seen)?;
         // Every element of the output was written, and each is counted once: the entries
         // the scatter wrote had their zero written first, and a report of what a run
         // produced is not a count of how many times a byte was touched.
@@ -437,12 +466,17 @@ impl Scatter {
     }
 
     /// Writes each stored entry at the address its coordinate has in the target.
-    fn scatter<D: DestinationBytes>(&self, src: &[&[u8]], dst: &mut D) -> Result<()> {
+    fn scatter<D: DestinationBytes>(
+        &self,
+        src: &[&[u8]],
+        dst: &mut D,
+        seen: &mut Option<Vec<(u64, u64)>>,
+    ) -> Result<()> {
         let data = src[0];
         let mut coord = vec![0u64; self.dims.len()];
         match &self.leaf {
             Leaf::Move => match self.dst.width().packed() {
-                Some(width) => self.for_each_entry(src, &mut coord, &mut |entry, coord| {
+                Some(width) => self.for_each_entry(src, &mut coord, seen, &mut |entry, coord| {
                     let from = address_of(&self.values, &[entry]) as u64;
                     let to = address_of(&self.dst, coord) as u64;
                     packed::write(dst, to, width, packed::read(data, from, width));
@@ -450,7 +484,7 @@ impl Scatter {
                 }),
                 None => {
                     let element_bytes = self.dst.width().scale() as usize;
-                    self.for_each_entry(src, &mut coord, &mut |entry, coord| {
+                    self.for_each_entry(src, &mut coord, seen, &mut |entry, coord| {
                         let from = address_of(&self.values, &[entry]);
                         let to = address_of(&self.dst, coord);
                         dst.write_at(to, &data[from..from + element_bytes]);
@@ -461,7 +495,7 @@ impl Scatter {
             Leaf::Cast(cast) => {
                 let (from_storage, to_storage) = (cast.src_storage(), cast.dst_storage());
                 let components = cast.components();
-                self.for_each_entry(src, &mut coord, &mut |entry, coord| {
+                self.for_each_entry(src, &mut coord, seen, &mut |entry, coord| {
                     let from = address_of(&self.values, &[entry]);
                     let to = address_of(&self.dst, coord);
                     for component in 0..components {
@@ -481,12 +515,18 @@ impl Scatter {
     /// enumeration allocates nothing per entry. Each call hands `f` an entry's position
     /// in the `values` buffer and its logical coordinate — bounds-checked against the
     /// shape before `f` sees it, which is what licenses the address formed from it.
-    fn for_each_entry<F>(&self, src: &[&[u8]], coord: &mut [u64], f: &mut F) -> Result<()>
+    fn for_each_entry<F>(
+        &self,
+        src: &[&[u8]],
+        coord: &mut [u64],
+        seen: &mut Option<Vec<(u64, u64)>>,
+        f: &mut F,
+    ) -> Result<()>
     where
         F: FnMut(u64, &[u64]) -> Result<()>,
     {
         match &self.index {
-            IndexStructure::Coo { is_sorted } => self.coo_entries(src, coord, *is_sorted, f),
+            IndexStructure::Coo { is_sorted } => self.coo_entries(src, coord, *is_sorted, seen, f),
             IndexStructure::Compressed { compressed, stored } => {
                 self.compressed_entries(src, coord, *compressed, *stored, f)
             }
@@ -494,6 +534,12 @@ impl Scatter {
                 // An **empty** tree is validated rather than merely traversed, because
                 // traversing it visits nothing: `pos_0` is `[0, 0]`, so the descent never
                 // reaches a level below the root and a malformed `pos_1` is never read.
+                //
+                // What is checked is the **entries**, not the buffers' capacity. `csf.md`
+                // states array *lengths* for `nnz = 0` unusually precisely, and a buffer is
+                // routinely larger than the array stored in it — alignment and padding are
+                // why. So slack above `pos_0[0..2]` and above each interior `pos_L[0]` is
+                // legitimate and unexamined, while every entry those lengths name is read.
                 // `csf.md § Storage Invariants` fixes every array for `nnz = 0` — each
                 // interior `pos_L` is `[0]` — and its first entry is the observable part:
                 // a buffer too short to hold one is refused by the read itself, and a
@@ -561,6 +607,7 @@ impl Scatter {
         src: &[&[u8]],
         coord: &mut [u64],
         is_sorted: bool,
+        seen: &mut Option<Vec<(u64, u64)>>,
         f: &mut F,
     ) -> Result<()>
     where
@@ -569,7 +616,6 @@ impl Scatter {
         let indices = src[1];
         let rank = coord.len() as u64;
         let mut previous = vec![0u64; coord.len()];
-        let mut seen = self.duplicate_scratch(is_sorted)?;
         for entry in 0..self.nnz {
             for (dim, coordinate) in coord.iter_mut().enumerate() {
                 let at = entry * rank + dim as u64;
@@ -597,7 +643,7 @@ impl Scatter {
             }
             f(entry, coord)?;
         }
-        if let Some(mut seen) = seen {
+        if let Some(seen) = seen.as_mut() {
             // Sorted by coordinate, so a repeat is an adjacent pair. The *later* entry in
             // storage order is the one named, which is what the sorted path reports too.
             seen.sort_unstable();
@@ -614,26 +660,37 @@ impl Scatter {
     /// ordering does not reveal a repeat.
     ///
     /// `None` for a sorted list, which needs none, and for a list too short to repeat
-    /// anything. The capacity is reserved up front because the number of entries is known:
-    /// an allocation that cannot be made is better discovered before the conversion starts
-    /// writing.
+    /// anything.
+    ///
+    /// **Three different failures, and only one of them is an allocation.** An entry count
+    /// that fits a `usize` says nothing about whether its *bytes* do — two `uint64` per
+    /// entry, against a Rust allocation ceiling of `isize::MAX` bytes — so the size is
+    /// computed first ([`scratch_capacity`]) and the reservation is then fallible
+    /// ([`Vec::try_reserve_exact`]). An entry count beyond the host, a byte count beyond it,
+    /// and an allocator that cannot serve a representable request are three answers, and
+    /// none of them may be a panic in library code (finding H351-10).
     ///
     /// **What it costs, measured against what the caller already holds.** Sixteen bytes per
     /// entry, where the `indices` buffer this reads is `nnz × rank × 8` — so for rank 2 and
     /// above the scratch is smaller than the index buffer already in memory, and at rank 1
-    /// it is twice it. That is the bound worth stating: the cost is proportional to the
-    /// entries, never to the index space, so a sparse tensor pays for its own entries and
-    /// not for the dense tensor it describes.
-    fn duplicate_scratch(&self, is_sorted: bool) -> Result<Option<Vec<(u64, u64)>>> {
-        if is_sorted || self.nnz < 2 {
+    /// it is twice it. The cost is proportional to the entries, never to the index space, so
+    /// a sparse tensor pays for its own entries and not for the dense tensor it describes —
+    /// which bounds it without establishing that the allocation can be made.
+    fn duplicate_scratch(&self) -> Result<Option<Vec<(u64, u64)>>> {
+        let unordered = matches!(self.index, IndexStructure::Coo { is_sorted: false });
+        if !unordered || self.nnz < 2 {
             return Ok(None);
         }
-        let entries = usize::try_from(self.nnz).map_err(|_| Error::BeyondHostLimit {
-            what: "the stored-entry count",
-            value: i128::from(self.nnz),
-            limit: usize::MAX as i128,
-        })?;
-        Ok(Some(Vec::with_capacity(entries)))
+        let capacity = scratch_capacity(self.nnz, ADDRESSABLE_BYTES)?;
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::AllocationFailed {
+                // The product is the one `scratch_capacity` just proved fits the host.
+                byte_size: capacity as u64 * SCRATCH_ENTRY_BYTES as u64,
+                alignment: align_of::<(u64, u64)>() as u32,
+            })?;
+        Ok(Some(scratch))
     }
 
     /// The row-major position of `coord` in this tensor's index space.
@@ -819,6 +876,43 @@ impl Scatter {
     }
 }
 
+/// Bytes one duplicate-detection entry occupies: a `(flat index, entry)` pair.
+const SCRATCH_ENTRY_BYTES: u128 = 2 * std::mem::size_of::<u64>() as u128;
+
+/// The largest allocation Rust will make: `Vec` panics above it rather than returning.
+const ADDRESSABLE_BYTES: u128 = isize::MAX as u128;
+
+/// How many entries of scratch an unsorted list of `entries` needs, or the limit its bytes
+/// exceed.
+///
+/// `limit` is a parameter so that the arithmetic can be tested against a synthetic host
+/// without allocating anything: the boundary that matters is `isize::MAX` bytes, which no
+/// test should approach.
+///
+/// Both bounds are real and they are different. A count of `2^27` entries fits a 32-bit
+/// `usize` comfortably and needs 2 GiB of pairs, which is past that host's allocation
+/// ceiling — so checking the count alone establishes nothing about the bytes. The product
+/// is formed in `uint128`, where a `uint64` count times sixteen cannot overflow, and
+/// narrowed once.
+fn scratch_capacity(entries: u64, limit: u128) -> Result<usize> {
+    let bytes = u128::from(entries) * SCRATCH_ENTRY_BYTES;
+    if bytes > limit {
+        return Err(Error::BeyondHostLimit {
+            what: "the scratch an unsorted COO list needs to detect duplicate coordinates",
+            value: bytes as i128,
+            limit: limit as i128,
+        });
+    }
+    // Implied by the bound above on every host whose `usize` is its pointer width, and
+    // narrowed through `try_from` rather than cast, so that an exotic one refuses instead
+    // of wrapping.
+    usize::try_from(entries).map_err(|_| Error::BeyondHostLimit {
+        what: "the stored-entry count",
+        value: i128::from(entries),
+        limit: usize::MAX as i128,
+    })
+}
+
 /// Reads `uint64` entry `at` of a sparse index buffer, or reports the buffer too small.
 ///
 /// Bounded on every read rather than once per buffer, and that is not belt and braces: a
@@ -862,17 +956,6 @@ enum Requirement {
     /// length is a node count the buffers themselves carry. Those are the reads
     /// [`read_index`] bounds one at a time.
     Unstated,
-}
-
-impl Requirement {
-    /// Whether `declared` satisfies this requirement, and what the refusal should name.
-    fn refuse(self, declared: u64) -> Option<u64> {
-        match self {
-            Self::AtLeast(needed) if declared < needed => Some(needed),
-            Self::Exactly(needed) if declared != needed => Some(needed),
-            _ => None,
-        }
-    }
 }
 
 /// The bytes each of a sparse layout's buffers must hold, in table order.
@@ -1030,4 +1113,93 @@ pub(crate) fn broadcast_axes(strides: Option<&Vec<i64>>, dims: &[u64]) -> Vec<u3
         .filter(|&(k, &stride)| stride == 0 && dims.get(k).is_some_and(|&d| d > 1))
         .map(|(k, _)| k as u32)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The three answers `scratch_capacity` distinguishes, at a synthetic host limit so the
+    /// boundary can be tested without allocating anything (finding H351-10).
+    #[test]
+    fn scratch_capacity_separates_the_count_from_its_bytes() {
+        // A representable count whose bytes fit: 1000 entries is 16 000 bytes.
+        assert_eq!(scratch_capacity(1000, 16_000).unwrap(), 1000);
+
+        // The same count one byte over the limit. The refusal names the *bytes*, not the
+        // entries: an entry count that fits a `usize` says nothing about its allocation.
+        match scratch_capacity(1000, 15_999).unwrap_err() {
+            Error::BeyondHostLimit { value, limit, .. } => {
+                assert_eq!((value, limit), (16_000, 15_999));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // The reviewer's boundary, as a 32-bit host would meet it: 2^27 entries is 2 GiB of
+        // pairs, past an `isize::MAX` of 2^31 - 1, while the count itself fits a 32-bit
+        // `usize` with room to spare.
+        let thirty_two_bit = u128::from(i32::MAX as u32);
+        match scratch_capacity(1 << 27, thirty_two_bit).unwrap_err() {
+            Error::BeyondHostLimit { value, .. } => assert_eq!(value, 1 << 31),
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // And the arithmetic itself cannot overflow: the largest `uint64` count times
+        // sixteen is exact in `uint128`, so the answer is a refusal rather than a wrap.
+        match scratch_capacity(u64::MAX, ADDRESSABLE_BYTES).unwrap_err() {
+            Error::BeyondHostLimit { value, .. } => {
+                assert_eq!(value, u128::from(u64::MAX) as i128 * 16);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    /// Only an unsorted COO list needs the scratch, and only one long enough to repeat
+    /// something.
+    #[test]
+    fn only_an_unsorted_list_reserves_anything() {
+        let scatter = |index: IndexStructure, nnz: u64| Scatter {
+            dims: vec![4, 4],
+            nnz,
+            index,
+            values: source_geometry(
+                &[nnz],
+                Addressing::affine(&[1], 4).unwrap(),
+                0,
+                ElementWidth::Bytes(4),
+                None,
+            )
+            .unwrap(),
+            dst: source_geometry(
+                &[4, 4],
+                Addressing::affine(&[4, 1], 4).unwrap(),
+                0,
+                ElementWidth::Bytes(4),
+                None,
+            )
+            .unwrap(),
+            leaf: Leaf::Move,
+            total: 16,
+        };
+        let unsorted = IndexStructure::Coo { is_sorted: false };
+        assert!(scatter(unsorted.clone(), 2)
+            .duplicate_scratch()
+            .unwrap()
+            .is_some());
+        assert!(scatter(unsorted, 1).duplicate_scratch().unwrap().is_none());
+        assert!(scatter(IndexStructure::Coo { is_sorted: true }, 9)
+            .duplicate_scratch()
+            .unwrap()
+            .is_none());
+        assert!(scatter(
+            IndexStructure::Compressed {
+                compressed: 0,
+                stored: 1
+            },
+            9
+        )
+        .duplicate_scratch()
+        .unwrap()
+        .is_none());
+    }
 }

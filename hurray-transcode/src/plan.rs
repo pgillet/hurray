@@ -1503,7 +1503,23 @@ pub fn plan(source: &TensorDescriptor, target: &Target) -> Result<Planned> {
             reason: "multi-buffer layouts are converted by the sparse and indirect passes",
         });
     }
-    let handle = source.buffers[0];
+    // Buffer 0 is the data buffer for every layout this crate plans, and every layout names
+    // at least one — so an empty table is a descriptor no layout describes. Checked before
+    // the index rather than by it: a `TensorDescriptor` is a struct with public fields, so a
+    // descriptor that never passed through `TensorDescriptor::new` reaches here, and this
+    // crate's library code raises an error where it could raise a panic (finding H351-06).
+    let Some(&handle) = source.buffers.first() else {
+        return Err(Error::InputBufferCount {
+            tensor: 0,
+            expected: usize::from(
+                source
+                    .layout
+                    .buffer_count()
+                    .map_or(1, std::num::NonZeroU8::get),
+            ),
+            found: 0,
+        });
+    };
     if handle.device_tag() != DeviceTag::Cpu {
         return Err(Error::NonHostBuffer {
             tensor: 0,

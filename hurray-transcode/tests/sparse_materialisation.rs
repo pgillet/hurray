@@ -60,6 +60,45 @@ fn sparse_descriptor(
     .unwrap()
 }
 
+/// A descriptor built by **struct literal**, bypassing `TensorDescriptor::new`.
+///
+/// `TensorDescriptor`'s fields are public, so a validating constructor is not a structural
+/// guarantee: a producer that skipped it, or a decoder from another version, hands this
+/// crate exactly such a descriptor, and its own guards have to hold. Each test using this
+/// is about a guard at the transcode boundary rather than at the constructor's.
+fn nonconforming(
+    ty: ElementType,
+    dims: Vec<u64>,
+    layout: LayoutDescriptor,
+    buffers: &[&[u8]],
+) -> TensorDescriptor {
+    TensorDescriptor {
+        version_major: 1,
+        version_minor: 0,
+        element_type: ty,
+        shape: Shape::new(dims).unwrap(),
+        byte_offset: 0,
+        layout,
+        buffers: buffers
+            .iter()
+            .map(|bytes| {
+                BufferHandle::new(
+                    bytes.len() as u64,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap()
+            })
+            .collect(),
+        quantization: None,
+        shard: None,
+        statistics: None,
+        extension_type: None,
+        composite_member: None,
+    }
+}
+
 fn u64s(values: &[u64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -1843,12 +1882,14 @@ fn an_empty_tensors_values_buffer_is_sized_exactly() {
         &[&values, &[]],
     );
     match plan_error(&source, &Target::layout(LayoutDescriptor::RowMajor)) {
-        Error::SourceBufferTooSmall {
+        // Named for what is wrong: the buffer is too *large*, and a refusal that said
+        // "too small" would send a caller looking for more bytes.
+        Error::SourceBufferOversize {
             buffer,
-            needed,
+            allowed,
             declared,
             ..
-        } => assert_eq!((buffer, needed, declared), (0, 0, 4)),
+        } => assert_eq!((buffer, allowed, declared), (0, 0, 4)),
         other => panic!("unexpected error: {other}"),
     }
 }
@@ -2024,4 +2065,238 @@ fn csf_structural_defects_are_caught_under_a_permuted_mode_order() {
             "{name}: {error}"
         );
     }
+}
+
+#[test]
+fn a_buffer_table_shorter_than_the_layout_names_is_refused_before_it_is_indexed() {
+    // Finding H351-06: buffer 0 was read before the sparse count check, so an **empty**
+    // table panicked instead of returning. A `TensorDescriptor` is a struct with public
+    // fields, so this is reachable at the crate's own boundary whatever the constructor
+    // guarantees — and testing only a surplus buffer cannot establish that the check comes
+    // before the index.
+    let values = f32s(&[1.0]);
+    let indices = u64s(&[0, 0]);
+    let pointers = u64s(&[0, 1, 1]);
+    let families: Vec<(LayoutDescriptor, Vec<&[u8]>, usize)> = vec![
+        (
+            LayoutDescriptor::Coo(CooLayout::new(1, true)),
+            vec![&values, &indices],
+            2,
+        ),
+        (
+            LayoutDescriptor::Csr(CsrLayout::new(1)),
+            vec![&values, &indices, &pointers],
+            3,
+        ),
+        (
+            LayoutDescriptor::Csc(CscLayout::new(1)),
+            vec![&values, &indices, &pointers],
+            3,
+        ),
+    ];
+    for (layout, buffers, required) in families {
+        let tag = layout.tag();
+        let dims = vec![2, 2];
+
+        // Zero buffers: the case that distinguishes a check from an index.
+        let empty = nonconforming(ElementType::Float32, dims.clone(), layout.clone(), &[]);
+        match plan_error(&empty, &Target::layout(LayoutDescriptor::RowMajor)) {
+            Error::InputBufferCount { found: 0, .. } => {}
+            other => panic!("layout 0x{tag:02X} with no buffers: {other}"),
+        }
+
+        // One short of the count the layout names.
+        let short = nonconforming(
+            ElementType::Float32,
+            dims.clone(),
+            layout.clone(),
+            &buffers[..required - 1],
+        );
+        match plan_error(&short, &Target::layout(LayoutDescriptor::RowMajor)) {
+            Error::InputBufferCount {
+                expected, found, ..
+            } => {
+                assert_eq!((expected, found), (required, required - 1), "0x{tag:02X}");
+            }
+            other => panic!("layout 0x{tag:02X} one buffer short: {other}"),
+        }
+
+        // One more than it names, which the exact count already refused.
+        let mut surplus: Vec<&[u8]> = buffers.clone();
+        surplus.push(&pointers);
+        let long = nonconforming(ElementType::Float32, dims.clone(), layout.clone(), &surplus);
+        match plan_error(&long, &Target::layout(LayoutDescriptor::RowMajor)) {
+            Error::InputBufferCount {
+                expected, found, ..
+            } => {
+                assert_eq!((expected, found), (required, required + 1), "0x{tag:02X}");
+            }
+            other => panic!("layout 0x{tag:02X} one buffer over: {other}"),
+        }
+
+        // And the conforming table converts, so the count check is not refusing everything.
+        let source = sparse_descriptor(ElementType::Float32, dims, layout, &buffers);
+        let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+        let owned: Vec<Vec<u8>> = buffers.iter().map(|b| b.to_vec()).collect();
+        assert_eq!(read_f32s(&convert(&r, &owned))[0], 1.0, "0x{tag:02X}");
+    }
+}
+
+#[test]
+fn an_empty_csf_tree_may_carry_physical_slack_above_its_logical_arrays() {
+    // `csf.md § Storage Invariants` states the **logical** array lengths for `nnz = 0`:
+    // `pos_0` is `[0, 0]`, every interior `pos_L` is `[0]`, every `crd_L` is empty. A
+    // buffer's capacity is not the length of the array stored in it, so slack above those
+    // entries is legitimate — alignment and padding are why a buffer is ever larger than
+    // what it holds. What is checked is the entries themselves.
+    let buffers = vec![
+        Vec::new(),
+        u64s(&[0, 0, 9, 9]), // pos_0's two entries, then slack
+        u64s(&[7, 7]),       // crd_0 is logically empty; these bytes belong to no entry
+        u64s(&[0, 5]),       // pos_1's one entry, then slack
+        u64s(&[7]),
+        u64s(&[0, 5]),
+        u64s(&[7]),
+    ];
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![1, 1, 1],
+        LayoutDescriptor::Csf(CsfLayout::new(0, vec![0, 1, 2])),
+        &borrowed,
+    );
+    let r = ready(&source, &Target::layout(LayoutDescriptor::RowMajor));
+    assert_eq!(convert(&r, &buffers), vec![0u8; 4]);
+}
+
+// ── Seams between features that are each supported on their own ───────────────
+
+#[test]
+fn a_whole_byte_source_casts_into_a_packed_destination() {
+    // The mirror of `a_packed_source_widens_into_a_whole_byte_destination`: the source
+    // addresses bytes and the destination bits, and `int8` → `int4` is survey-gated on
+    // range rather than admissible outright.
+    let values: Vec<u8> = vec![7, 0xFB]; // 7 and -5 as int8
+    let indices = u64s(&[1, 4]);
+    let source = sparse_descriptor(
+        ElementType::Int8,
+        vec![5],
+        LayoutDescriptor::Coo(CooLayout::new(2, true)),
+        &[&values, &indices],
+    );
+    let target = Target::layout(LayoutDescriptor::RowMajor).with_element_type(ElementType::Int4);
+    let Planned::NeedsSurvey(survey) = plan(&source, &target).expect("planning succeeds") else {
+        panic!("a narrowing integer cast is surveyed")
+    };
+    let buffers = vec![values, indices];
+    let borrowed: Vec<&[u8]> = buffers.iter().map(|b| b.as_slice()).collect();
+    let r = survey
+        .survey(&[&borrowed])
+        .expect("7 and -5 fit int4's range of -8..=7");
+    assert_eq!(r.destinations(0)[0].byte_size, 3, "5 int4 elements");
+    let out = convert(&r, &buffers);
+    // Element 1 is the high nibble of byte 0, element 4 the low nibble of byte 2. int4's
+    // -5 is 0xB. Every other nibble is a zero the fill wrote, the tail included.
+    assert_eq!(out, vec![0x70, 0x00, 0x0B]);
+}
+
+#[test]
+fn a_packed_destination_takes_a_placement_and_a_reversed_axis() {
+    let values = vec![0x21]; // nibbles 1 and 2
+    let indices = u64s(&[0, 2]);
+    let source = sparse_descriptor(
+        ElementType::Int4,
+        vec![4],
+        LayoutDescriptor::Coo(CooLayout::new(2, true)),
+        &[&values, &indices],
+    );
+
+    // A non-zero byte_offset: the packing grid is anchored at the tensor's own base, so the
+    // slack below it belongs to no element and keeps whatever the caller allocated.
+    let r = ready(
+        &source,
+        &Target::layout(LayoutDescriptor::RowMajor).with_byte_offset(8),
+    );
+    assert_eq!(
+        r.destinations(0)[0].byte_size,
+        10,
+        "8 bytes of slack + 4 int4"
+    );
+    let out = convert(&r, &[values.clone(), indices.clone()]);
+    assert_eq!(&out[..8], &[0xFF; 8], "the slack is not ours to write");
+    // Elements 0 and 2 hold 1 and 2: low nibble of byte 8, low nibble of byte 9.
+    assert_eq!(&out[8..], &[0x01, 0x02]);
+
+    // A reversed axis: element [0] is the *highest* address, so the tensor's own offset is
+    // three elements in — and a packed base is rounded up to a byte boundary.
+    let reversed = LayoutDescriptor::Strided(StridedLayout::new(vec![-1]));
+    let r = ready(&source, &Target::layout(reversed));
+    assert_eq!(
+        r.outputs()[0].byte_offset,
+        2,
+        "3 int4 elements below, rounded to 2 bytes"
+    );
+    let out = convert(&r, &[values, indices]);
+    // With a base of 16 bits, element k sits at bit 16 - 4k: element 0 at bit 16 (byte 2's
+    // low nibble) and element 2 at bit 8 (byte 1's low nibble, not its high one).
+    assert_eq!(out[2] & 0x0F, 1);
+    assert_eq!(out[1] & 0x0F, 2);
+}
+
+#[test]
+fn the_byte_report_is_the_volume_written_for_every_destination_shape() {
+    // `RunReport::bytes_written` is the volume the run wrote, computed here from the
+    // specification's own numbers rather than from the plan's published allocation — the
+    // two differ for a padded destination and for a partial packing group.
+    let values = f32s(&[1.0]);
+    let indices = u64s(&[0, 0]);
+    let source = sparse_descriptor(
+        ElementType::Float32,
+        vec![3, 4],
+        LayoutDescriptor::Coo(CooLayout::new(1, true)),
+        &[&values, &indices],
+    );
+    let borrowed: Vec<&[u8]> = [&values, &indices].iter().map(|b| b.as_slice()).collect();
+    let run = |target: Target| {
+        let r = ready(&source, &target);
+        let mut out = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+        let report = r
+            .run(&[&borrowed], &mut [&mut [out.as_mut_slice()]])
+            .expect("the run succeeds");
+        (
+            report.elements_written(),
+            report.bytes_written(),
+            r.destinations(0)[0].byte_size,
+        )
+    };
+
+    // Strided (column-major): 12 elements of 4 bytes, and the allocation is the same.
+    assert_eq!(
+        run(Target::layout(LayoutDescriptor::ColMajor)),
+        (12, 48, 48)
+    );
+
+    // Tiled 2×3 over [3, 4]: four tiles of six elements are allocated, 24 elements in all,
+    // while the run writes the 12 that have a logical coordinate.
+    let tiled = LayoutDescriptor::Tiled(Box::new(
+        TiledLayout::new(vec![2, 3], 0x01, 0x01, None, None, None).unwrap(),
+    ));
+    assert_eq!(run(Target::layout(tiled)), (12, 48, 96));
+
+    // Packed, with a partial final group: 12 `float6_e2m3` elements are 72 bits of volume —
+    // 9 bytes — inside three three-byte groups, which is 9 as well. A 5-element tensor is
+    // where the two diverge, and `a_six_bit_sparse_tensor_packs_both_sides_in_groups_of_four`
+    // covers that; here the point is that the report follows the elements and not the groups.
+    let packed =
+        Target::layout(LayoutDescriptor::RowMajor).with_element_type(ElementType::Float6E2M3);
+    let Planned::NeedsSurvey(survey) = plan(&source, &packed).expect("planning succeeds") else {
+        panic!("float32 → float6 has no infinity to carry, so it is surveyed")
+    };
+    let r = survey.survey(&[&borrowed]).expect("1.0 fits float6_e2m3");
+    let mut out = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+    let report = r
+        .run(&[&borrowed], &mut [&mut [out.as_mut_slice()]])
+        .expect("the run succeeds");
+    assert_eq!((report.elements_written(), report.bytes_written()), (12, 9));
+    assert_eq!(r.destinations(0)[0].byte_size, 9);
 }
