@@ -566,58 +566,6 @@ impl TensorDescriptor {
             }
         }
 
-        // Invariant: the **origin element** fits. The anchor bound above says the offset is
-        // inside buffer 0; it does not say that the element sitting there is. For a layout
-        // that addresses element `[0, …, 0]` at the anchor — every dense one — and a shape
-        // statically known to be non-empty, that element's own bytes are a physical bound
-        // this implementation can always establish, whatever it can or cannot work out
-        // about the layout's *complete* extent: `float32` over a `[8, 8]` tiled tensor
-        // begins at the anchor whichever way issues #289 and #291 are resolved, and at
-        // `byte_offset` 64 of a 64-byte buffer not even that element is addressable
-        // (finding H352-05).
-        //
-        // Deliberately narrow, and each exclusion is a different reason:
-        //
-        // - an **empty** tensor has no origin element (and `byte_offset` there is #304's
-        //   question, which this does not adjudicate);
-        // - a shape with a **dynamic** dimension has no settled answer about emptiness yet;
-        // - **sparse, indirect and virtual** layouts do not reach their first element
-        //   through this anchor at all, which is why they require it to be 0;
-        // - a **private or unknown** layout's addressing is not ours to assume.
-        //
-        // One element's bytes, not one packing group's: `ceil(bit_width / 8)` is the
-        // weakest bound that is certainly true, and the group rule belongs to the extent.
-        let addresses_origin_at_the_anchor = matches!(
-            layout,
-            LayoutDescriptor::RowMajor
-                | LayoutDescriptor::ColMajor
-                | LayoutDescriptor::Strided(_)
-                | LayoutDescriptor::Tiled(_)
-                | LayoutDescriptor::Morton(_)
-                | LayoutDescriptor::Hilbert(_)
-        );
-        if addresses_origin_at_the_anchor && !shape.has_dynamic() && !shape.is_empty_tensor() {
-            let bits = match &extension_type {
-                Some(ext) => ext.bit_width,
-                None => element_type.bit_width(),
-            };
-            let origin_end = u128::from(byte_offset) + u128::from(bits).div_ceil(8);
-            if let Some(first) = buffers.first() {
-                if origin_end > u128::from(first.byte_size()) {
-                    return Err(Error::BufferTooSmall {
-                        index: 0,
-                        role: layout.buffer_role(0),
-                        layout_tag: layout.tag(),
-                        // A `u128` that exceeded a `uint64 byte_size` would have been caught
-                        // by the anchor bound above, the offset alone being past the end.
-                        needed: u64::try_from(origin_end).unwrap_or(u64::MAX),
-                        declared: first.byte_size(),
-                        exact: false,
-                    });
-                }
-            }
-        }
-
         // Invariant: the layout MUST NOT reach **below** its buffer either. A negative
         // stride reverses an axis, so element `[0, …, 0]` is not the lowest address the
         // tensor touches, and `memory-layout.md § Buffer Size for Packed Strided Layouts`
@@ -648,11 +596,9 @@ impl TensorDescriptor {
             }
         }
 
-        for (index, minimum) in layout
-            .buffer_minimums(&shape, element_type, extension_type.as_ref(), byte_offset)
-            .into_iter()
-            .enumerate()
-        {
+        let minimums =
+            layout.buffer_minimums(&shape, element_type, extension_type.as_ref(), byte_offset);
+        for (index, minimum) in minimums.iter().copied().enumerate() {
             let Some(handle) = buffers.get(index) else {
                 // Fewer buffers than the layout names is the check above, and for a layout
                 // with no stated count there is nothing to measure against.
@@ -699,6 +645,106 @@ impl TensorDescriptor {
                     declared,
                     exact,
                 });
+            }
+        }
+
+        // Invariant: the **origin element** fits — the fallback for a layout whose complete
+        // requirement the loop above could not use.
+        //
+        // The anchor bound says the offset is inside buffer 0; it does not say that the
+        // element sitting there is. For a layout that addresses element `[0, …, 0]` at the
+        // anchor — every dense one — and a shape statically known to be non-empty, that
+        // element's storage is a bound this implementation can always establish, whatever it
+        // can or cannot work out about the *complete* extent: `float32` over a `[8, 8]` tiled
+        // tensor begins at the anchor whichever way issues #289 and #291 are resolved, and at
+        // `byte_offset` 64 of a 64-byte buffer not even that element is addressable
+        // (finding H352-05).
+        //
+        // **A fallback, not a precedence.** Where the complete requirement *is* a number the
+        // loop has already checked it, and it is the stronger bound as well as the more
+        // useful message — telling a caller the origin's 3 bytes when its tensor needs 96 is
+        // a minimum nobody can act on. So this runs only where that requirement was not a
+        // number.
+        //
+        // Deliberately narrow, and each exclusion is a different reason:
+        //
+        // - an **empty** tensor has no origin element (and `byte_offset` there is #304's
+        //   question, which this does not adjudicate);
+        // - a shape with a **dynamic** dimension has no settled answer about emptiness yet;
+        // - **sparse, indirect and virtual** layouts do not reach their first element
+        //   through this anchor at all, which is why they require it to be 0;
+        // - a **private or unknown** layout's addressing is not ours to assume.
+        let unestablished = matches!(
+            minimums.first(),
+            None | Some(BufferMinimum::Unstated) | Some(BufferMinimum::Indeterminate)
+        );
+        let addresses_origin_at_the_anchor = matches!(
+            layout,
+            LayoutDescriptor::RowMajor
+                | LayoutDescriptor::ColMajor
+                | LayoutDescriptor::Strided(_)
+                | LayoutDescriptor::Tiled(_)
+                | LayoutDescriptor::Morton(_)
+                | LayoutDescriptor::Hilbert(_)
+        );
+        if unestablished
+            && addresses_origin_at_the_anchor
+            && !shape.has_dynamic()
+            && !shape.is_empty_tensor()
+        {
+            if let Some(first) = buffers.first() {
+                // One element **through the format's own rule**, which is group-aware: a
+                // six-bit element's group is three bytes and a non-empty tensor has at least
+                // one of them above its anchor (`element-types.md § Buffer Size Calculation`,
+                // `memory-layout.md § Buffer Size for Packed Strided Layouts`). Asking the
+                // same helper the extent asks is also what keeps a packing table out of this
+                // constructor — `ceil(bit_width / 8)` was a bound of my own invention, and a
+                // weaker one than the specification states.
+                let origin = match &extension_type {
+                    Some(ext) => ext.buffer_size_bytes_checked(1),
+                    None => crate::buffer_size_bytes_checked(element_type, 1),
+                };
+                let origin_end = origin.map(|bytes| u128::from(byte_offset) + u128::from(bytes));
+                match origin_end {
+                    // Representable and unmet: a buffer too small for one element.
+                    Some(end)
+                        if end > u128::from(first.byte_size()) && end <= u128::from(u64::MAX) =>
+                    {
+                        return Err(Error::BufferTooSmall {
+                            index: 0,
+                            role: layout.buffer_role(0),
+                            layout_tag: layout.tag(),
+                            // Bounded by the arm's own guard.
+                            needed: end as u64,
+                            declared: first.byte_size(),
+                            exact: false,
+                        });
+                    }
+                    // Not representable: no buffer table can satisfy it, which is a different
+                    // answer and a different error. An anchor within a few bytes of
+                    // `u64::MAX` passes the bound above and still leaves no room for an
+                    // element — reporting that as "too small" names a minimum the buffer
+                    // already meets (finding H352-07).
+                    None => {
+                        return Err(Error::BufferSizeNotEstablished {
+                            index: 0,
+                            role: layout.buffer_role(0),
+                            layout_tag: layout.tag(),
+                            reason: "exceeds what a uint64 byte_size can name, so no buffer \
+                                     table can satisfy this descriptor",
+                        })
+                    }
+                    Some(end) if end > u128::from(u64::MAX) => {
+                        return Err(Error::BufferSizeNotEstablished {
+                            index: 0,
+                            role: layout.buffer_role(0),
+                            layout_tag: layout.tag(),
+                            reason: "places the origin element past what a uint64 byte_size \
+                                     can name, so no buffer table can satisfy this descriptor",
+                        })
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
@@ -1870,8 +1916,107 @@ mod tests {
             );
         }
         // With room for its origin, the descriptor is kept for inspection — the extent is
-        // still unestablished, and that policy is unchanged.
-        assert!(sized(ElementType::Float32, vec![8, 8], strided_grid, &[4], 0).is_ok());
+        // still unestablished, and that policy is unchanged. Sized generously rather than at
+        // the origin's own four bytes: a positive example should not be a tensor whose
+        // capacity is visibly inadequate under every reading of `tiled.md`.
+        assert!(sized(
+            ElementType::Float32,
+            vec![8, 8],
+            strided_grid.clone(),
+            &[1024],
+            0
+        )
+        .is_ok());
+
+        // **One element means one packing group** where the format says so. A six-bit type
+        // packs four elements into three bytes, and a non-empty tensor has at least one such
+        // group above its anchor — so one byte for the origin's own bits is not the bound,
+        // `element-types.md § Buffer Size Calculation` is. The four-bit and one-bit types
+        // pack into single bytes, so their origin fits where a six-bit one does not.
+        for (ty, offset, fits) in [
+            (ElementType::Float32, 62u64, false),
+            (ElementType::Float6E2M3, 63, false),
+            (ElementType::Float6E3M2, 62, false),
+            (ElementType::Int4, 63, true),
+            (ElementType::Bool, 63, true),
+        ] {
+            let built = sized(ty, vec![8, 8], strided_grid.clone(), &[64], offset);
+            assert_eq!(
+                built.is_ok(),
+                fits,
+                "{ty} origin at {offset} in 64 bytes: {built:?}"
+            );
+        }
+        // And the three bytes are the requirement the refusal names.
+        let err = sized(
+            ElementType::Float6E2M3,
+            vec![8, 8],
+            strided_grid.clone(),
+            &[64],
+            63,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    needed: 66,
+                    declared: 64,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // An origin the `uint64` cannot place is **unsatisfiable**, not "too small": the
+        // anchor bound accepts `u64::MAX` against a buffer declaring the same, and no buffer
+        // table can then hold an element above it (finding H352-07).
+        for offset in [u64::MAX, u64::MAX - 1] {
+            let err = sized(
+                ElementType::Float32,
+                vec![1],
+                LayoutDescriptor::RowMajor,
+                &[u64::MAX],
+                offset,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::BufferSizeNotEstablished { .. }),
+                "offset {offset}: {err:?}"
+            );
+        }
+        // Exactly representable, and met: `u64::MAX - 4` plus four bytes is `u64::MAX`.
+        assert!(sized(
+            ElementType::Float32,
+            vec![1],
+            LayoutDescriptor::RowMajor,
+            &[u64::MAX],
+            u64::MAX - 4
+        )
+        .is_ok());
+
+        // A **known** complete requirement keeps precedence over the origin fallback, which
+        // is why the fallback is a fallback: the useful minimum for a 256-byte tensor is 256,
+        // not the origin's 4.
+        let err = sized(
+            ElementType::Float32,
+            vec![8, 8],
+            LayoutDescriptor::RowMajor,
+            &[4],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    needed: 256,
+                    declared: 4,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
 
         // A known extent with the anchor inside the buffer and not enough room above it is
         // the size check, which still reports itself.
@@ -1934,13 +2079,17 @@ mod tests {
             TensorDescriptor::decode(&past_the_end.encode().unwrap()).unwrap_err(),
             Error::InvalidLayout(_)
         ));
+        // Through the **indeterminate** layout, which is the branch the fallback exists for:
+        // a row-major descriptor would have been refused by its complete requirement, so it
+        // establishes nothing about this path. Six-bit, so the missing packing group is what
+        // refuses it.
         let no_room_for_the_origin = TensorDescriptor {
             version_major: 1,
             version_minor: 0,
-            element_type: ElementType::Float32,
+            element_type: ElementType::Float6E2M3,
             shape: Shape::new(vec![8, 8]).unwrap(),
-            byte_offset: 64,
-            layout: LayoutDescriptor::RowMajor,
+            byte_offset: 63,
+            layout: strided_grid,
             buffers: vec![test_buf()],
             quantization: None,
             shard: None,
