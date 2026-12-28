@@ -527,18 +527,43 @@ impl TensorDescriptor {
         // invalid in `hurray-python`, which had the arithmetic (issue #349). A lower bound
         // except where the specification permits no slack, which `BufferMinimum` is what
         // distinguishes.
-        // Invariant: every sparse layout requires `byte_offset` to be 0 — its first element
-        // is reached through its index structures, so there is no element for an offset to
-        // point at, and honouring one would invent an addressing rule the format does not
-        // have (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size; issue #350). The same
-        // sentence appears in all four files; this is the one place it is enforced.
-        if layout.declared_stored_entries().is_some() && byte_offset != 0 {
+        // Invariant: a layout that reaches its first element through an index structure
+        // requires `byte_offset` to be 0 — there is no element for an offset to point at,
+        // and honouring one would invent an addressing rule the format does not have.
+        // `memory-layout.md § byte_offset` names the sparse four **and** the indirect family
+        // in one sentence, and `block-paged.md § byte_offset` repeats it; keying this on a
+        // stored-entry count covered the first group and silently left block-paged out,
+        // which is a different property of a layout (issues #350, finding H352-04).
+        if layout.requires_zero_byte_offset() && !layout.is_virtual() && byte_offset != 0 {
             return Err(Error::InvalidLayout(format!(
-                "layout 0x{:02X} requires byte_offset = 0, found {byte_offset}: a sparse \
-                 tensor's first element is reached through its index structures, not at a \
-                 fixed offset",
+                "layout 0x{:02X} requires byte_offset = 0, found {byte_offset}: this \
+                 layout reaches its first element through an index structure, not at a \
+                 fixed offset (memory-layout.md § byte_offset)",
                 layout.tag(),
             )));
+        }
+
+        // Invariant: the anchor itself is inside buffer 0. `metadata.md § byte_offset`
+        // states it without reference to anything else — "MUST be less than or equal to the
+        // byte size of buffer 0" — so it is decidable whatever the shape, the strides or
+        // the packing, and it is checked here rather than through the per-buffer minimums
+        // below: those report `Unstated` for an unresolved dimension and `Indeterminate`
+        // for an extent this implementation cannot compute, and both skip, so a descriptor
+        // whose anchor was already past its buffer was accepted on the strength of an
+        // extent nobody could establish (finding H352-01). No resolution of a dynamic
+        // dimension can make such an anchor valid.
+        //
+        // A layout owning no buffer is exempt: a composite head has an empty table and a
+        // `byte_offset` its own rule has already forced to 0.
+        if let Some(first) = buffers.first() {
+            if byte_offset > first.byte_size() {
+                return Err(Error::InvalidLayout(format!(
+                    "byte_offset is {byte_offset}, past the end of buffer 0, which holds {} \
+                     byte(s): metadata.md § byte_offset requires the offset to be within \
+                     that buffer whether or not an element follows it",
+                    first.byte_size(),
+                )));
+            }
         }
 
         // Invariant: the layout MUST NOT reach **below** its buffer either. A negative
@@ -1653,6 +1678,238 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// Finding H352-03: emptiness decides before the arithmetic does. A checked fold that
+    /// meets large dimensions before the zero overflows and reports an *unsatisfiable*
+    /// requirement for a tensor that needs no bytes — and the same dimensions permuted are
+    /// accepted, which makes a descriptor's validity depend on the position of its zero.
+    #[test]
+    fn new_accepts_an_empty_tensor_whatever_the_order_of_its_dimensions() {
+        use crate::layout::BufferMinimum;
+
+        let huge = 1u64 << 63;
+        for layout in [LayoutDescriptor::RowMajor, LayoutDescriptor::ColMajor] {
+            for dims in [
+                vec![huge, huge, 4, 0],
+                vec![0, huge, huge, 4],
+                vec![huge, huge, 0, 4],
+            ] {
+                let shape = Shape::new(dims.clone()).unwrap();
+                assert_eq!(
+                    layout.buffer_minimums(&shape, ElementType::Uint8, None, 0),
+                    vec![BufferMinimum::Exactly(0)],
+                    "{layout:?} over {dims:?}"
+                );
+                // The zero-byte handle is accepted, and a non-empty one is not: an empty
+                // tensor's data buffer is sized exactly.
+                assert!(
+                    sized(ElementType::Uint8, dims.clone(), layout.clone(), &[0], 0).is_ok(),
+                    "{layout:?} over {dims:?}"
+                );
+                let err =
+                    sized(ElementType::Uint8, dims.clone(), layout.clone(), &[1], 0).unwrap_err();
+                assert!(
+                    matches!(err, Error::BufferTooSmall { exact: true, .. }),
+                    "{err:?}"
+                );
+                // And it survives the wire, which is where a producer's descriptor arrives
+                // from.
+                let encoded = sized(ElementType::Uint8, dims, layout.clone(), &[0], 0)
+                    .unwrap()
+                    .encode()
+                    .unwrap();
+                assert!(TensorDescriptor::decode(&encoded).is_ok());
+            }
+
+            // The same dimensions *without* the zero are genuinely unsatisfiable: the
+            // emptiness shortcut must not swallow that answer.
+            let shape = Shape::new(vec![huge, huge, 4]).unwrap();
+            assert_eq!(
+                layout.buffer_minimums(&shape, ElementType::Uint8, None, 0),
+                vec![BufferMinimum::Unsatisfiable],
+                "{layout:?}"
+            );
+        }
+    }
+
+    /// Finding H352-01, remaining half: the anchor bound is decidable on its own.
+    /// `metadata.md § byte_offset` requires the offset to be within buffer 0 whatever the
+    /// shape, so an extent nobody can establish must not excuse an offset that is already
+    /// past the end.
+    #[test]
+    fn new_checks_the_anchor_even_when_the_extent_is_unknown() {
+        use crate::layout::{InnerStrides, OuterStrides, TiledLayout};
+
+        // A dynamic dimension: the extent is unstated, and no resolution of it can put the
+        // anchor back inside a 64-byte buffer.
+        let dynamic = vec![crate::DYNAMIC];
+        let err = sized(
+            ElementType::Float32,
+            dynamic.clone(),
+            LayoutDescriptor::RowMajor,
+            &[64],
+            65,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("past the end of buffer 0")),
+            "{err:?}"
+        );
+        // At exactly the buffer's size the anchor is inside it — "less than or equal to" —
+        // and the extent is still unstated, so nothing else refuses it.
+        assert!(sized(
+            ElementType::Float32,
+            dynamic,
+            LayoutDescriptor::RowMajor,
+            &[64],
+            64
+        )
+        .is_ok());
+
+        // An extent this implementation cannot establish, for the same test: a strided tile
+        // grid (issues #289, #291). Its size is skipped; its anchor is not.
+        let strided_grid = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![2, 2],
+                0x03,
+                0x03,
+                Some(OuterStrides::new(vec![32, 4])),
+                Some(InnerStrides::new(vec![4, 1])),
+                None,
+            )
+            .unwrap(),
+        ));
+        let err = sized(
+            ElementType::Float32,
+            vec![8, 8],
+            strided_grid.clone(),
+            &[64],
+            65,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("past the end of buffer 0")),
+            "{err:?}"
+        );
+        assert!(sized(ElementType::Float32, vec![8, 8], strided_grid, &[64], 64).is_ok());
+
+        // A known extent with the anchor inside the buffer and not enough room above it is
+        // the size check, which still reports itself.
+        let err = sized(
+            ElementType::Float32,
+            vec![4],
+            LayoutDescriptor::RowMajor,
+            &[20],
+            8,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    needed: 24,
+                    declared: 20,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sized(
+            ElementType::Float32,
+            vec![4],
+            LayoutDescriptor::RowMajor,
+            &[24],
+            8
+        )
+        .is_ok());
+
+        // And on the wire.
+        let past_the_end = TensorDescriptor {
+            version_major: 1,
+            version_minor: 0,
+            element_type: ElementType::Float32,
+            shape: Shape::new(vec![crate::DYNAMIC]).unwrap(),
+            byte_offset: 65,
+            layout: LayoutDescriptor::RowMajor,
+            buffers: vec![test_buf()],
+            quantization: None,
+            shard: None,
+            statistics: None,
+            extension_type: None,
+            composite_member: None,
+        };
+        assert!(matches!(
+            TensorDescriptor::decode(&past_the_end.encode().unwrap()).unwrap_err(),
+            Error::InvalidLayout(_)
+        ));
+    }
+
+    /// Finding H352-04: `memory-layout.md § byte_offset` requires zero of the indirect
+    /// family as well as the sparse one, and keying the rule on a stored-entry count left
+    /// block-paged out — while the new placement arithmetic went on to treat its prohibited
+    /// offset as leading storage.
+    #[test]
+    fn new_rejects_a_non_zero_byte_offset_on_a_block_paged_layout() {
+        use crate::layout::{BlockPagedLayout, BlockTableIndexType, KvRole};
+
+        let layout = || {
+            LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+                1,
+                1,
+                0,
+                1,
+                KvRole::Key,
+                None,
+                BlockTableIndexType::U32,
+            ))
+        };
+        // One page of one slot over [1, 1, 1] float32: a four-byte pool.
+        assert!(sized(ElementType::Float32, vec![1, 1, 1], layout(), &[4, 4, 8], 0).is_ok());
+
+        // The same descriptor at offset 4, with a pool ample for both: still refused, and
+        // for the offset rather than for a byte count.
+        let err = sized(
+            ElementType::Float32,
+            vec![1, 1, 1],
+            layout(),
+            &[64, 4, 8],
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("byte_offset")),
+            "{err:?}"
+        );
+
+        // A logically empty batch still carries its whole pool — the one extent this
+        // specification gives that survives logical emptiness — and the rule is the same.
+        assert!(sized(ElementType::Float32, vec![0, 1, 1], layout(), &[4, 4, 8], 0).is_ok());
+        let err = sized(ElementType::Float32, vec![0, 1, 1], layout(), &[4, 4, 8], 4).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("byte_offset")),
+            "{err:?}"
+        );
+
+        // And on the wire, where a producer's descriptor actually arrives from.
+        let offset = TensorDescriptor {
+            version_major: 1,
+            version_minor: 0,
+            element_type: ElementType::Float32,
+            shape: Shape::new(vec![1, 1, 1]).unwrap(),
+            byte_offset: 4,
+            layout: layout(),
+            buffers: vec![test_buf(), test_buf(), test_buf()],
+            quantization: None,
+            shard: None,
+            statistics: None,
+            extension_type: None,
+            composite_member: None,
+        };
+        assert!(matches!(
+            TensorDescriptor::decode(&offset.encode().unwrap()).unwrap_err(),
+            Error::InvalidLayout(_)
+        ));
     }
 
     /// The empty shortcut must not skip the structural checks that have nothing to do with

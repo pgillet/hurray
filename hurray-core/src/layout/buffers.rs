@@ -77,9 +77,14 @@ pub enum BufferMinimum {
 impl LayoutDescriptor {
     /// What the layout implies about each of its buffers' sizes, in table order.
     ///
-    /// Every quantity is computed in `uint128` and narrowed once at the end, so an
-    /// intermediate that leaves `uint64` is reported as [`BufferMinimum::Unsatisfiable`] rather
-    /// than disabling the check (issue #332).
+    /// Every quantity **this function forms** is computed in `uint128` and narrowed once at
+    /// the end, so an intermediate that leaves `uint64` is reported as
+    /// [`BufferMinimum::Unsatisfiable`] rather than disabling the check (issue #332). That is
+    /// not true of every quantity it *reads*: a strided or padded layout's extent comes from
+    /// the addressing helpers, whose offsets are carried in `int64`, and a requirement those
+    /// cannot express arrives here as [`BufferMinimum::Indeterminate`] — honestly, but less
+    /// usefully than an arithmetic answer (issue #343). The contiguous family is sized here
+    /// rather than through them for exactly that reason.
     /// # Examples
     ///
     /// ```
@@ -146,6 +151,16 @@ impl LayoutDescriptor {
             LayoutDescriptor::RowMajor | LayoutDescriptor::ColMajor => {
                 if shape.has_dynamic() {
                     vec![BufferMinimum::Unstated]
+                // **Emptiness decides before the arithmetic does.** A zero extent makes the
+                // product zero whatever the other dimensions are, and a checked fold that
+                // meets them first overflows before it reaches the zero: `[2^63, 2^63, 4, 0]`
+                // leaves `uint128` at the third factor and would report an *unsatisfiable*
+                // requirement for a tensor that needs no bytes at all, while the same
+                // dimensions permuted are accepted. Widening the multiplication moves that
+                // boundary without removing it, which is why `Shape::element_count` and
+                // `element_offset_span` both ask this question first (finding H352-03).
+                } else if shape.is_empty_tensor() {
+                    vec![bytes(0)]
                 } else {
                     match shape
                         .dims()
