@@ -965,7 +965,11 @@ workspace share one version and are released together.
   `int64` offsets had reported "cannot establish" and been skipped. The same count in `int4`
   is a satisfiable `2^62 + 1` bytes, and is checked rather than waved through.
 
-  Three rules about the **anchor** are enforced now, each of them decidable on its own:
+  Four rules about the **anchor** are enforced now, each of them decidable on its own:
+  a layout that addresses element `[0, …, 0]` there must have room for *that element* in
+  buffer 0 — a bound that holds whatever is or is not known about the layout's complete
+  extent, and the one that catches a `float32` tensor whose origin begins at byte 64 of a
+  64-byte buffer;
   `metadata.md § byte_offset` puts the offset within buffer 0 whatever the shape — so an
   unresolved dimension or an extent this implementation cannot compute no longer excuses an
   anchor already past the end — and `memory-layout.md § byte_offset` requires the offset to

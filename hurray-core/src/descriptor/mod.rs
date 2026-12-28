@@ -566,6 +566,58 @@ impl TensorDescriptor {
             }
         }
 
+        // Invariant: the **origin element** fits. The anchor bound above says the offset is
+        // inside buffer 0; it does not say that the element sitting there is. For a layout
+        // that addresses element `[0, …, 0]` at the anchor — every dense one — and a shape
+        // statically known to be non-empty, that element's own bytes are a physical bound
+        // this implementation can always establish, whatever it can or cannot work out
+        // about the layout's *complete* extent: `float32` over a `[8, 8]` tiled tensor
+        // begins at the anchor whichever way issues #289 and #291 are resolved, and at
+        // `byte_offset` 64 of a 64-byte buffer not even that element is addressable
+        // (finding H352-05).
+        //
+        // Deliberately narrow, and each exclusion is a different reason:
+        //
+        // - an **empty** tensor has no origin element (and `byte_offset` there is #304's
+        //   question, which this does not adjudicate);
+        // - a shape with a **dynamic** dimension has no settled answer about emptiness yet;
+        // - **sparse, indirect and virtual** layouts do not reach their first element
+        //   through this anchor at all, which is why they require it to be 0;
+        // - a **private or unknown** layout's addressing is not ours to assume.
+        //
+        // One element's bytes, not one packing group's: `ceil(bit_width / 8)` is the
+        // weakest bound that is certainly true, and the group rule belongs to the extent.
+        let addresses_origin_at_the_anchor = matches!(
+            layout,
+            LayoutDescriptor::RowMajor
+                | LayoutDescriptor::ColMajor
+                | LayoutDescriptor::Strided(_)
+                | LayoutDescriptor::Tiled(_)
+                | LayoutDescriptor::Morton(_)
+                | LayoutDescriptor::Hilbert(_)
+        );
+        if addresses_origin_at_the_anchor && !shape.has_dynamic() && !shape.is_empty_tensor() {
+            let bits = match &extension_type {
+                Some(ext) => ext.bit_width,
+                None => element_type.bit_width(),
+            };
+            let origin_end = u128::from(byte_offset) + u128::from(bits).div_ceil(8);
+            if let Some(first) = buffers.first() {
+                if origin_end > u128::from(first.byte_size()) {
+                    return Err(Error::BufferTooSmall {
+                        index: 0,
+                        role: layout.buffer_role(0),
+                        layout_tag: layout.tag(),
+                        // A `u128` that exceeded a `uint64 byte_size` would have been caught
+                        // by the anchor bound above, the offset alone being past the end.
+                        needed: u64::try_from(origin_end).unwrap_or(u64::MAX),
+                        declared: first.byte_size(),
+                        exact: false,
+                    });
+                }
+            }
+        }
+
         // Invariant: the layout MUST NOT reach **below** its buffer either. A negative
         // stride reverses an axis, so element `[0, …, 0]` is not the lowest address the
         // tensor touches, and `memory-layout.md § Buffer Size for Packed Strided Layouts`
@@ -1792,7 +1844,34 @@ mod tests {
             matches!(&err, Error::InvalidLayout(message) if message.contains("past the end of buffer 0")),
             "{err:?}"
         );
-        assert!(sized(ElementType::Float32, vec![8, 8], strided_grid, &[64], 64).is_ok());
+        // At exactly the buffer's size the *anchor* is inside it — and the **origin
+        // element** is not, which is a bound this implementation can establish whatever it
+        // can say about a strided tile grid's complete extent (finding H352-05). An earlier
+        // version of this test asserted the acceptance.
+        for (offset, buffer) in [(64u64, 64u64), (62, 64)] {
+            let err = sized(
+                ElementType::Float32,
+                vec![8, 8],
+                strided_grid.clone(),
+                &[buffer],
+                offset,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::BufferTooSmall {
+                        index: 0,
+                        declared,
+                        ..
+                    } if declared == buffer
+                ),
+                "origin at {offset} in {buffer} bytes: {err:?}"
+            );
+        }
+        // With room for its origin, the descriptor is kept for inspection — the extent is
+        // still unestablished, and that policy is unchanged.
+        assert!(sized(ElementType::Float32, vec![8, 8], strided_grid, &[4], 0).is_ok());
 
         // A known extent with the anchor inside the buffer and not enough room above it is
         // the size check, which still reports itself.
@@ -1824,6 +1903,18 @@ mod tests {
         )
         .is_ok());
 
+        // An **empty** tensor has no origin element, so the bound above does not apply to it
+        // and #304's policy is untouched: its buffer must reach the anchor and no more is
+        // claimed here.
+        assert!(sized(
+            ElementType::Float32,
+            vec![0, 4],
+            LayoutDescriptor::RowMajor,
+            &[64],
+            64
+        )
+        .is_ok());
+
         // And on the wire.
         let past_the_end = TensorDescriptor {
             version_major: 1,
@@ -1842,6 +1933,24 @@ mod tests {
         assert!(matches!(
             TensorDescriptor::decode(&past_the_end.encode().unwrap()).unwrap_err(),
             Error::InvalidLayout(_)
+        ));
+        let no_room_for_the_origin = TensorDescriptor {
+            version_major: 1,
+            version_minor: 0,
+            element_type: ElementType::Float32,
+            shape: Shape::new(vec![8, 8]).unwrap(),
+            byte_offset: 64,
+            layout: LayoutDescriptor::RowMajor,
+            buffers: vec![test_buf()],
+            quantization: None,
+            shard: None,
+            statistics: None,
+            extension_type: None,
+            composite_member: None,
+        };
+        assert!(matches!(
+            TensorDescriptor::decode(&no_room_for_the_origin.encode().unwrap()).unwrap_err(),
+            Error::BufferTooSmall { .. }
         ));
     }
 
@@ -1884,7 +1993,38 @@ mod tests {
 
         // A logically empty batch still carries its whole pool — the one extent this
         // specification gives that survives logical emptiness — and the rule is the same.
+        // Both spellings of "empty": a zero extent, and the specification's own literal
+        // case of a batch holding no sequences at all.
         assert!(sized(ElementType::Float32, vec![0, 1, 1], layout(), &[4, 4, 8], 0).is_ok());
+        let no_sequences = LayoutDescriptor::BlockPaged(BlockPagedLayout::new(
+            1,
+            1,
+            0,
+            0,
+            KvRole::Key,
+            None,
+            BlockTableIndexType::U32,
+        ));
+        assert!(sized(
+            ElementType::Float32,
+            vec![0, 1, 1],
+            no_sequences.clone(),
+            &[4, 4, 8],
+            0
+        )
+        .is_ok());
+        let err = sized(
+            ElementType::Float32,
+            vec![0, 1, 1],
+            no_sequences,
+            &[4, 4, 8],
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("byte_offset")),
+            "{err:?}"
+        );
         let err = sized(ElementType::Float32, vec![0, 1, 1], layout(), &[4, 4, 8], 4).unwrap_err();
         assert!(
             matches!(&err, Error::InvalidLayout(message) if message.contains("byte_offset")),
