@@ -888,18 +888,58 @@ fn a_padded_layout_is_placed_at_an_offset() {
 /// An empty tensor addresses no byte, but `metadata.md § byte_offset` still requires its
 /// offset to be inside its buffer — so a descriptor declaring an offset past the end of a
 /// zero-length buffer is refused as a source, not quietly accepted because it holds
-/// nothing. (`hurray-core` accepts that descriptor today:
-/// [#304](https://github.com/pgillet/hurray/issues/304).)
+/// nothing.
+///
+/// `hurray-core` refuses that descriptor too since issue #349 —
+/// `memory-layout.md § Buffer Size for Packed Strided Layouts` says a tensor addressing
+/// nothing "MUST still reach its `byte_offset`" — so the plan's own guard is reached through
+/// a struct literal. Which half of #304's question that settles is still open: the buffer
+/// reaching the offset and § Empty Tensors' exact-zero rule still disagree above offset 0.
 #[test]
 fn an_empty_source_whose_offset_is_outside_its_buffer_is_refused() {
-    let source = descriptor(
-        ElementType::Uint8,
-        vec![0, 4],
-        LayoutDescriptor::RowMajor,
-        0,
-        128,
-        MIN_BUFFER_ALIGNMENT,
+    assert!(
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Uint8,
+            Shape::new(vec![0, 4]).unwrap(),
+            128,
+            LayoutDescriptor::RowMajor,
+            vec![BufferHandle::new(
+                0,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced
+            )
+            .unwrap()],
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err(),
+        "core refuses an offset its buffer does not reach"
     );
+    let source = TensorDescriptor {
+        version_major: 1,
+        version_minor: 0,
+        element_type: ElementType::Uint8,
+        shape: Shape::new(vec![0, 4]).unwrap(),
+        byte_offset: 128,
+        layout: LayoutDescriptor::RowMajor,
+        buffers: vec![BufferHandle::new(
+            0,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()],
+        quantization: None,
+        shard: None,
+        statistics: None,
+        extension_type: None,
+        composite_member: None,
+    };
 
     let err = plan(&source, &Target::byte_offset(0)).expect_err("the source is invalid");
     assert!(

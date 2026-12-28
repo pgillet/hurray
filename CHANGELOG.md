@@ -939,6 +939,14 @@ workspace share one version and are released together.
   `docs/impl/rust-reference.md` § 2 and ADR-044 § 2 required all along, and whose absence had
   already produced one defect in the sparse pass's own requirements model.
 
+  The requirement is the extent **where the tensor sits**, not the extent alone: two
+  `float32` at `byte_offset` 4 occupy bytes 4..12 and need 12, and a packed tensor's groups
+  are counted upward from its anchor, which is the sum
+  `byte_offset + ceil((offset_max + 1) / P) * G` that `memory-layout.md § Buffer Size for
+  Packed Strided Layouts` states. The same section's other half is enforced for the first
+  time too, and it is not a size: a layout MUST NOT reach **below** its buffer, so a
+  reversed axis now needs the leading space for everything it reaches.
+
   Two answers are not "too small" and are treated differently, deliberately.
   **Unsatisfiable** — a requirement beyond what a `uint64 byte_size` can name — is refused
   everywhere: no buffer table can satisfy it, so it is a property of the descriptor.
@@ -947,6 +955,12 @@ workspace share one version and are released together.
   [#291](https://github.com/pgillet/hurray/issues/291)) — is refused by the *binding*, which
   is about to hand out a view over real memory, and accepted by *core*, where refusing it
   would make the Rust API unable to represent a conforming tensor at all.
+
+  A contiguous layout's element count is computed in `uint128` rather than through signed
+  offset arithmetic, so a shape of `[2^63 + 1]` reports **unsatisfiable** for `float32` — a
+  requirement of `2^65 + 4` bytes that no `uint64` can name — where routing it through
+  `int64` offsets had reported "cannot establish" and been skipped. The same count in `int4`
+  is a satisfiable `2^62 + 1` bytes, and is checked rather than waved through.
 
   Also enforced for the first time: every sparse layout requires `byte_offset = 0`
   (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size), and core enforced it for none of

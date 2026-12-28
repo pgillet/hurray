@@ -136,13 +136,56 @@ impl LayoutDescriptor {
         };
 
         let mut minimums = match layout {
-            // One data buffer, whose extent is the layout's own buffer-size rule — for the
-            // padded layouts that is larger than the element count: a tiled layout holds whole
-            // tiles, a Morton layout its whole 2^sum(morton_bits) cube (issue #340).
-            LayoutDescriptor::RowMajor
-            | LayoutDescriptor::ColMajor
-            | LayoutDescriptor::Strided(_)
-            | LayoutDescriptor::Tiled(_)
+            // The **contiguous** family, whose highest addressed offset is one less than the
+            // element count. Computed here in `uint128` rather than through
+            // `buffer_element_count`, which reaches it via `int64` offset arithmetic: a
+            // shape of `[2^63 + 1]` needs `2^65 + 4` bytes of `float32`, a requirement no
+            // buffer table can satisfy, and routing it through signed offsets reported
+            // "cannot establish" instead (finding H352-02). A count beyond `int64` is not
+            // ambiguous; it is simply large.
+            LayoutDescriptor::RowMajor | LayoutDescriptor::ColMajor => {
+                if shape.has_dynamic() {
+                    vec![BufferMinimum::Unstated]
+                } else {
+                    match shape
+                        .dims()
+                        .iter()
+                        .try_fold(1u128, |acc, &d| acc.checked_mul(u128::from(d)))
+                    {
+                        Some(elements) => vec![bytes(elements)],
+                        // A product of `uint64` dimensions beyond `uint128` is past every
+                        // element type's byte requirement too, `float4_e2m1` included.
+                        None => vec![BufferMinimum::Unsatisfiable],
+                    }
+                }
+            }
+
+            // A stride vector reaches both ways, and only the **upper** end sizes the
+            // buffer: `memory-layout.md § Buffer Size for Packed Strided Layouts` counts
+            // whole groups *upward from the anchor*, with the slack below it counted by
+            // `byte_offset` itself. So the requirement is `offset_max + 1` elements and not
+            // the inclusive span, which would double-count a reversed axis.
+            LayoutDescriptor::Strided(_) => match layout.element_offset_span(shape) {
+                Ok(Some((_, max))) if shape.is_empty_tensor() => {
+                    let _ = max;
+                    vec![bytes(0)]
+                }
+                Ok(Some((_, max))) => match u128::try_from(max) {
+                    Ok(max) => vec![bytes(max + 1)],
+                    // `element_offset_span` reports `offset_max` as the highest offset *any*
+                    // index reaches, and element `[0, …, 0]` is always addressed, so it is
+                    // never negative for a non-empty tensor.
+                    Err(_) => vec![BufferMinimum::Indeterminate],
+                },
+                Ok(None) => vec![BufferMinimum::Indeterminate],
+                Err(crate::Error::DynamicDimInIndexing { .. }) => vec![BufferMinimum::Unstated],
+                Err(_) => vec![BufferMinimum::Indeterminate],
+            },
+
+            // The padded layouts, whose extent is larger than the element count: a tiled
+            // layout holds whole tiles and a Morton layout its whole `2^sum(morton_bits)`
+            // cube (issue #340). None of them addresses a negative offset.
+            LayoutDescriptor::Tiled(_)
             | LayoutDescriptor::Morton(_)
             | LayoutDescriptor::Hilbert(_) => {
                 match layout.buffer_element_count(shape) {
@@ -292,6 +335,45 @@ impl LayoutDescriptor {
                         BufferMinimum::Exactly(0)
                     }
                     (_, other) => other,
+                };
+            }
+        }
+
+        // ── Placement: the buffer must contain the tensor *where it sits* ───────────
+        //
+        // Every arm above sizes the layout's extent as if element `[0, …, 0]` were at byte
+        // 0. It is at `byte_offset`, and `metadata.md § byte_offset` requires that offset to
+        // be within buffer 0 — so a `float32` pair at offset 4 needs 12 bytes and not 8
+        // (finding H352-01). `memory-layout.md § Buffer Size for Packed Strided Layouts`
+        // states the same sum for a packed tensor,
+        // `byte_offset + ceil((offset_max + 1) / P) * G`, which is what the group-aware
+        // `bytes` above has already produced: whole groups counted upward from the anchor,
+        // with the slack below it counted by `byte_offset` in bytes.
+        //
+        // **Buffer 0 only.** The offset addresses the data buffer; a sparse layout's index
+        // arrays and a scheme's parameter arrays have no offset of their own, and every
+        // sparse layout requires the offset to be zero anyway.
+        //
+        // An `Exactly` requirement is left alone: it belongs to an empty tensor at offset 0,
+        // where there is nothing to displace. The `AtLeast(0)` an empty tensor gets at a
+        // non-zero offset becomes `AtLeast(byte_offset)`, which is what `memory-layout.md`'s
+        // "its buffer MUST still reach its `byte_offset`" asks of a tensor that addresses
+        // nothing.
+        if byte_offset != 0 {
+            if let Some(first) = minimums.first_mut() {
+                *first = match *first {
+                    BufferMinimum::AtLeast(extent) => {
+                        match u128::from(byte_offset)
+                            .checked_add(u128::from(extent))
+                            .and_then(|total| u64::try_from(total).ok())
+                        {
+                            Some(total) => BufferMinimum::AtLeast(total),
+                            // The sum leaves `uint64`, so no buffer table can hold the
+                            // tensor where this descriptor puts it.
+                            None => BufferMinimum::Unsatisfiable,
+                        }
+                    }
+                    other => other,
                 };
             }
         }

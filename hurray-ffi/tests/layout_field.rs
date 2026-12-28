@@ -29,8 +29,13 @@ use hurray_ffi::{
 /// placeholder size no longer serves every layout: CSR's `col_indices` over 37 stored
 /// entries needs 296 bytes where 256 was the fixture's constant. A handle only declares a
 /// size, so this allocates nothing.
-fn buffers(layout: &LayoutDescriptor, shape: &Shape, n: usize) -> Vec<BufferHandle> {
-    let minimums = layout.buffer_minimums(shape, ElementType::Float32, None, 0);
+fn buffers(
+    layout: &LayoutDescriptor,
+    shape: &Shape,
+    n: usize,
+    byte_offset: u64,
+) -> Vec<BufferHandle> {
+    let minimums = layout.buffer_minimums(shape, ElementType::Float32, None, byte_offset);
     (0..n)
         .map(|index| {
             let size = match minimums.get(index) {
@@ -50,14 +55,26 @@ fn buffers(layout: &LayoutDescriptor, shape: &Shape, n: usize) -> Vec<BufferHand
 
 /// Encodes a descriptor with the given layout, shape and buffer count.
 fn encode(layout: LayoutDescriptor, dims: Vec<u64>, buffer_count: usize) -> Vec<u8> {
+    encode_at(layout, dims, buffer_count, 0)
+}
+
+/// The same, at a chosen `byte_offset` — which a layout reaching backwards needs: a negative
+/// stride puts element `[0, …, 0]` above the tensor's lowest address, and a descriptor whose
+/// layout reaches below its buffer is one `memory-layout.md` tells a reader to reject.
+fn encode_at(
+    layout: LayoutDescriptor,
+    dims: Vec<u64>,
+    buffer_count: usize,
+    byte_offset: u64,
+) -> Vec<u8> {
     let shape = Shape::new(dims).expect("shape");
-    let table = buffers(&layout, &shape, buffer_count);
+    let table = buffers(&layout, &shape, buffer_count, byte_offset);
     let desc = TensorDescriptor::new(
         1,
         0,
         ElementType::Float32,
         shape,
-        0,
+        byte_offset,
         layout,
         table,
         None,
@@ -192,7 +209,9 @@ fn reads_strides_including_negative_and_zero() {
     // Negative (reversed) and zero (broadcast) strides are both valid, which is
     // why the accessor is signed.
     let layout = LayoutDescriptor::Strided(StridedLayout::new(vec![12, -4, 0]));
-    let bytes = encode(layout, vec![2, 3, 4], 1);
+    // The reversed axis reaches 8 elements below element [0, 0, 0], so the tensor starts 32
+    // bytes into its buffer; at offset 0 it would address memory before the buffer begins.
+    let bytes = encode_at(layout, vec![2, 3, 4], 1, 32);
     let h = decode(&bytes);
     assert_eq!(
         i64_array(h, HURRAY_LAYOUT_FIELD_STRIDED_STRIDES, 0),
