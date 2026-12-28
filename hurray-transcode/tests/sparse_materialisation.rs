@@ -2093,10 +2093,23 @@ fn a_buffer_table_shorter_than_the_layout_names_is_refused_before_it_is_indexed(
             vec![&values, &indices, &pointers],
             3,
         ),
+        // Rank 3, so this family's table is 2·rank + 1 = 7 entries wide.
+        (
+            LayoutDescriptor::Csf(CsfLayout::new(1, vec![0, 1, 2])),
+            vec![
+                &values, &pointers, &indices, &pointers, &indices, &pointers, &indices,
+            ],
+            7,
+        ),
     ];
     for (layout, buffers, required) in families {
         let tag = layout.tag();
-        let dims = vec![2, 2];
+        // CSF is defined for rank 3 and up; the others here are rank 2.
+        let dims = if matches!(layout, LayoutDescriptor::Csf(_)) {
+            vec![2, 2, 2]
+        } else {
+            vec![2, 2]
+        };
 
         // Zero buffers: the case that distinguishes a check from an index.
         let empty = nonconforming(ElementType::Float32, dims.clone(), layout.clone(), &[]);
@@ -2270,11 +2283,17 @@ fn the_byte_report_is_the_volume_written_for_every_destination_shape() {
         )
     };
 
-    // Strided (column-major): 12 elements of 4 bytes, and the allocation is the same.
+    // Column-major: 12 elements of 4 bytes, and the allocation is the same.
     assert_eq!(
         run(Target::layout(LayoutDescriptor::ColMajor)),
         (12, 48, 48)
     );
+
+    // A genuinely **gapped** stride vector, where the two numbers part company with no
+    // padding rule involved: strides [8, 1] over [3, 4] reach offset 8·2 + 3 = 19, so the
+    // buffer holds 20 elements — 80 bytes — of which 12 belong to a logical coordinate.
+    let gapped = LayoutDescriptor::Strided(StridedLayout::new(vec![8, 1]));
+    assert_eq!(run(Target::layout(gapped)), (12, 48, 80));
 
     // Tiled 2×3 over [3, 4]: four tiles of six elements are allocated, 24 elements in all,
     // while the run writes the 12 that have a logical coordinate.
@@ -2283,10 +2302,10 @@ fn the_byte_report_is_the_volume_written_for_every_destination_shape() {
     ));
     assert_eq!(run(Target::layout(tiled)), (12, 48, 96));
 
-    // Packed, with a partial final group: 12 `float6_e2m3` elements are 72 bits of volume —
-    // 9 bytes — inside three three-byte groups, which is 9 as well. A 5-element tensor is
-    // where the two diverge, and `a_six_bit_sparse_tensor_packs_both_sides_in_groups_of_four`
-    // covers that; here the point is that the report follows the elements and not the groups.
+    // Packed: 12 `float6_e2m3` elements are 72 bits of volume —
+    // 9 bytes — inside three three-byte groups, which is 9 as well, so this case alone
+    // cannot tell a volume from an allocation. The **partial** group below is where the two
+    // part: 5 elements are 30 bits, which is 4 bytes of volume in a buffer of 6.
     let packed =
         Target::layout(LayoutDescriptor::RowMajor).with_element_type(ElementType::Float6E2M3);
     let Planned::NeedsSurvey(survey) = plan(&source, &packed).expect("planning succeeds") else {
@@ -2299,4 +2318,31 @@ fn the_byte_report_is_the_volume_written_for_every_destination_shape() {
         .expect("the run succeeds");
     assert_eq!((report.elements_written(), report.bytes_written()), (12, 9));
     assert_eq!(r.destinations(0)[0].byte_size, 9);
+
+    // The partial group, asserted directly rather than through a test that discards the
+    // report: five `float6_e2m3` elements are 30 bits — 4 bytes of volume — in a buffer of
+    // 6, which is two whole three-byte groups.
+    let one = f32s(&[1.0]);
+    let at_one = u64s(&[1]);
+    let short = sparse_descriptor(
+        ElementType::Float32,
+        vec![5],
+        LayoutDescriptor::Coo(CooLayout::new(1, true)),
+        &[&one, &at_one],
+    );
+    let borrowed: Vec<&[u8]> = [&one, &at_one].iter().map(|b| b.as_slice()).collect();
+    let Planned::NeedsSurvey(survey) = plan(
+        &short,
+        &Target::layout(LayoutDescriptor::RowMajor).with_element_type(ElementType::Float6E2M3),
+    )
+    .expect("planning succeeds") else {
+        panic!("a target with no infinity is surveyed")
+    };
+    let r = survey.survey(&[&borrowed]).expect("1.0 fits float6_e2m3");
+    let mut out = AlignedDestination::for_destination(r.destinations(0)[0]).unwrap();
+    let report = r
+        .run(&[&borrowed], &mut [&mut [out.as_mut_slice()]])
+        .expect("the run succeeds");
+    assert_eq!((report.elements_written(), report.bytes_written()), (5, 4));
+    assert_eq!(r.destinations(0)[0].byte_size, 6);
 }
