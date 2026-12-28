@@ -202,6 +202,14 @@ whole tiles including boundary padding; a Morton layout stores its whole `2^Σ m
 cube; a strided layout stores the span its strides reach. Each of those is larger than the
 element count whenever a dimension does not fill its padding.
 
+Nor is it the extent alone: the extent sits at `byte_offset`, so the buffer must contain
+both. Two `float32` at offset 4 occupy bytes 4..12 and need 12, and
+`memory-layout.md § Buffer Size for Packed Strided Layouts` states the same sum for a packed
+tensor — `byte_offset + ceil((offset_max + 1) / P) * G`, whole groups counted *upward from
+the anchor*, with the slack below it counted by the offset itself. The same section states
+the other half, which is not a size at all: a layout MUST NOT reach below its buffer, so a
+reversed axis needs leading space for everything it reaches.
+
 The padding itself is not the problem — most of those extra slots have no logical
 coordinate at all. The problem is that a *valid* logical coordinate can address a position
 beyond where the element count would put the end of the buffer, so checking the smaller

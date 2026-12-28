@@ -855,7 +855,53 @@ fn a_destination_beyond_this_host_is_refused_at_plan_time() {
 fn a_negative_reach_below_the_declared_offset_is_refused() {
     // Strides reach eight elements below the base, and `byte_offset` is 4: the tensor
     // addresses bytes before its own buffer, which `strided.md` forbids.
-    let source = descriptor(ElementType::Uint8, vec![3, 4], strided(vec![-4, 1]), 12, 4);
+    //
+    // `TensorDescriptor::new` refuses that descriptor since issue #349 — the rule is
+    // `memory-layout.md`'s, stated for every layout — so the plan's own bound is reached
+    // through a struct literal, which is what a producer that skipped the constructor hands
+    // over.
+    assert!(matches!(
+        TensorDescriptor::new(
+            1,
+            0,
+            ElementType::Uint8,
+            Shape::new(vec![3, 4]).unwrap(),
+            4,
+            strided(vec![-4, 1]),
+            vec![BufferHandle::new(
+                12,
+                MIN_BUFFER_ALIGNMENT,
+                DeviceTag::Cpu,
+                SyncMode::ProducerSynced
+            )
+            .unwrap()],
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(hurray_core::Error::InvalidLayout(_))
+    ));
+    let source = TensorDescriptor {
+        version_major: 1,
+        version_minor: 0,
+        element_type: ElementType::Uint8,
+        shape: Shape::new(vec![3, 4]).unwrap(),
+        byte_offset: 4,
+        layout: strided(vec![-4, 1]),
+        buffers: vec![BufferHandle::new(
+            12,
+            MIN_BUFFER_ALIGNMENT,
+            DeviceTag::Cpu,
+            SyncMode::ProducerSynced,
+        )
+        .unwrap()],
+        quantization: None,
+        shard: None,
+        statistics: None,
+        extension_type: None,
+        composite_member: None,
+    };
     let err = plan(&source, &Target::layout(LayoutDescriptor::RowMajor)).unwrap_err();
     assert!(
         matches!(

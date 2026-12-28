@@ -527,6 +527,50 @@ impl TensorDescriptor {
         // invalid in `hurray-python`, which had the arithmetic (issue #349). A lower bound
         // except where the specification permits no slack, which `BufferMinimum` is what
         // distinguishes.
+        // Invariant: every sparse layout requires `byte_offset` to be 0 — its first element
+        // is reached through its index structures, so there is no element for an offset to
+        // point at, and honouring one would invent an addressing rule the format does not
+        // have (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size; issue #350). The same
+        // sentence appears in all four files; this is the one place it is enforced.
+        if layout.declared_stored_entries().is_some() && byte_offset != 0 {
+            return Err(Error::InvalidLayout(format!(
+                "layout 0x{:02X} requires byte_offset = 0, found {byte_offset}: a sparse \
+                 tensor's first element is reached through its index structures, not at a \
+                 fixed offset",
+                layout.tag(),
+            )));
+        }
+
+        // Invariant: the layout MUST NOT reach **below** its buffer either. A negative
+        // stride reverses an axis, so element `[0, …, 0]` is not the lowest address the
+        // tensor touches, and `memory-layout.md § Buffer Size for Packed Strided Layouts`
+        // states the bound as a bit position: `anchor_bit + offset_min × B` MUST NOT be
+        // negative, where the anchor is `byte_offset × 8`. "A reader MUST reject a
+        // descriptor that violates either constraint" — the other being the size, below.
+        // A tensor that addresses nothing has no such offset and is exempt.
+        if !shape.is_empty_tensor() {
+            if let Ok(Some((offset_min, _))) = layout.element_offset_span(&shape) {
+                let bits = match &extension_type {
+                    // An extension type's width is in its section: `element_type.bit_width()`
+                    // reports 0 as a sentinel for one.
+                    Some(ext) => ext.bit_width,
+                    None => element_type.bit_width(),
+                };
+                let lowest =
+                    i128::from(byte_offset) * 8 + i128::from(offset_min) * i128::from(bits);
+                if lowest < 0 {
+                    return Err(Error::InvalidLayout(format!(
+                        "layout 0x{:02X} reaches {} bit(s) below the start of its buffer: \
+                         element offset {offset_min} at a byte_offset of {byte_offset} \
+                         addresses memory before buffer 0 (memory-layout.md § Buffer Size \
+                         for Packed Strided Layouts)",
+                        layout.tag(),
+                        -lowest,
+                    )));
+                }
+            }
+        }
+
         for (index, minimum) in layout
             .buffer_minimums(&shape, element_type, extension_type.as_ref(), byte_offset)
             .into_iter()
@@ -579,20 +623,6 @@ impl TensorDescriptor {
                     exact,
                 });
             }
-        }
-
-        // Invariant: every sparse layout requires `byte_offset` to be 0 — its first element
-        // is reached through its index structures, so there is no element for an offset to
-        // point at, and honouring one would invent an addressing rule the format does not
-        // have (`coo.md`, `csr.md`, `csc.md`, `csf.md` § Buffer Size; issue #350). The same
-        // sentence appears in all four files; this is the one place it is enforced.
-        if layout.declared_stored_entries().is_some() && byte_offset != 0 {
-            return Err(Error::InvalidLayout(format!(
-                "layout 0x{:02X} requires byte_offset = 0, found {byte_offset}: a sparse \
-                 tensor's first element is reached through its index structures, not at a \
-                 fixed offset",
-                layout.tag(),
-            )));
         }
 
         Ok(Self {
@@ -1466,6 +1496,163 @@ mod tests {
             "a sparse descriptor at byte_offset 8"
         );
         assert!(TensorDescriptor::decode(&literal(0, 8).encode().unwrap()).is_ok());
+    }
+
+    /// Finding H352-01: the size a layout implies is the size of its extent **where it
+    /// sits**. `metadata.md § byte_offset` puts element `[0, …, 0]` at that offset and
+    /// requires the offset to be within buffer 0, so a `float32` pair at offset 4 needs 12
+    /// bytes — and the validator returned 8, the extent alone.
+    ///
+    /// Every expected number here is derived from the specification's own formulas, not
+    /// from `buffer_minimums`.
+    #[test]
+    fn new_accounts_for_where_the_tensor_sits_in_its_buffer() {
+        use crate::layout::StridedLayout;
+
+        // Two float32 at offset 4: bytes 4..12, so a buffer of 8 is 4 short.
+        let err = sized(
+            ElementType::Float32,
+            vec![2],
+            LayoutDescriptor::RowMajor,
+            &[8],
+            4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    needed: 12,
+                    declared: 8,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sized(
+            ElementType::Float32,
+            vec![2],
+            LayoutDescriptor::RowMajor,
+            &[12],
+            4
+        )
+        .is_ok());
+
+        // A packed tensor, where the rule is anchor-relative:
+        // `byte_offset + ceil((offset_max + 1) / P) * G`. Two `float6_e2m3` with stride -1
+        // put element [0] at offset 0 and element [1] at offset -1, so `offset_max` is 0 and
+        // one group of three bytes is required above an offset of 1 — four bytes in all,
+        // where the inclusive span of two elements would have said three.
+        //
+        // The reversed axis also has to fit *below* the anchor: one element of 6 bits needs
+        // a byte, which the offset of 1 provides exactly.
+        let reversed = LayoutDescriptor::Strided(StridedLayout::new(vec![-1]));
+        let err = sized(ElementType::Float6E2M3, vec![2], reversed.clone(), &[3], 1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    needed: 4,
+                    declared: 3,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sized(ElementType::Float6E2M3, vec![2], reversed.clone(), &[4], 1).is_ok());
+
+        // And the lower bound, which is not a size at all: at offset 0 that same layout
+        // addresses the bit before the buffer. `memory-layout.md` tells a reader to reject
+        // it, and core had never looked.
+        let err = sized(ElementType::Float6E2M3, vec![2], reversed, &[4], 0).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("below the start")),
+            "{err:?}"
+        );
+
+        // A whole-byte reversed axis, both ways: strides [-4, 1] over [3, 4] of `uint8`
+        // reach 8 elements below element [0, 0], so the tensor needs 8 bytes of leading
+        // space and 4 above the anchor.
+        let strided = LayoutDescriptor::Strided(StridedLayout::new(vec![-4, 1]));
+        assert!(sized(ElementType::Uint8, vec![3, 4], strided.clone(), &[12], 8).is_ok());
+        let err = sized(ElementType::Uint8, vec![3, 4], strided, &[12], 7).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidLayout(message) if message.contains("below the start")),
+            "{err:?}"
+        );
+    }
+
+    /// Finding H352-02: a requirement that provably exceeds what a `uint64 byte_size` can
+    /// name is **unsatisfiable**, not indeterminate — and routing a contiguous layout's
+    /// element count through signed offset arithmetic reported the latter, which core then
+    /// skipped.
+    #[test]
+    fn new_tells_an_impossible_dense_requirement_from_an_unknowable_one() {
+        // 2^63 + 1 float32 elements need 2^65 + 4 bytes. The count leaves `int64`, which is
+        // what used to make this "cannot establish"; the byte requirement is arithmetic.
+        let huge = vec![(1u64 << 63) + 1];
+        assert_eq!(
+            LayoutDescriptor::RowMajor.buffer_minimums(
+                &Shape::new(huge.clone()).unwrap(),
+                ElementType::Float32,
+                None,
+                0,
+            ),
+            vec![crate::layout::BufferMinimum::Unsatisfiable]
+        );
+        let err = sized(
+            ElementType::Float32,
+            huge.clone(),
+            LayoutDescriptor::RowMajor,
+            &[64],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BufferSizeNotEstablished { .. }),
+            "{err:?}"
+        );
+
+        // The same count with a narrow enough element type is a *satisfiable* requirement:
+        // 2^63 + 1 `int4` elements are ceil((2^63 + 1) / 2) = 2^62 + 1 bytes, which a
+        // `uint64` names comfortably. A descriptor declaring that size is accepted, and one
+        // byte short of it is refused — neither answer is "cannot establish".
+        let needed = (1u64 << 62) + 1;
+        assert_eq!(
+            LayoutDescriptor::RowMajor.buffer_minimums(
+                &Shape::new(huge.clone()).unwrap(),
+                ElementType::Int4,
+                None,
+                0,
+            ),
+            vec![crate::layout::BufferMinimum::AtLeast(needed)]
+        );
+        assert!(sized(
+            ElementType::Int4,
+            huge.clone(),
+            LayoutDescriptor::RowMajor,
+            &[needed],
+            0
+        )
+        .is_ok());
+        let err = sized(
+            ElementType::Int4,
+            huge,
+            LayoutDescriptor::RowMajor,
+            &[needed - 1],
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BufferTooSmall {
+                    declared,
+                    ..
+                } if declared == needed - 1
+            ),
+            "{err:?}"
+        );
     }
 
     /// The empty shortcut must not skip the structural checks that have nothing to do with

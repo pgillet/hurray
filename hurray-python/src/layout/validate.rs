@@ -99,6 +99,9 @@ pub(crate) fn validate_layout(
         // `hurray-core` owns this arithmetic (issue #349). The binding keeps the messages:
         // it is the seam that knows what the caller passed, and can name `aux_buffers` and
         // the buffer's role where core has only the descriptor it was handed.
+        // `byte_offset` is 0: `hurray.Tensor` places element [0, …, 0] at byte 0, which is
+        // also why Tier 3a above refuses a layout reaching backwards rather than asking for
+        // the offset such a layout would need.
         .buffer_minimums(shape, element_type, extension_type, 0)
         .into_iter()
         .enumerate()

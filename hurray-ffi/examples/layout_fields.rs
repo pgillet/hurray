@@ -39,12 +39,24 @@ use hurray_ffi::{
 /// A real consumer receives these bytes over a stream, a file, or a capsule; it
 /// never builds them.
 fn encode(layout: LayoutDescriptor, dims: Vec<u64>, buffer_count: usize) -> Vec<u8> {
+    encode_at(layout, dims, buffer_count, 0)
+}
+
+/// The same, at a chosen `byte_offset`. A layout with a negative stride needs one: element
+/// `[0, …, 0]` is then not the lowest address the tensor reaches, and a descriptor whose
+/// layout reaches below its buffer is one a reader MUST reject.
+fn encode_at(
+    layout: LayoutDescriptor,
+    dims: Vec<u64>,
+    buffer_count: usize,
+    byte_offset: u64,
+) -> Vec<u8> {
     let shape = Shape::new(dims).expect("shape");
     // Each buffer is as large as the layout's own parameters imply: a descriptor's buffer
     // table is measured as well as counted, so one constant no longer serves every layout
     // (a CSR `col_indices` over 37 entries needs 296 bytes). A handle only declares a size,
     // so nothing is allocated here.
-    let minimums = layout.buffer_minimums(&shape, ElementType::Float32, None, 0);
+    let minimums = layout.buffer_minimums(&shape, ElementType::Float32, None, byte_offset);
     let buffers = (0..buffer_count)
         .map(|index| {
             let bytes = match minimums.get(index) {
@@ -66,7 +78,7 @@ fn encode(layout: LayoutDescriptor, dims: Vec<u64>, buffer_count: usize) -> Vec<
         0,
         ElementType::Float32,
         shape,
-        0,
+        byte_offset,
         layout,
         buffers,
         None,
@@ -175,10 +187,13 @@ fn main() {
     // A negative stride reverses a dimension and a zero stride broadcasts one,
     // which is why strides are read through the signed accessor. An unsigned
     // read would report -4 as 18446744073709551612.
-    let bytes = encode(
+    // The reversed axis reaches 8 elements below element [0, 0, 0], so the tensor starts 32
+    // bytes into its buffer: at offset 0 it would address memory before the buffer begins.
+    let bytes = encode_at(
         LayoutDescriptor::Strided(StridedLayout::new(vec![12, -4, 0])),
         vec![2, 3, 4],
         1,
+        32,
     );
     let strided = decode(&bytes);
 
