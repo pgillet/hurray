@@ -519,6 +519,10 @@ impl LayoutDescriptor {
     /// assert!(!LayoutDescriptor::RowMajor.is_virtual());
     /// ```
     #[inline]
+    pub fn is_virtual(&self) -> bool {
+        matches!(self, Self::Composite(_))
+    }
+
     /// Whether this layout requires `byte_offset` to be `0`.
     ///
     /// Three families do, for one reason: none of them puts its first logical element at a
@@ -555,10 +559,6 @@ impl LayoutDescriptor {
                 | Self::BlockPaged(_)
                 | Self::Composite(_)
         )
-    }
-
-    pub fn is_virtual(&self) -> bool {
-        matches!(self, Self::Composite(_))
     }
 
     /// Validates layout-specific constraints against the provided tensor shape.
