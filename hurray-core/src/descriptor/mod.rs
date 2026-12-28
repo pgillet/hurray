@@ -1916,14 +1916,19 @@ mod tests {
             );
         }
         // With room for its origin, the descriptor is kept for inspection — the extent is
-        // still unestablished, and that policy is unchanged. Sized generously rather than at
-        // the origin's own four bytes: a positive example should not be a tensor whose
-        // capacity is visibly inadequate under every reading of `tiled.md`.
+        // still unestablished, and that policy is unchanged.
+        //
+        // Sized to hold the addresses this fixture actually reaches, not merely more than its
+        // origin: `tiled.md § Element Address` puts logical `[7, 7]` at tile `[3, 3]`, so
+        // `3 × 32 + 3 × 4 = 108` tiles of four elements plus an intra-tile offset of 5 is
+        // element 437, ending at byte 1752. A positive example of the inspection policy
+        // should not be a descriptor whose capacity its own addressing contradicts — 1024
+        // bytes was, which is the kind of claim only enumeration catches.
         assert!(sized(
             ElementType::Float32,
             vec![8, 8],
             strided_grid.clone(),
-            &[1024],
+            &[2048],
             0
         )
         .is_ok());
@@ -1968,9 +1973,87 @@ mod tests {
             "{err:?}"
         );
 
+        // The same boundary **through the fallback itself**, which the row-major cases below
+        // do not reach: a singleton tiled tensor with a strided grid has an indeterminate
+        // complete requirement, so the origin bound is what decides it. The branch is
+        // asserted first, so this test cannot migrate to another validation path unnoticed.
+        let singleton_grid = LayoutDescriptor::Tiled(Box::new(
+            TiledLayout::new(
+                vec![1, 1],
+                0x03,
+                0x03,
+                Some(OuterStrides::new(vec![1, 1])),
+                Some(InnerStrides::new(vec![1, 1])),
+                None,
+            )
+            .unwrap(),
+        ));
+        let one_by_one = Shape::new(vec![1, 1]).unwrap();
+        assert_eq!(
+            singleton_grid.buffer_minimums(&one_by_one, ElementType::Float6E2M3, None, 0),
+            vec![crate::layout::BufferMinimum::Indeterminate],
+            "the fixture must take the indeterminate branch"
+        );
+        // One `float6_e2m3` element is one three-byte group, so `u64::MAX - 3` is the last
+        // anchor whose origin a `uint64`-sized buffer can hold.
+        assert!(sized(
+            ElementType::Float6E2M3,
+            vec![1, 1],
+            singleton_grid.clone(),
+            &[u64::MAX],
+            u64::MAX - 3
+        )
+        .is_ok());
+        let err = sized(
+            ElementType::Float6E2M3,
+            vec![1, 1],
+            singleton_grid.clone(),
+            &[u64::MAX],
+            u64::MAX - 2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BufferSizeNotEstablished { .. }),
+            "{err:?}"
+        );
+
+        // And the extension branch, which sizes from the section rather than from a built-in
+        // width. A 16-bit private type, because a *packed* one cannot be six bits: the format
+        // admits 1, 2 and 4 only, so the three-byte group above has no extension-typed
+        // counterpart to test. Two bytes per element puts the boundary one step lower.
+        let packed_ext =
+            ExtensionTypeDescriptor::new(16, 1, false, true, 0, 0, 0, 0, false, false).unwrap();
+        let ext_descriptor = |offset: u64| {
+            TensorDescriptor::new(
+                1,
+                0,
+                ElementType::Extension(0xF0),
+                Shape::new(vec![1, 1]).unwrap(),
+                offset,
+                singleton_grid.clone(),
+                vec![BufferHandle::new(
+                    u64::MAX,
+                    MIN_BUFFER_ALIGNMENT,
+                    DeviceTag::Cpu,
+                    SyncMode::ProducerSynced,
+                )
+                .unwrap()],
+                None,
+                None,
+                None,
+                Some(packed_ext.clone()),
+            )
+        };
+        assert!(ext_descriptor(u64::MAX - 2).is_ok());
+        assert!(matches!(
+            ext_descriptor(u64::MAX - 1).unwrap_err(),
+            Error::BufferSizeNotEstablished { .. }
+        ));
+
         // An origin the `uint64` cannot place is **unsatisfiable**, not "too small": the
         // anchor bound accepts `u64::MAX` against a buffer declaring the same, and no buffer
-        // table can then hold an element above it (finding H352-07).
+        // table can then hold an element above it (finding H352-07). Row-major here, where
+        // the complete requirement answers first — the precedence asserted below.
         for offset in [u64::MAX, u64::MAX - 1] {
             let err = sized(
                 ElementType::Float32,
